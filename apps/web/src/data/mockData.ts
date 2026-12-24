@@ -75,6 +75,8 @@ export const INITIAL_GUILDS: Guild[] = [
     mlsEpoch: 42,
     primaryNode: 'frost.rune.local',
     joinPolicy: 'Закрытый',
+    historyVisibility: 'Strict',
+    isOwner: true,
     unreadTotal: 3,
     roles: [
       { id: 'lord', name: 'Хранители' },
@@ -200,6 +202,8 @@ export const INITIAL_GUILDS: Guild[] = [
     mlsEpoch: 17,
     primaryNode: 'forge.community.rune',
     joinPolicy: 'По приглашению',
+    historyVisibility: 'Shared',
+    isOwner: true,
     unreadTotal: 1,
     roles: [
       { id: 'master', name: 'Дизайн' },
@@ -380,6 +384,7 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
         id: 'att-2',
         filename: 'rune-assets.bundle',
         sizeLabel: '84.2 МБ',
+        deliveryMode: 'p2p',
       },
     },
     {

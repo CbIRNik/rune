@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   Hash,
   HeadphoneOff,
   Headphones,
@@ -10,9 +11,14 @@ import {
   Plus,
   Search,
   Settings,
+  Signal,
+  UserPlus,
   Volume2,
 } from 'lucide-react';
 import {
+  AUDIO_PRESETS,
+  AudioQualityPreset,
+  ChannelKind,
   DirectChat,
   Guild,
   LocalProfile,
@@ -30,6 +36,8 @@ interface ChannelSidebarProps {
   joinedVoiceChannelId: string | null;
   micMuted: boolean;
   deafened: boolean;
+  audioPreset: AudioQualityPreset;
+  onChangeAudioPreset: (preset: AudioQualityPreset) => void;
   onSelectChannel: (channelId: string) => void;
   onToggleVoiceChannel: (channelId: string) => void;
   onLeaveVoice: () => void;
@@ -37,6 +45,8 @@ interface ChannelSidebarProps {
   onToggleDeafen: () => void;
   onSelectDm: (dmId: string) => void;
   onOpenNewChat: () => void;
+  onOpenCreateChannel: (kind: ChannelKind) => void;
+  onOpenGuildInvite: () => void;
   onOpenProfile: () => void;
   onOpenSettings: () => void;
 }
@@ -51,6 +61,8 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   joinedVoiceChannelId,
   micMuted,
   deafened,
+  audioPreset,
+  onChangeAudioPreset,
   onSelectChannel,
   onToggleVoiceChannel,
   onLeaveVoice,
@@ -58,10 +70,25 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onToggleDeafen,
   onSelectDm,
   onOpenNewChat,
+  onOpenCreateChannel,
+  onOpenGuildInvite,
   onOpenProfile,
   onOpenSettings,
 }) => {
   const [query, setQuery] = useState('');
+  const [showQosPopover, setShowQosPopover] = useState(false);
+  const qosRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showQosPopover) return;
+    const onDown = (e: MouseEvent) => {
+      if (qosRef.current && !qosRef.current.contains(e.target as Node)) {
+        setShowQosPopover(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [showQosPopover]);
 
   const groupedChannels = useMemo(() => {
     const map = new Map<string, Guild['channels']>();
@@ -90,6 +117,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   );
 
   const effectiveMicMuted = micMuted || deafened;
+  const activePresetMeta = AUDIO_PRESETS.find((p) => p.id === audioPreset) ?? AUDIO_PRESETS[2];
 
   return (
     <aside className="channel-sidebar">
@@ -97,127 +125,153 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         <>
           <div className="sidebar-head">
             <h2 className="sidebar-title">{guild.name}</h2>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onOpenGuildInvite}
+              title="Пригласить в гильдию (руна / QR)"
+            >
+              <UserPlus size={14.5} />
+            </button>
           </div>
 
           <div className="sidebar-scroll" key={`guild-${guild.id}`}>
-            {groupedChannels.map(([category, channels]) => (
-              <div className="nav-section" key={category}>
-                <div className="nav-section-title">{category}</div>
+            {groupedChannels.map(([category, channels]) => {
+              const sectionKind: ChannelKind =
+                channels[0]?.kind === 'voice' || category.toLowerCase().includes('голос')
+                  ? 'voice'
+                  : 'text';
+              return (
+                <div className="nav-section" key={category}>
+                  <div className="nav-section-head">
+                    <span className="nav-section-title" style={{ paddingBottom: 0 }}>
+                      {category}
+                    </span>
+                    <button
+                      type="button"
+                      className="nav-section-add"
+                      onClick={() => onOpenCreateChannel(sectionKind)}
+                      title={`Создать ${sectionKind === 'voice' ? 'голосовой' : 'текстовый'} канал`}
+                    >
+                      <Plus size={12.5} />
+                    </button>
+                  </div>
 
-                {channels.map((ch) => {
-                  if (ch.kind === 'text') {
-                    const isActive = activeChannelId === ch.id;
-                    const chPrivacy = ch.privacyType ?? 'common';
-                    const chColor = PRIVACY_META[chPrivacy].colorVar;
-                    return (
-                      <button
-                        type="button"
-                        key={ch.id}
-                        className={`nav-row ${isActive ? 'active' : ''}`}
-                        onClick={() => onSelectChannel(ch.id)}
-                      >
-                        {isActive && (
-                          <span
-                            className="nav-row-accent"
-                            style={{
-                              backgroundColor:
-                                chPrivacy === 'common' ? 'var(--gold)' : chColor,
-                            }}
-                          />
-                        )}
-                        <span className="nav-row-icon" style={{ color: chColor }}>
-                          <Hash size={14} strokeWidth={1.9} />
-                        </span>
-                        <span className="nav-row-label">{ch.name}</span>
-                        {ch.isPrivate && (
-                          <Lock size={11.5} color="var(--text-faint)" />
-                        )}
-                        {ch.unreadCount && ch.unreadCount > 0 ? (
-                          <span className="nav-unread">{ch.unreadCount}</span>
-                        ) : null}
-                      </button>
-                    );
-                  }
-
-                  const isJoined = joinedVoiceChannelId === ch.id;
-                  const peersInVoice = [
-                    ...(ch.voicePeers ?? []),
-                    ...(isJoined && !(ch.voicePeers ?? []).includes('me') ? ['me'] : []),
-                  ];
-
-                  return (
-                    <div key={ch.id}>
-                      <button
-                        type="button"
-                        className={`nav-row ${isJoined ? 'active' : ''}`}
-                        onClick={() => onToggleVoiceChannel(ch.id)}
-                      >
-                        {isJoined && (
-                          <span
-                            className="nav-row-accent"
-                            style={{ backgroundColor: 'var(--gold)' }}
-                          />
-                        )}
-                        <span
-                          className="nav-row-icon"
-                          style={{ color: isJoined ? 'var(--gold)' : 'var(--text-muted)' }}
+                  {channels.map((ch) => {
+                    if (ch.kind === 'text') {
+                      const isActive = activeChannelId === ch.id;
+                      const chPrivacy = ch.privacyType ?? 'common';
+                      const chColor = PRIVACY_META[chPrivacy].colorVar;
+                      return (
+                        <button
+                          type="button"
+                          key={ch.id}
+                          className={`nav-row ${isActive ? 'active' : ''}`}
+                          onClick={() => onSelectChannel(ch.id)}
                         >
-                          <Volume2 size={14} />
-                        </span>
-                        <span className="nav-row-label">{ch.name}</span>
-                        {peersInVoice.length > 0 && (
-                          <span className="nav-unread" style={{ color: 'var(--text-muted)' }}>
-                            {peersInVoice.length}
+                          {isActive && (
+                            <span
+                              className="nav-row-accent"
+                              style={{
+                                backgroundColor:
+                                  chPrivacy === 'common' ? 'var(--gold)' : chColor,
+                              }}
+                            />
+                          )}
+                          <span className="nav-row-icon" style={{ color: chColor }}>
+                            <Hash size={14} strokeWidth={1.9} />
                           </span>
-                        )}
-                      </button>
+                          <span className="nav-row-label">{ch.name}</span>
+                          {ch.isPrivate && (
+                            <Lock size={11.5} color="var(--text-faint)" />
+                          )}
+                          {ch.unreadCount && ch.unreadCount > 0 ? (
+                            <span className="nav-unread">{ch.unreadCount}</span>
+                          ) : null}
+                        </button>
+                      );
+                    }
 
-                      {peersInVoice.length > 0 && (
-                        <div className="voice-members">
-                          {peersInVoice.map((memberId) => {
-                            const member = memberMap.get(memberId);
-                            if (!member) return null;
-                            const isSelf = memberId === 'me';
-                            const isMemberMuted = member.muted || (isSelf && effectiveMicMuted);
-                            const isSpeaking =
-                              !isMemberMuted && (member.speaking || isSelf);
-                            return (
-                              <div className="voice-member-row" key={memberId}>
-                                <div className={isSpeaking ? 'voice-speaking-wrap' : undefined}>
-                                  <AvatarMark
-                                    name={member.displayName}
-                                    runeId={
-                                      isSelf
-                                        ? (currentUser.runeSlots[0] ?? undefined)
-                                        : (member.runeSlots[0] ?? undefined)
-                                    }
-                                    size={21}
-                                    ringColor={isSpeaking ? 'var(--gold)' : undefined}
-                                  />
+                    const isJoined = joinedVoiceChannelId === ch.id;
+                    const peersInVoice = [
+                      ...(ch.voicePeers ?? []),
+                      ...(isJoined && !(ch.voicePeers ?? []).includes('me') ? ['me'] : []),
+                    ];
+
+                    return (
+                      <div key={ch.id}>
+                        <button
+                          type="button"
+                          className={`nav-row ${isJoined ? 'active' : ''}`}
+                          onClick={() => onToggleVoiceChannel(ch.id)}
+                        >
+                          {isJoined && (
+                            <span
+                              className="nav-row-accent"
+                              style={{ backgroundColor: 'var(--gold)' }}
+                            />
+                          )}
+                          <span
+                            className="nav-row-icon"
+                            style={{ color: isJoined ? 'var(--gold)' : 'var(--text-muted)' }}
+                          >
+                            <Volume2 size={14} />
+                          </span>
+                          <span className="nav-row-label">{ch.name}</span>
+                          {peersInVoice.length > 0 && (
+                            <span className="nav-unread" style={{ color: 'var(--text-muted)' }}>
+                              {peersInVoice.length}
+                            </span>
+                          )}
+                        </button>
+
+                        {peersInVoice.length > 0 && (
+                          <div className="voice-members">
+                            {peersInVoice.map((memberId) => {
+                              const member = memberMap.get(memberId);
+                              if (!member) return null;
+                              const isSelf = memberId === 'me';
+                              const isMemberMuted = member.muted || (isSelf && effectiveMicMuted);
+                              const isSpeaking =
+                                !isMemberMuted && (member.speaking || isSelf);
+                              return (
+                                <div className="voice-member-row" key={memberId}>
+                                  <div className={isSpeaking ? 'voice-speaking-wrap' : undefined}>
+                                    <AvatarMark
+                                      name={member.displayName}
+                                      runeId={
+                                        isSelf
+                                          ? (currentUser.runeSlots[0] ?? undefined)
+                                          : (member.runeSlots[0] ?? undefined)
+                                      }
+                                      size={21}
+                                      ringColor={isSpeaking ? 'var(--gold)' : undefined}
+                                    />
+                                  </div>
+                                  <span
+                                    style={{
+                                      flex: 1,
+                                      color: isSpeaking ? 'var(--text-strong)' : undefined,
+                                    }}
+                                  >
+                                    {member.displayName}
+                                  </span>
+                                  {isSelf && deafened ? (
+                                    <HeadphoneOff size={12} color="var(--status-dnd)" />
+                                  ) : isMemberMuted ? (
+                                    <MicOff size={12} color="var(--text-muted)" />
+                                  ) : null}
                                 </div>
-                                <span
-                                  style={{
-                                    flex: 1,
-                                    color: isSpeaking ? 'var(--text-strong)' : undefined,
-                                  }}
-                                >
-                                  {member.displayName}
-                                </span>
-                                {isSelf && deafened ? (
-                                  <HeadphoneOff size={12} color="var(--status-dnd)" />
-                                ) : isMemberMuted ? (
-                                  <MicOff size={12} color="var(--text-muted)" />
-                                ) : null}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
           </div>
         </>
       ) : (
@@ -273,7 +327,11 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                       <span className="dm-row-name">{chat.peerName}</span>
                       <span className="dm-row-time">{chat.lastActivity}</span>
                     </div>
-                    <div className="dm-row-preview">{chat.lastMessagePreview}</div>
+                    <div className="dm-row-preview">
+                      {chat.pendingAction
+                        ? 'Ожидает подтверждения уровня…'
+                        : chat.lastMessagePreview}
+                    </div>
                   </div>
                 </button>
               );
@@ -282,19 +340,105 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         </>
       )}
 
-      {/* Compact Voice Bar — Deafen crosses out BOTH Headphones & Mic */}
+      {/* Compact Voice Bar — QoS Signal Popover + Coordinated Deafen/Mic */}
       {joinedVoiceChannelId && (
-        <div className="voice-bar">
-          <div style={{ minWidth: 0 }}>
+        <div className="voice-bar" ref={qosRef} style={{ position: 'relative' }}>
+          <button
+            type="button"
+            className="voice-qos-trigger"
+            onClick={() => setShowQosPopover((v) => !v)}
+            title="Качество сигнала и пресет Opus"
+          >
             <div className="voice-bar-title">
               <span className="voice-live-dot" />
-              <span>{activeVoiceChannel?.name ?? 'Голосовой зал'}</span>
+              <span
+                style={{
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {activeVoiceChannel?.name ?? 'Голосовой зал'}
+              </span>
             </div>
-            <div className="voice-bar-sub">
-              {deafened ? 'Звук и микрофон выкл.' : effectiveMicMuted ? 'Микрофон выкл.' : 'Голос подключён'}
+            <div className="voice-bar-sub" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              <Signal size={11} color="var(--status-online)" style={{ flexShrink: 0 }} />
+              <span
+                style={{
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {deafened
+                  ? 'Звук и микрофон выкл.'
+                  : effectiveMicMuted
+                    ? 'Микрофон выкл.'
+                    : `14 ms · ${activePresetMeta.bitrate}`}
+              </span>
             </div>
-          </div>
-          <div style={{ display: 'flex', gap: 2 }}>
+          </button>
+
+          {showQosPopover && (
+            <div className="voice-qos-popover" role="menu">
+              <div className="topbar-popover-head">
+                <span style={{ whiteSpace: 'nowrap' }}>Качество связи</span>
+                <span
+                  style={{
+                    fontFamily: 'var(--font-mono)',
+                    color: 'var(--status-online)',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  QUIC · 14 ms
+                </span>
+              </div>
+              <div className="qos-metrics-row">
+                <span>Маршрут: P2P</span>
+                <span>Потери: 0.0%</span>
+              </div>
+              <div className="nav-section-title" style={{ padding: '4px 4px 6px' }}>
+                Пресет аудио (Opus)
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                {AUDIO_PRESETS.map((preset) => {
+                  const selected = preset.id === audioPreset;
+                  return (
+                    <button
+                      type="button"
+                      key={preset.id}
+                      className={`msg-type-item ${selected ? 'selected' : ''}`}
+                      onClick={() => {
+                        onChangeAudioPreset(preset.id);
+                        setShowQosPopover(false);
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, color: 'var(--text-strong)' }}>
+                          {preset.label}{' '}
+                          <span
+                            style={{
+                              fontFamily: 'var(--font-mono)',
+                              fontSize: 11,
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            ({preset.bitrate})
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          {preset.desc}
+                        </div>
+                      </div>
+                      {selected && <Check size={12.5} color="var(--gold-hover)" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: 2, flexShrink: 0 }}>
             <button
               type="button"
               className={`icon-btn ${effectiveMicMuted ? 'muted-danger' : ''}`}

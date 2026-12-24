@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useId, useMemo } from 'react';
 import { CARVED_RUNES, CarvedRuneGlyph } from './CarvedRunes';
 
 function hashSeed(seed: string): number {
@@ -18,6 +18,9 @@ interface RuneBrandMarkProps {
  * Chiseled flagship Rune crest in antique gold (tapered carved strokes, NOT thin sticks).
  */
 export const RuneBrandMark: React.FC<RuneBrandMarkProps> = ({ size = 22 }) => {
+  const uid = useId().replace(/:/g, '');
+  const gradId = `brand-gold-${uid}`;
+
   return (
     <svg
       width={size}
@@ -28,7 +31,7 @@ export const RuneBrandMark: React.FC<RuneBrandMarkProps> = ({ size = 22 }) => {
       aria-label="RUNE"
     >
       <defs>
-        <linearGradient id="brandChiselGold" x1="16" y1="3" x2="16" y2="29" gradientUnits="userSpaceOnUse">
+        <linearGradient id={gradId} x1="16" y1="3" x2="16" y2="29" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#DFC47F" />
           <stop offset="52%" stopColor="#AE8E4A" />
           <stop offset="100%" stopColor="#6E5726" />
@@ -36,7 +39,7 @@ export const RuneBrandMark: React.FC<RuneBrandMarkProps> = ({ size = 22 }) => {
       </defs>
       <path
         d="M12.6 4.4L16 8.2L19.4 4.4L22.2 7.2L20.7 8.7L19.3 7.3L17.4 9.5L23 15.8L26.2 19.6L24.5 21L21.8 17.8L17.3 19.9V21.7L21.4 24.7L20.1 26.4L17.3 24.3V28.2L16 29.4L14.7 28.2V24.3L11.9 26.4L10.6 24.7L14.7 21.7V19.9L10.2 17.8L7.5 21L5.8 19.6L9 15.8L14.6 9.5L12.7 7.3L11.3 8.7L9.8 7.2L12.6 4.4ZM16 11.4L12.1 15.8L16 17.6L19.9 15.8L16 11.4Z"
-        fill="url(#brandChiselGold)"
+        fill={`url(#${gradId})`}
         fillRule="evenodd"
         clipRule="evenodd"
       />

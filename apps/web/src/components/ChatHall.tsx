@@ -1,11 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDownRight,
   ArrowUp,
+  Check,
+  ChevronDown,
   CornerUpLeft,
   Eye,
   EyeOff,
   FileArchive,
+  FileUp,
   Flame,
+  HardDriveUpload,
   Hash,
   KeyRound,
   Lock,
@@ -15,11 +20,13 @@ import {
   Pause,
   Pencil,
   Play,
+  Radio,
+  ShieldAlert,
   Trash2,
   X,
-  Check,
 } from 'lucide-react';
 import {
+  canDowngradeChatLevel,
   ChatMessage,
   DirectChat,
   GuildChannel,
@@ -41,17 +48,26 @@ interface ChatHallProps {
   antiSpyBlur: boolean;
   showMembers: boolean;
   selfRuneId?: string;
+  nodeLimitMb: number;
+  isPreviewMode: boolean;
   onUnlockSecretLayer: (password: string) => void;
   onLockSecretLayer: () => void;
   onToggleAntiSpyBlur: () => void;
-  onBurnSuperSecret: () => void;
+  onForceEnableAntiSpyBlur: () => void;
+  onBurnSuperSecret: (burnForBoth: boolean) => void;
+  onProposeDmDowngrade: (dmId: string, newLevel: PrivacyLevel) => void;
+  onAcceptPendingDmAction: (dmId: string) => void;
+  onDeclinePendingDmAction: (dmId: string) => void;
   onSendMessage: (
     text: string,
     privacyLevel: PrivacyLevel,
     replyTo?: { senderName: string; excerpt: string },
   ) => void;
   onSendVoiceNote: (voiceNote: VoiceNote, privacyLevel: PrivacyLevel) => void;
-  onAutoAttachFile: (privacyLevel: PrivacyLevel) => void;
+  onPickFile: (
+    fileInfo: { filename: string; sizeBytes: number; sizeLabel: string },
+    privacyLevel: PrivacyLevel,
+  ) => void;
   onEditMessage: (msgId: string, newBody: string) => void;
   onDeleteMessage: (msgId: string) => void;
   onToggleMembers: () => void;
@@ -71,6 +87,16 @@ function formatDuration(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} ГБ`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
 }
 
 const ALL_LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 'super_secret'];
@@ -141,13 +167,19 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   antiSpyBlur,
   showMembers,
   selfRuneId,
+  nodeLimitMb,
+  isPreviewMode,
   onUnlockSecretLayer,
   onLockSecretLayer,
   onToggleAntiSpyBlur,
+  onForceEnableAntiSpyBlur,
   onBurnSuperSecret,
+  onProposeDmDowngrade,
+  onAcceptPendingDmAction,
+  onDeclinePendingDmAction,
   onSendMessage,
   onSendVoiceNote,
-  onAutoAttachFile,
+  onPickFile,
   onEditMessage,
   onDeleteMessage,
   onToggleMembers,
@@ -160,6 +192,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [isBurning, setIsBurning] = useState(false);
 
   const [showTypeMenu, setShowTypeMenu] = useState(false);
+  const [showPrivacyMenu, setShowPrivacyMenu] = useState(false);
+  const [showBurnMenu, setShowBurnMenu] = useState(false);
+  const [showAttachMenu, setShowAttachMenu] = useState(false);
 
   // Voice recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -167,6 +202,10 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [recordedBars, setRecordedBars] = useState<number[]>([]);
 
   const pickerRef = useRef<HTMLDivElement | null>(null);
+  const privacyMenuRef = useRef<HTMLDivElement | null>(null);
+  const burnMenuRef = useRef<HTMLDivElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const chatFloor: PrivacyLevel =
     mode === 'guild' ? (channel.privacyType ?? 'common') : dmChat.chatType;
@@ -179,21 +218,49 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     setReplyTo(null);
     setEditingId(null);
     setShowTypeMenu(false);
+    setShowPrivacyMenu(false);
+    setShowBurnMenu(false);
+    setShowAttachMenu(false);
     setIsRecording(false);
     setRecordSeconds(0);
   }, [chatFloor, scopeKey]);
 
-  // Close message-type popup on outside click
+  // Automatic anti-spy re-blur when window loses focus or tab becomes hidden
   useEffect(() => {
-    if (!showTypeMenu) return;
+    if (chatFloor !== 'secret' && chatFloor !== 'super_secret') return;
+    const handleBlur = () => onForceEnableAntiSpyBlur();
+    const handleVisibility = () => {
+      if (document.hidden) onForceEnableAntiSpyBlur();
+    };
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('blur', handleBlur);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [chatFloor, onForceEnableAntiSpyBlur]);
+
+  // Close popovers on outside click
+  useEffect(() => {
+    if (!showTypeMenu && !showPrivacyMenu && !showBurnMenu && !showAttachMenu) return;
     const handleOutside = (e: MouseEvent) => {
-      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (pickerRef.current && !pickerRef.current.contains(target)) {
         setShowTypeMenu(false);
+      }
+      if (privacyMenuRef.current && !privacyMenuRef.current.contains(target)) {
+        setShowPrivacyMenu(false);
+      }
+      if (burnMenuRef.current && !burnMenuRef.current.contains(target)) {
+        setShowBurnMenu(false);
+      }
+      if (attachMenuRef.current && !attachMenuRef.current.contains(target)) {
+        setShowAttachMenu(false);
       }
     };
     window.addEventListener('mousedown', handleOutside);
     return () => window.removeEventListener('mousedown', handleOutside);
-  }, [showTypeMenu]);
+  }, [showTypeMenu, showPrivacyMenu, showBurnMenu, showAttachMenu]);
 
   // Live timer & animated bars while recording voice message
   useEffect(() => {
@@ -215,7 +282,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     }
   }, [messages.length, scopeKey]);
 
+  const superSecretBlockedOffline =
+    mode === 'dm' && selectedMsgType === 'super_secret' && dmChat.peerStatus === 'offline';
+
   const handleStartRecording = () => {
+    if (superSecretBlockedOffline) return;
     setIsRecording(true);
     setRecordSeconds(1);
     setRecordedBars([34, 62, 48, 76, 54, 40, 68, 82]);
@@ -248,6 +319,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (superSecretBlockedOffline) return;
     if (isRecording) {
       handleFinishRecording();
       return;
@@ -259,10 +331,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     setReplyTo(null);
   };
 
-  const handleBurn = () => {
+  const handleBurn = (burnForBoth: boolean) => {
+    setShowBurnMenu(false);
     setIsBurning(true);
     window.setTimeout(() => {
-      onBurnSuperSecret();
+      onBurnSuperSecret(burnForBoth);
       setIsBurning(false);
     }, 500);
   };
@@ -272,9 +345,33 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     (chatFloor === 'secret' || chatFloor === 'super_secret') && antiSpyBlur;
 
   const activeColor = PRIVACY_META[chatFloor].colorVar;
+  const downgradeTargets = ALL_LEVELS.filter((lvl) =>
+    canDowngradeChatLevel(dmChat.chatType, lvl),
+  );
 
   return (
     <main className="chat-main">
+      {/* Hidden native file input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            onPickFile(
+              {
+                filename: file.name,
+                sizeBytes: file.size,
+                sizeLabel: formatBytes(file.size),
+              },
+              selectedMsgType,
+            );
+          }
+          e.target.value = '';
+        }}
+      />
+
       {/* Clean Top Bar */}
       <header
         className="chat-topbar"
@@ -300,13 +397,86 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </>
           ) : (
             <>
-              <span
-                style={{ display: 'inline-flex' }}
-                title={PRIVACY_META[dmChat.chatType].title}
-              >
-                <PrivacyIcon level={dmChat.chatType} size={15} />
-              </span>
               <h1 className="chat-topbar-title">{dmChat.peerName}</h1>
+              <span className="chat-topbar-sep" />
+
+              {/* Unified DM Privacy Badge + Downgrade-Only Popover */}
+              <div className="topbar-popover-anchor" ref={privacyMenuRef}>
+                <button
+                  type="button"
+                  className={`dm-privacy-pill ${showPrivacyMenu ? 'open' : ''}`}
+                  style={{ borderColor: `color-mix(in srgb, ${activeColor} 45%, transparent)` }}
+                  onClick={() => setShowPrivacyMenu((v) => !v)}
+                  title="Уровень приватности чата (можно понизить, но нельзя повысить)"
+                >
+                  <PrivacyIcon level={dmChat.chatType} size={12.5} />
+                  <span>{PRIVACY_META[dmChat.chatType].shortTitle}</span>
+                  <ChevronDown size={11.5} color="var(--text-muted)" />
+                </button>
+
+                {showPrivacyMenu && (
+                  <div className="topbar-popover" role="menu">
+                    <div className="topbar-popover-head">
+                      <span>Приватность чата</span>
+                      <span style={{ color: activeColor, fontWeight: 500 }}>
+                        {PRIVACY_META[dmChat.chatType].shortTitle}
+                      </span>
+                    </div>
+
+                    <p className="topbar-popover-desc">
+                      Уровень единый для обоих собеседников.{' '}
+                      {dmChat.chatType === 'super_secret'
+                        ? 'Эфемерная сессия неизменяема и не может быть переведена в другой тип.'
+                        : 'Понизить уровень можно по взаимному согласию. Повысить существующий чат нельзя — откройте новый.'}
+                    </p>
+
+                    {dmChat.chatType !== 'super_secret' && (
+                      <div className="topbar-popover-list">
+                        {ALL_LEVELS.filter((lvl) => lvl !== 'super_secret').map((lvl) => {
+                          const isCurrent = lvl === dmChat.chatType;
+                          const canLower = canDowngradeChatLevel(dmChat.chatType, lvl);
+                          const isHigher = PRIVACY_RANK[lvl] > PRIVACY_RANK[dmChat.chatType];
+                          const meta = PRIVACY_META[lvl];
+
+                          return (
+                            <button
+                              key={lvl}
+                              type="button"
+                              disabled={!canLower}
+                              className={`msg-type-item ${isCurrent ? 'selected' : ''} ${!canLower && !isCurrent ? 'locked' : ''}`}
+                              onClick={() => {
+                                if (!canLower) return;
+                                onProposeDmDowngrade(dmChat.id, lvl);
+                                setShowPrivacyMenu(false);
+                              }}
+                            >
+                              <span className="msg-type-item-icon">
+                                <PrivacyIcon level={lvl} size={13} />
+                              </span>
+                              <span className="msg-type-item-label">
+                                {canLower ? `Понизить до ${meta.shortTitle}` : meta.title}
+                              </span>
+                              {isCurrent ? (
+                                <Check size={12} color="var(--gold-hover)" />
+                              ) : canLower ? (
+                                <ArrowDownRight size={12.5} color="var(--gold-hover)" />
+                              ) : isHigher ? (
+                                <Lock size={11} color="var(--text-faint)" />
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {downgradeTargets.length === 0 && dmChat.chatType === 'common' && (
+                      <div className="topbar-popover-note">
+                        Это минимальный уровень. Для Shadow или Secret создайте отдельный чат.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </>
           )}
         </div>
@@ -328,23 +498,56 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               type="button"
               className="icon-btn"
               onClick={onLockSecretLayer}
-              title="Запереть чат"
+              title="Запереть секретный слой"
             >
               <Lock size={14} />
             </button>
           )}
 
           {chatFloor === 'super_secret' && (
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={handleBurn}
-              disabled={messages.length === 0}
-              title="Сжечь сессию"
-              style={{ color: messages.length > 0 ? 'var(--priv-super)' : undefined }}
-            >
-              <Flame size={15} />
-            </button>
+            <div className="topbar-popover-anchor" ref={burnMenuRef}>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setShowBurnMenu((v) => !v)}
+                disabled={messages.length === 0}
+                title="Сжечь эфемерную сессию"
+                style={{ color: messages.length > 0 ? 'var(--priv-super)' : undefined }}
+              >
+                <Flame size={15} />
+              </button>
+
+              {showBurnMenu && (
+                <div className="topbar-popover align-right" role="menu">
+                  <div className="topbar-popover-head">
+                    <span>Сжечь Super Secret</span>
+                  </div>
+                  <p className="topbar-popover-desc">
+                    Ключи сессии и переписка в оперативной памяти будут обнулены безвозвратно.
+                  </p>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 32, justifyContent: 'flex-start', borderRadius: 9 }}
+                      onClick={() => handleBurn(false)}
+                    >
+                      <Flame size={13} color="var(--priv-super)" />
+                      <span>Сжечь только у себя</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      style={{ height: 32, justifyContent: 'flex-start', borderRadius: 9 }}
+                      onClick={() => handleBurn(true)}
+                    >
+                      <Flame size={13} />
+                      <span>Сжечь у обоих (BurnForBoth)</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           {mode === 'guild' && (
@@ -359,6 +562,84 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           )}
         </div>
       </header>
+
+      {/* Mutual Consent Banner for DM Invite or Chat Privacy Downgrade */}
+      {mode === 'dm' && dmChat.pendingAction && !isSecretLocked && (
+        <div className="consent-banner">
+          <div className="consent-banner-inner">
+            <div className="consent-banner-text">
+              <PrivacyIcon
+                level={
+                  dmChat.pendingAction.kind === 'downgrade'
+                    ? dmChat.pendingAction.toLevel
+                    : dmChat.pendingAction.chatLevel
+                }
+                size={14}
+              />
+              {dmChat.pendingAction.kind === 'downgrade' ? (
+                <span>
+                  {dmChat.pendingAction.initiator === 'self' ? (
+                    <>
+                      Запрос на понижение чата:{' '}
+                      <strong>{PRIVACY_META[dmChat.pendingAction.fromLevel].shortTitle}</strong> →{' '}
+                      <strong>{PRIVACY_META[dmChat.pendingAction.toLevel].shortTitle}</strong>.
+                      Ожидание подписи {dmChat.peerName}…
+                    </>
+                  ) : (
+                    <>
+                      <strong>{dmChat.peerName}</strong> предлагает понизить приватность чата:{' '}
+                      <strong>{PRIVACY_META[dmChat.pendingAction.fromLevel].shortTitle}</strong> →{' '}
+                      <strong>{PRIVACY_META[dmChat.pendingAction.toLevel].shortTitle}</strong>.
+                      Старые сообщения сохранят текущий уровень.
+                    </>
+                  )}
+                </span>
+              ) : (
+                <span>
+                  {dmChat.pendingAction.initiator === 'self' ? (
+                    <>
+                      Приглашение в чат уровня{' '}
+                      <strong>{PRIVACY_META[dmChat.pendingAction.chatLevel].shortTitle}</strong>{' '}
+                      отправлено {dmChat.peerName}.
+                    </>
+                  ) : (
+                    <>
+                      <strong>{dmChat.peerName}</strong> приглашает открыть чат уровня{' '}
+                      <strong>{PRIVACY_META[dmChat.pendingAction.chatLevel].shortTitle}</strong>.
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
+
+            <div className="consent-banner-actions">
+              {(dmChat.pendingAction.initiator === 'peer' || isPreviewMode) && (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ height: 28, padding: '0 12px', fontSize: 12 }}
+                  onClick={() => onAcceptPendingDmAction(dmChat.id)}
+                >
+                  <Check size={12.5} />
+                  <span>
+                    {dmChat.pendingAction.initiator === 'peer'
+                      ? 'Принять'
+                      : 'Симулировать согласие'}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                onClick={() => onDeclinePendingDmAction(dmChat.id)}
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Secret Gate OR Messages */}
       {isSecretLocked ? (
@@ -375,13 +656,13 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               <RuneBrandMark size={30} />
             </div>
             <h3>Секретный чат</h3>
-            <p>Введите локальный пароль устройства, чтобы открыть переписку.</p>
+            <p>Введите локальный пароль Secret-слоя устройства, чтобы расшифровать переписку.</p>
             <input
               type="password"
               className="field-input"
               value={secretPassword}
               onChange={(e) => setSecretPassword(e.target.value)}
-              placeholder="Пароль"
+              placeholder="Пароль Secret-слоя"
               autoFocus
             />
             <button
@@ -410,7 +691,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     color: 'var(--text-faint)',
                   }}
                 >
-                  Сообщений пока нет
+                  {chatFloor === 'super_secret'
+                    ? 'Эфемерная сессия пуста — история не записывается на диск'
+                    : 'Сообщений пока нет'}
                 </div>
               )}
 
@@ -507,11 +790,22 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       {msg.attachment && (
                         <div className="file-card">
                           <div className="file-icon">
-                            <FileArchive size={15} />
+                            {msg.attachment.deliveryMode === 'p2p' ? (
+                              <Radio size={15} color="var(--priv-shadow)" />
+                            ) : (
+                              <FileArchive size={15} />
+                            )}
                           </div>
-                          <div style={{ minWidth: 0 }}>
+                          <div style={{ minWidth: 0, flex: 1 }}>
                             <div className="file-name">{msg.attachment.filename}</div>
-                            <div className="file-size">{msg.attachment.sizeLabel}</div>
+                            <div className="file-size">
+                              {msg.attachment.sizeLabel}
+                              {msg.attachment.deliveryMode === 'p2p'
+                                ? ' · P2P (0 байт на ноде)'
+                                : msg.attachment.storageNode
+                                  ? ` · ${msg.attachment.storageNode}`
+                                  : ''}
+                            </div>
                           </div>
                         </div>
                       )}
@@ -568,9 +862,19 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </div>
           </div>
 
-          {/* Composer with ALWAYS-AVAILABLE Privacy Popup (locked lower tiers) + Voice Recording */}
+          {/* Composer with ALWAYS-AVAILABLE Privacy Popup (locked lower tiers) + Real File Picker + Voice Recording */}
           <form className="composer-wrap" onSubmit={handleSubmit}>
             <div className="composer-inner">
+              {superSecretBlockedOffline && (
+                <div className="composer-warn-strip">
+                  <ShieldAlert size={13.5} color="var(--priv-super)" />
+                  <span>
+                    {dmChat.peerName} не в сети — сообщения Super Secret передаются только напрямую
+                    онлайн и не сохраняются в очередь.
+                  </span>
+                </div>
+              )}
+
               {replyTo && (
                 <div className="composer-reply-strip">
                   <span>
@@ -628,15 +932,61 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                   </>
                 ) : (
                   <>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      style={{ width: 34, height: 34 }}
-                      onClick={() => onAutoAttachFile(selectedMsgType)}
-                      title="Прикрепить файл"
-                    >
-                      <Paperclip size={15} />
-                    </button>
+                    {/* Attachment picker popover (real file + heavy >25MB demo) */}
+                    <div className="msg-type-picker" ref={attachMenuRef}>
+                      <button
+                        type="button"
+                        className={`icon-btn ${showAttachMenu ? 'active' : ''}`}
+                        style={{ width: 34, height: 34 }}
+                        onClick={() => setShowAttachMenu((v) => !v)}
+                        title="Прикрепить файл"
+                      >
+                        <Paperclip size={15} />
+                      </button>
+
+                      {showAttachMenu && (
+                        <div className="msg-type-popup" style={{ minWidth: 248 }} role="menu">
+                          <div className="msg-type-popup-title">
+                            Прикрепить файл (лимит ноды {nodeLimitMb} МБ)
+                          </div>
+                          <button
+                            type="button"
+                            className="msg-type-item"
+                            onClick={() => {
+                              setShowAttachMenu(false);
+                              fileInputRef.current?.click();
+                            }}
+                          >
+                            <span className="msg-type-item-icon">
+                              <FileUp size={13.5} color="var(--gold-hover)" />
+                            </span>
+                            <span className="msg-type-item-label">Выбрать файл с диска…</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="msg-type-item"
+                            onClick={() => {
+                              setShowAttachMenu(false);
+                              onPickFile(
+                                {
+                                  filename: 'rune-release-v1.bundle',
+                                  sizeBytes: 84 * 1024 * 1024,
+                                  sizeLabel: '84.0 МБ',
+                                },
+                                selectedMsgType,
+                              );
+                            }}
+                          >
+                            <span className="msg-type-item-icon">
+                              <HardDriveUpload size={13.5} color="var(--priv-shadow)" />
+                            </span>
+                            <span className="msg-type-item-label">
+                              Тест тяжёлого файла (84 МБ)
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
                     {/* Message-Type Picker: ALWAYS opens popup & lists all 4 tiers (lower ones locked!) */}
                     <div className="msg-type-picker" ref={pickerRef}>
@@ -692,11 +1042,14 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     <input
                       className="composer-input"
                       value={draft}
+                      disabled={superSecretBlockedOffline}
                       onChange={(e) => setDraft(e.target.value)}
                       placeholder={
-                        mode === 'guild'
-                          ? `Написать в #${channel.name}`
-                          : `Написать ${dmChat.peerName}`
+                        superSecretBlockedOffline
+                          ? 'Ожидание выхода собеседника в сеть…'
+                          : mode === 'guild'
+                            ? `Написать в #${channel.name}`
+                            : `Написать ${dmChat.peerName}`
                       }
                     />
 
@@ -705,6 +1058,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       type="button"
                       className="icon-btn"
                       style={{ width: 34, height: 34 }}
+                      disabled={superSecretBlockedOffline}
                       onClick={handleStartRecording}
                       title="Записать голосовое сообщение"
                     >
@@ -714,7 +1068,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     <button
                       type="submit"
                       className="send-circle-btn"
-                      disabled={!draft.trim()}
+                      disabled={!draft.trim() || superSecretBlockedOffline}
                       title="Отправить"
                     >
                       <ArrowUp size={16} strokeWidth={1.85} />

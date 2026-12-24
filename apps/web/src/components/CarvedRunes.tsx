@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 
 export interface CarvedRuneDef {
   id: string;
@@ -99,7 +99,8 @@ export const CarvedRuneGlyph: React.FC<CarvedRuneGlyphProps> = ({
   glowing = true,
 }) => {
   const rune = getRuneById(runeId);
-  const gradId = `cg-${runeId}-${size}`;
+  const uid = useId().replace(/:/g, '');
+  const gradId = `cg-${runeId}-${uid}`;
 
   return (
     <svg
@@ -160,8 +161,12 @@ export const CarvedRuneSlot: React.FC<CarvedRuneSlotProps> = ({
   onClick,
 }) => {
   const rune = runeId ? getRuneById(runeId) : null;
-  const dim = size === 'lg' ? 76 : 58;
-  const glyphSize = size === 'lg' ? 36 : 26;
+  const uid = useId().replace(/:/g, '');
+  const cavityId = `sc-${uid}`;
+  const basaltId = `bs-${uid}`;
+  const emberId = `se-${uid}`;
+  const dim = size === 'lg' ? 68 : 52;
+  const glyphSize = size === 'lg' ? 32 : 24;
 
   return (
     <button
@@ -184,17 +189,17 @@ export const CarvedRuneSlot: React.FC<CarvedRuneSlotProps> = ({
         aria-hidden="true"
       >
         <defs>
-          <linearGradient id="socketCavity" x1="12" y1="6" x2="68" y2="74" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#040405" />
-            <stop offset="100%" stopColor="#0d0d10" />
+          <linearGradient id={cavityId} x1="12" y1="6" x2="68" y2="74" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#040507" />
+            <stop offset="100%" stopColor="#0e1217" />
           </linearGradient>
-          <linearGradient id="basaltStone" x1="18" y1="12" x2="62" y2="68" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#1c1c20" />
-            <stop offset="48%" stopColor="#101013" />
-            <stop offset="100%" stopColor="#060608" />
+          <linearGradient id={basaltId} x1="18" y1="12" x2="62" y2="68" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#20252d" />
+            <stop offset="50%" stopColor="#121419" />
+            <stop offset="100%" stopColor="#060709" />
           </linearGradient>
-          <radialGradient id="socketEmber" cx="50%" cy="50%" r="48%">
-            <stop offset="0%" stopColor="#b8954c" stopOpacity="0.26" />
+          <radialGradient id={emberId} cx="50%" cy="50%" r="48%">
+            <stop offset="0%" stopColor="#c4a154" stopOpacity="0.28" />
             <stop offset="65%" stopColor="#85682c" stopOpacity="0.06" />
             <stop offset="100%" stopColor="#000000" stopOpacity="0" />
           </radialGradient>
@@ -203,27 +208,27 @@ export const CarvedRuneSlot: React.FC<CarvedRuneSlotProps> = ({
         {/* Outer chiseled octagonal recess */}
         <path
           d="M23 3H57L77 23V57L57 77H23L3 57V23L23 3Z"
-          fill="url(#socketCavity)"
-          stroke={selected ? 'rgba(184, 155, 90, 0.65)' : 'rgba(255, 255, 255, 0.11)'}
+          fill={`url(#${cavityId})`}
+          stroke={selected ? 'rgba(184, 155, 90, 0.7)' : 'rgba(206, 220, 236, 0.12)'}
           strokeWidth="1.4"
         />
         {/* Inner shadow bevel (sunken slot depth) */}
         <path
           d="M25.5 7.5H54.5L72.5 25.5V54.5L54.5 72.5H25.5L7.5 54.5V25.5L25.5 7.5Z"
-          fill={rune ? 'url(#basaltStone)' : '#040406'}
-          stroke={rune ? 'rgba(160, 132, 71, 0.28)' : 'rgba(255, 255, 255, 0.05)'}
+          fill={rune ? `url(#${basaltId})` : '#040507'}
+          stroke={rune ? 'rgba(160, 132, 71, 0.30)' : 'rgba(255, 255, 255, 0.055)'}
           strokeWidth="1.1"
         />
-        {/* Subtle inner bevel highlight along top-left stone facet */}
+        {/* Subtle inner bevel highlight along top-left frost-basalt stone facet */}
         {rune && (
           <>
             <path
               d="M26 9.5H54L70.5 26"
-              stroke="rgba(255, 246, 224, 0.12)"
+              stroke="rgba(220, 234, 248, 0.14)"
               strokeWidth="1"
               strokeLinecap="round"
             />
-            <circle cx="40" cy="40" r="28" fill="url(#socketEmber)" className="socket-glow-layer" />
+            <circle cx="40" cy="40" r="28" fill={`url(#${emberId})`} className="socket-glow-layer" />
           </>
         )}
       </svg>
