@@ -1,0 +1,1149 @@
+use std::collections::HashMap;
+
+use rune_core::{
+    identity::{
+        import_profile_backup, sign_account_tombstone, sign_device_certificate,
+        sign_device_revocation, verify_account_tombstone,
+    },
+    keys::{DeviceKeyPair, IdentityKeyPair, MasterSeed, SeedWordCount, VaultKey},
+    lock::{
+        DataEncryptionKey, DeviceLockRecord, KdfParams, SecretLayerConfig, SecretLayerKey,
+        SuperSecretSessionBuffer, UnlockOutcome,
+    },
+    outbox::{
+        SealedPeerPacket, decrypt_secret_local_copy, encrypt_secret_local_copy, seal_for_peer,
+    },
+};
+use rune_proto::{
+    AccountTombstone, ChannelId, DeviceCertificate, DeviceRevocation, EncryptedProfileBackup,
+    LocalProfileSummary, MessageId, PrivacyLevel, RuneId, SocialGraph, WipePolicy, WipeTarget,
+    X25519PublicKeyBytes, validate_message_level,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::{
+    error::DaemonError,
+    storage::{DaemonStorage, StoredEncryptedMessage, StoredOutboxItem, StoredProfileRow},
+};
+
+const AAD_PROFILE_SECRETS: &[u8] = b"rune:v1:daemon:profile-secrets";
+const AAD_SOCIAL_GRAPH: &[u8] = b"rune:v1:daemon:social-graph";
+const AAD_MLS_STATE: &[u8] = b"rune:v1:daemon:mls-state:";
+const AAD_LOCAL_MSG: &[u8] = b"rune:v1:daemon:local-msg";
+const AAD_SECRET_MSG: &[u8] = b"rune:v1:daemon:secret-msg";
+const AAD_OUTBOX_LOCAL: &[u8] = b"rune:v1:daemon:outbox-local";
+pub(crate) const AAD_SEALED_OUTBOX: &[u8] = b"rune:v1:daemon:sealed-p2p-dm";
+
+fn message_aad(
+    prefix: &[u8],
+    msg_id: &MessageId,
+    scope_id: &str,
+    channel_id: &ChannelId,
+    sender: &RuneId,
+    level: PrivacyLevel,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(prefix.len() + scope_id.len() + 65);
+    aad.extend_from_slice(prefix);
+    aad.extend_from_slice(msg_id.0.as_bytes());
+    aad.extend_from_slice(scope_id.as_bytes());
+    aad.extend_from_slice(channel_id.0.as_bytes());
+    aad.extend_from_slice(sender.0.as_bytes());
+    aad.push(level as u8);
+    aad
+}
+
+/// Sensitive profile key bundle stored DEK-encrypted inside `profiles.encrypted_secrets_ct`.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct ProfileSecretBundle {
+    identity_secret: [u8; 32],
+    vault_key: [u8; 32],
+    device_ed25519_secret: [u8; 32],
+    device_x25519_secret: [u8; 32],
+    #[zeroize(skip)]
+    device_cert: DeviceCertificate,
+}
+
+/// Active unlocked profile session kept strictly in RAM (zeroized on lock/drop).
+pub struct UnlockedProfileSession {
+    pub profile_id: Uuid,
+    pub display_name: String,
+    pub dek: DataEncryptionKey,
+    pub identity: IdentityKeyPair,
+    pub vault_key: VaultKey,
+    pub device: DeviceKeyPair,
+    pub device_cert: DeviceCertificate,
+    pub social_graph: SocialGraph,
+    /// RAM-only key for `PrivacyLevel::Secret` (never persisted to disk!).
+    pub secret_key: Option<SecretLayerKey>,
+    /// Strictly RAM-only `PrivacyLevel::SuperSecret` buffers keyed by peer `RuneId`.
+    pub super_secret_sessions: HashMap<RuneId, SuperSecretSessionBuffer>,
+}
+
+/// Plaintext message returned to UI / engine after local decryption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecryptedLocalMessage {
+    pub msg_id: MessageId,
+    pub scope_id: String,
+    pub channel_id: ChannelId,
+    pub privacy_level: PrivacyLevel,
+    pub sender_pubkey: RuneId,
+    pub body: String,
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
+    pub is_deleted: bool,
+}
+
+/// Result returned when creating a brand-new account.
+#[derive(Debug)]
+pub struct CreatedAccount {
+    pub profile_id: Uuid,
+    pub rune_id: RuneId,
+    pub mnemonic: String,
+    pub device_cert: DeviceCertificate,
+}
+
+/// Result returned when unlocking a profile.
+#[derive(Debug)]
+pub enum ProfileUnlockResult {
+    Unlocked {
+        profile_id: Uuid,
+        rune_id: RuneId,
+        display_name: String,
+    },
+    DuressWiped {
+        profile_id: Uuid,
+        rune_id: RuneId,
+        target: WipeTarget,
+    },
+    MaxAttemptsWiped {
+        profile_id: Uuid,
+        rune_id: RuneId,
+        target: WipeTarget,
+    },
+    InvalidPassword {
+        failed_attempts: u8,
+        remaining: Option<u8>,
+    },
+}
+
+/// Manages local multi-account profiles, device lock (`Argon2id` → `DEK`), `Secret`/`SuperSecret`
+/// layers, offline-first Forward-Encrypted Outbox, `Duress`/`Wipe`, and `AccountTombstone` self-wipe.
+pub struct ProfileManager {
+    storage: DaemonStorage,
+    kdf: KdfParams,
+    active: Option<UnlockedProfileSession>,
+}
+
+impl ProfileManager {
+    pub fn new(storage: DaemonStorage, kdf: KdfParams) -> Self {
+        Self {
+            storage,
+            kdf,
+            active: None,
+        }
+    }
+
+    pub fn storage(&self) -> &DaemonStorage {
+        &self.storage
+    }
+
+    pub fn active_session(&self) -> Option<&UnlockedProfileSession> {
+        self.active.as_ref()
+    }
+
+    pub fn active_session_mut(&mut self) -> Option<&mut UnlockedProfileSession> {
+        self.active.as_mut()
+    }
+
+    /// Lists only non-hidden local profiles for the login switcher screen.
+    pub async fn list_visible_profiles(&self) -> Result<Vec<LocalProfileSummary>, DaemonError> {
+        let rows = self.storage.list_profiles(false).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| LocalProfileSummary {
+                profile_id: r.profile_id,
+                rune_id: r.rune_id,
+                display_name: r.display_name,
+                biometric_enabled: r.biometric_enabled,
+            })
+            .collect())
+    }
+
+    /// Creates a new account (nickname + local device password -> BIP-39 Перворуна + 1st Device Rune).
+    /// Note: the mnemonic phrase is returned ONCE for user backup and is NEVER stored on disk.
+    pub async fn create_account(
+        &mut self,
+        display_name: impl Into<String>,
+        local_password: &str,
+        hidden: bool,
+        words: SeedWordCount,
+        device_label: impl Into<String>,
+        now: i64,
+    ) -> Result<CreatedAccount, DaemonError> {
+        let (seed, mnemonic) = MasterSeed::generate(words)?;
+        let display_name = display_name.into();
+        let (profile_id, rune_id, device_cert) = self
+            .initialize_profile_from_seed(
+                &seed,
+                display_name,
+                local_password,
+                hidden,
+                device_label.into(),
+                None,
+                now,
+            )
+            .await?;
+
+        Ok(CreatedAccount {
+            profile_id,
+            rune_id,
+            mnemonic,
+            device_cert,
+        })
+    }
+
+    /// Recovers an account from an existing BIP-39 mnemonic phrase with a fresh local device password.
+    pub async fn recover_from_seed(
+        &mut self,
+        mnemonic: &str,
+        display_name: impl Into<String>,
+        local_password: &str,
+        hidden: bool,
+        device_label: impl Into<String>,
+        now: i64,
+    ) -> Result<(Uuid, RuneId, DeviceCertificate), DaemonError> {
+        let seed = MasterSeed::from_mnemonic(mnemonic)?;
+        self.initialize_profile_from_seed(
+            &seed,
+            display_name.into(),
+            local_password,
+            hidden,
+            device_label.into(),
+            None,
+            now,
+        )
+        .await
+    }
+
+    /// Restores an account from a portable `.rune-profile` encrypted backup file (must include seed).
+    pub async fn import_backup_file(
+        &mut self,
+        backup: &EncryptedProfileBackup,
+        backup_password: &str,
+        local_password: &str,
+        hidden: bool,
+        device_label: impl Into<String>,
+        now: i64,
+    ) -> Result<(Uuid, RuneId, DeviceCertificate), DaemonError> {
+        let (graph, mnemonic_opt) = import_profile_backup(backup, backup_password, self.kdf)?;
+        let mnemonic = mnemonic_opt.ok_or_else(|| {
+            DaemonError::InvalidState(
+                "backup file does not contain seed; unlock existing profile to import contacts only"
+                    .into(),
+            )
+        })?;
+        let seed = MasterSeed::from_mnemonic(&mnemonic)?;
+        let display_name = graph.display_name.clone();
+        self.initialize_profile_from_seed(
+            &seed,
+            display_name,
+            local_password,
+            hidden,
+            device_label.into(),
+            Some(graph),
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn initialize_profile_from_seed(
+        &mut self,
+        seed: &MasterSeed,
+        display_name: String,
+        local_password: &str,
+        hidden: bool,
+        device_label: String,
+        existing_graph: Option<SocialGraph>,
+        now: i64,
+    ) -> Result<(Uuid, RuneId, DeviceCertificate), DaemonError> {
+        let identity = seed.derive_identity_keypair()?;
+        let rune_id = identity.rune_id();
+        if self.storage.has_account_tombstone(&rune_id).await? {
+            return Err(DaemonError::AccountTombstoned);
+        }
+
+        let vault_key = seed.derive_vault_key()?;
+        let device = DeviceKeyPair::generate();
+        let device_cert = sign_device_certificate(&identity, &device, device_label, now)?;
+        let (lock_record, dek) = DeviceLockRecord::create(
+            local_password,
+            self.kdf,
+            WipePolicy::default(),
+        )?;
+
+        let profile_id = Uuid::new_v4();
+        let (dev_ed, dev_x) = device.to_secret_bytes();
+        let secrets = ProfileSecretBundle {
+            identity_secret: identity.to_secret_bytes(),
+            vault_key: *vault_key.as_bytes(),
+            device_ed25519_secret: dev_ed,
+            device_x25519_secret: dev_x,
+            device_cert: device_cert.clone(),
+        };
+        let secrets_raw = Zeroizing::new(
+            postcard::to_allocvec(&secrets)
+                .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?,
+        );
+        let (sec_nonce, sec_ct) = dek.encrypt(&secrets_raw, AAD_PROFILE_SECRETS)?;
+
+        let graph = existing_graph.unwrap_or_else(|| SocialGraph::new(display_name.clone(), now));
+        let graph_raw = Zeroizing::new(
+            postcard::to_allocvec(&graph)
+                .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?,
+        );
+        let (g_nonce, g_ct) = dek.encrypt(&graph_raw, AAD_SOCIAL_GRAPH)?;
+
+        self.storage
+            .insert_profile(&StoredProfileRow {
+                profile_id,
+                rune_id,
+                display_name: display_name.clone(),
+                is_hidden: hidden,
+                biometric_enabled: false,
+                lock_record,
+                secret_config: None,
+                encrypted_secrets_nonce: sec_nonce,
+                encrypted_secrets_ct: sec_ct,
+                created_at: now,
+            })
+            .await?;
+
+        self.storage
+            .save_encrypted_social_graph(profile_id, &g_nonce, &g_ct, now)
+            .await?;
+
+        self.active = Some(UnlockedProfileSession {
+            profile_id,
+            display_name,
+            dek,
+            identity,
+            vault_key,
+            device,
+            device_cert: device_cert.clone(),
+            social_graph: graph,
+            secret_key: None,
+            super_secret_sessions: HashMap::new(),
+        });
+
+        Ok((profile_id, rune_id, device_cert))
+    }
+
+    /// Unlocks a specific profile (`Some(profile_id)`) or searches hidden profiles (`None`) by password.
+    /// Executes silent `Duress` wipe or `MaxAttemptsWipe` automatically when triggered.
+    pub async fn unlock_profile(
+        &mut self,
+        profile_id: Option<Uuid>,
+        password: &str,
+    ) -> Result<ProfileUnlockResult, DaemonError> {
+        let mut row = match profile_id {
+            Some(id) => self
+                .storage
+                .get_profile(id)
+                .await?
+                .ok_or(DaemonError::ProfileNotFound)?,
+            None => {
+                // Hidden-profile login: try matching password/duress across hidden profiles only.
+                let all = self.storage.list_profiles(true).await?;
+                let mut matched = None;
+                for mut candidate in all.into_iter().filter(|p| p.is_hidden) {
+                    let probe_outcome = candidate.lock_record.unlock(password)?;
+                    if matches!(
+                        probe_outcome,
+                        UnlockOutcome::Unlocked(_) | UnlockOutcome::DuressTriggered(_)
+                    ) {
+                        // Reload fresh row so we execute unlock state transitions exactly once below.
+                        matched = self.storage.get_profile(candidate.profile_id).await?;
+                        break;
+                    }
+                }
+                match matched {
+                    Some(r) => r,
+                    None => {
+                        // Increment wrong-attempt counters on hidden profiles so `max_wrong_attempts`
+                        // protects hidden accounts from brute-force too.
+                        let hidden_rows: Vec<_> = self
+                            .storage
+                            .list_profiles(true)
+                            .await?
+                            .into_iter()
+                            .filter(|p| p.is_hidden)
+                            .collect();
+                        let mut max_failed = 1u8;
+                        let mut min_remaining: Option<u8> = None;
+                        for mut h in hidden_rows {
+                            let res = h.lock_record.unlock(password)?;
+                            self.storage
+                                .update_lock_record(h.profile_id, &h.lock_record)
+                                .await?;
+                            match res {
+                                UnlockOutcome::MaxAttemptsWipe(target) => {
+                                    self.storage
+                                        .execute_selective_wipe(h.profile_id, &target)
+                                        .await?;
+                                    return Ok(ProfileUnlockResult::MaxAttemptsWiped {
+                                        profile_id: h.profile_id,
+                                        rune_id: h.rune_id,
+                                        target,
+                                    });
+                                }
+                                UnlockOutcome::InvalidPassword {
+                                    failed_attempts,
+                                    remaining,
+                                } => {
+                                    max_failed = max_failed.max(failed_attempts);
+                                    if let Some(rem) = remaining {
+                                        min_remaining = Some(
+                                            min_remaining.map_or(rem, |prev| prev.min(rem)),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        return Ok(ProfileUnlockResult::InvalidPassword {
+                            failed_attempts: max_failed,
+                            remaining: min_remaining,
+                        });
+                    }
+                }
+            }
+        };
+
+        // If an AccountTombstone was already recorded for this RuneId, immediately self-wipe!
+        if self.storage.has_account_tombstone(&row.rune_id).await? {
+            self.storage.purge_profile_completely(row.profile_id).await?;
+            return Err(DaemonError::AccountTombstoned);
+        }
+
+        let outcome = row.lock_record.unlock(password)?;
+        self.storage
+            .update_lock_record(row.profile_id, &row.lock_record)
+            .await?;
+
+        match outcome {
+            UnlockOutcome::DuressTriggered(target) => {
+                self.lock_profile();
+                self.storage
+                    .execute_selective_wipe(row.profile_id, &target)
+                    .await?;
+                Ok(ProfileUnlockResult::DuressWiped {
+                    profile_id: row.profile_id,
+                    rune_id: row.rune_id,
+                    target,
+                })
+            }
+            UnlockOutcome::MaxAttemptsWipe(target) => {
+                self.lock_profile();
+                self.storage
+                    .execute_selective_wipe(row.profile_id, &target)
+                    .await?;
+                Ok(ProfileUnlockResult::MaxAttemptsWiped {
+                    profile_id: row.profile_id,
+                    rune_id: row.rune_id,
+                    target,
+                })
+            }
+            UnlockOutcome::InvalidPassword {
+                failed_attempts,
+                remaining,
+            } => Ok(ProfileUnlockResult::InvalidPassword {
+                failed_attempts,
+                remaining,
+            }),
+            UnlockOutcome::Unlocked(dek) => {
+                let secrets_raw = Zeroizing::new(dek.decrypt(
+                    &row.encrypted_secrets_nonce,
+                    &row.encrypted_secrets_ct,
+                    AAD_PROFILE_SECRETS,
+                )?);
+                let bundle: ProfileSecretBundle = postcard::from_bytes(&secrets_raw).map_err(|e| {
+                    DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+                })?;
+
+                let graph = match self
+                    .storage
+                    .load_encrypted_social_graph(row.profile_id)
+                    .await?
+                {
+                    Some((gn, gct)) => {
+                        let raw = Zeroizing::new(dek.decrypt(&gn, &gct, AAD_SOCIAL_GRAPH)?);
+                        postcard::from_bytes(&raw).map_err(|e| {
+                            DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+                        })?
+                    }
+                    None => SocialGraph::new(row.display_name.clone(), row.created_at),
+                };
+
+                let identity = IdentityKeyPair::from_secret_bytes(bundle.identity_secret);
+                let vault_key = VaultKey(bundle.vault_key);
+                let device = DeviceKeyPair::from_bytes(
+                    bundle.device_ed25519_secret,
+                    bundle.device_x25519_secret,
+                );
+
+                self.active = Some(UnlockedProfileSession {
+                    profile_id: row.profile_id,
+                    display_name: row.display_name.clone(),
+                    dek,
+                    identity,
+                    vault_key,
+                    device,
+                    device_cert: bundle.device_cert.clone(),
+                    social_graph: graph,
+                    secret_key: None,
+                    super_secret_sessions: HashMap::new(),
+                });
+
+                Ok(ProfileUnlockResult::Unlocked {
+                    profile_id: row.profile_id,
+                    rune_id: row.rune_id,
+                    display_name: row.display_name,
+                })
+            }
+        }
+    }
+
+    /// Encrypts and persists the active session's mutated `SocialGraph` to SQLite.
+    pub async fn save_active_social_graph(&mut self, now: i64) -> Result<(), DaemonError> {
+        let session = self.active.as_mut().ok_or(DaemonError::ProfileLocked)?;
+        session.social_graph.version = session.social_graph.version.saturating_add(1);
+        session.social_graph.updated_at = now;
+        let raw = Zeroizing::new(
+            postcard::to_allocvec(&session.social_graph)
+                .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?,
+        );
+        let (nonce, ct) = session.dek.encrypt(&raw, AAD_SOCIAL_GRAPH)?;
+        self.storage
+            .save_encrypted_social_graph(session.profile_id, &nonce, &ct, now)
+            .await
+    }
+
+    /// Locks the active profile, zeroizing DEK, IdentityKey, SecretLayerKey, and all SuperSecret RAM buffers.
+    pub fn lock_profile(&mut self) {
+        if let Some(mut session) = self.active.take() {
+            for (_, mut buf) in session.super_secret_sessions.drain() {
+                buf.burn();
+            }
+            // Drop zeroizes dek, identity, vault_key, device, secret_key automatically.
+        }
+    }
+
+    /// Instantly changes THIS device's local password (re-wraps 32-byte DEK only; never touches other devices).
+    pub async fn change_local_password(
+        &mut self,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<(), DaemonError> {
+        let profile_id = self
+            .active
+            .as_ref()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let mut row = self
+            .storage
+            .get_profile(profile_id)
+            .await?
+            .ok_or(DaemonError::ProfileNotFound)?;
+        row.lock_record.change_password(old_password, new_password)?;
+        self.storage
+            .update_lock_record(profile_id, &row.lock_record)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_duress_password(
+        &mut self,
+        primary_password: &str,
+        duress_password: &str,
+    ) -> Result<(), DaemonError> {
+        let profile_id = self
+            .active
+            .as_ref()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let mut row = self
+            .storage
+            .get_profile(profile_id)
+            .await?
+            .ok_or(DaemonError::ProfileNotFound)?;
+        row.lock_record
+            .set_duress_password(primary_password, duress_password)?;
+        self.storage
+            .update_lock_record(profile_id, &row.lock_record)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_wipe_policy(&mut self, policy: WipePolicy) -> Result<(), DaemonError> {
+        if policy.max_wrong_attempts == Some(0) {
+            return Err(DaemonError::InvalidState(
+                "max_wrong_attempts must be None or >= 1".into(),
+            ));
+        }
+        let profile_id = self
+            .active
+            .as_ref()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let mut row = self
+            .storage
+            .get_profile(profile_id)
+            .await?
+            .ok_or(DaemonError::ProfileNotFound)?;
+        row.lock_record.wipe_policy = policy;
+        self.storage
+            .update_lock_record(profile_id, &row.lock_record)
+            .await?;
+        Ok(())
+    }
+
+    /// Encrypts and persists the OpenMLS state snapshot under the active profile's local DEK.
+    pub async fn save_encrypted_mls_snapshot(
+        &self,
+        snapshot: &[u8],
+        now: i64,
+    ) -> Result<(), DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let mut aad = Vec::with_capacity(AAD_MLS_STATE.len() + 48);
+        aad.extend_from_slice(AAD_MLS_STATE);
+        aad.extend_from_slice(session.profile_id.as_bytes());
+        aad.extend_from_slice(session.identity.rune_id().0.as_bytes());
+        let (nonce, ct) = session.dek.encrypt(snapshot, &aad)?;
+        self.storage
+            .save_encrypted_mls_state(session.profile_id, &nonce, &ct, now)
+            .await
+    }
+
+    /// Loads and decrypts the persisted OpenMLS state snapshot for the active profile.
+    pub async fn load_encrypted_mls_snapshot(&self) -> Result<Option<Zeroizing<Vec<u8>>>, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let Some((nonce, ct)) = self
+            .storage
+            .load_encrypted_mls_state(session.profile_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut aad = Vec::with_capacity(AAD_MLS_STATE.len() + 48);
+        aad.extend_from_slice(AAD_MLS_STATE);
+        aad.extend_from_slice(session.profile_id.as_bytes());
+        aad.extend_from_slice(session.identity.rune_id().0.as_bytes());
+        let plain = session.dek.decrypt(&nonce, &ct, &aad)?;
+        Ok(Some(Zeroizing::new(plain)))
+    }
+
+    // -------------------------------------------------------------------------
+    // Local `Secret` Layer (RAM-only Argon2id key) & `SuperSecret` RAM Sessions
+    // -------------------------------------------------------------------------
+
+    pub async fn configure_secret_layer(&mut self, secret_password: &str) -> Result<(), DaemonError> {
+        let session = self.active.as_mut().ok_or(DaemonError::ProfileLocked)?;
+        let (cfg, key) = SecretLayerConfig::create(secret_password, self.kdf)?;
+        self.storage
+            .update_secret_config(session.profile_id, Some(&cfg))
+            .await?;
+        session.secret_key = Some(key);
+        Ok(())
+    }
+
+    pub async fn unlock_secret_layer(&mut self, secret_password: &str) -> Result<(), DaemonError> {
+        let profile_id = self
+            .active
+            .as_ref()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let row = self
+            .storage
+            .get_profile(profile_id)
+            .await?
+            .ok_or(DaemonError::ProfileNotFound)?;
+        let cfg = row.secret_config.ok_or_else(|| {
+            DaemonError::InvalidState("secret layer password not configured yet".into())
+        })?;
+        let key = cfg
+            .unlock(secret_password)
+            .map_err(|_| DaemonError::InvalidPassword)?;
+        if let Some(s) = self.active.as_mut() {
+            s.secret_key = Some(key);
+        }
+        Ok(())
+    }
+
+    pub fn lock_secret_layer(&mut self) {
+        if let Some(s) = self.active.as_mut() {
+            s.secret_key = None; // Zeroized on Drop
+        }
+    }
+
+    /// Persists a message according to the 4-tier privacy rules (`msg_level >= chat_level`).
+    /// `SuperSecret` messages are kept strictly in RAM and NEVER written to SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_local_message(
+        &mut self,
+        scope_id: &str,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+        chat_level: PrivacyLevel,
+        msg_level: PrivacyLevel,
+        sender_pubkey: RuneId,
+        body: &str,
+        super_secret_peer: Option<RuneId>,
+        now: i64,
+    ) -> Result<(), DaemonError> {
+        validate_message_level(chat_level, msg_level)?;
+        let session = self.active.as_mut().ok_or(DaemonError::ProfileLocked)?;
+
+        match msg_level {
+            PrivacyLevel::Common | PrivacyLevel::Shadow => {
+                let aad = message_aad(
+                    AAD_LOCAL_MSG,
+                    &msg_id,
+                    scope_id,
+                    &channel_id,
+                    &sender_pubkey,
+                    msg_level,
+                );
+                let (nonce, ciphertext) = session.dek.encrypt(body.as_bytes(), &aad)?;
+                self.storage
+                    .put_message(
+                        session.profile_id,
+                        &StoredEncryptedMessage {
+                            msg_id,
+                            scope_id: scope_id.to_string(),
+                            channel_id,
+                            privacy_level: msg_level,
+                            sender_pubkey,
+                            nonce,
+                            ciphertext,
+                            created_at: now,
+                            edited_at: None,
+                            is_deleted: false,
+                        },
+                    )
+                    .await
+            }
+            PrivacyLevel::Secret => {
+                let sk = session
+                    .secret_key
+                    .as_ref()
+                    .ok_or(DaemonError::SecretLayerLocked)?;
+                let aad = message_aad(
+                    AAD_SECRET_MSG,
+                    &msg_id,
+                    scope_id,
+                    &channel_id,
+                    &sender_pubkey,
+                    PrivacyLevel::Secret,
+                );
+                let (nonce, ciphertext) = sk.encrypt(body.as_bytes(), &aad)?;
+                self.storage
+                    .put_message(
+                        session.profile_id,
+                        &StoredEncryptedMessage {
+                            msg_id,
+                            scope_id: scope_id.to_string(),
+                            channel_id,
+                            privacy_level: PrivacyLevel::Secret,
+                            sender_pubkey,
+                            nonce,
+                            ciphertext,
+                            created_at: now,
+                            edited_at: None,
+                            is_deleted: false,
+                        },
+                    )
+                    .await
+            }
+            PrivacyLevel::SuperSecret => {
+                let peer = super_secret_peer.ok_or_else(|| {
+                    DaemonError::InvalidState("SuperSecret message requires peer RuneId".into())
+                })?;
+                session
+                    .super_secret_sessions
+                    .entry(peer)
+                    .or_default()
+                    .push(body.as_bytes().to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    /// Edits a stored `Common`/`Shadow` message strictly if `editor_pubkey == original_sender`,
+    /// preserving original `created_at` and setting `edited_at`.
+    pub async fn edit_local_message(
+        &mut self,
+        scope_id: &str,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+        editor_pubkey: RuneId,
+        new_body: &str,
+        edited_at: i64,
+    ) -> Result<bool, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let Some(existing) = self.storage.get_message(session.profile_id, &msg_id).await? else {
+            return Ok(false);
+        };
+        if existing.scope_id != scope_id
+            || existing.channel_id != channel_id
+            || existing.sender_pubkey != editor_pubkey
+            || existing.is_deleted
+        {
+            return Ok(false);
+        }
+        let aad = message_aad(
+            AAD_LOCAL_MSG,
+            &msg_id,
+            scope_id,
+            &channel_id,
+            &editor_pubkey,
+            existing.privacy_level,
+        );
+        let (nonce, ciphertext) = session.dek.encrypt(new_body.as_bytes(), &aad)?;
+        self.storage
+            .update_message_edit(
+                session.profile_id,
+                &msg_id,
+                &editor_pubkey,
+                &nonce,
+                &ciphertext,
+                edited_at,
+            )
+            .await
+    }
+
+    /// Marks a local message deleted and physically wipes its ciphertext from SQLite.
+    pub async fn mark_local_message_deleted(
+        &mut self,
+        scope_id: &str,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+    ) -> Result<bool, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        self.storage
+            .mark_message_deleted(session.profile_id, scope_id, &channel_id, &msg_id)
+            .await
+    }
+
+    pub async fn read_decrypted_messages(
+        &self,
+        scope_id: &str,
+        channel_id: &ChannelId,
+    ) -> Result<Vec<DecryptedLocalMessage>, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let rows = self
+            .storage
+            .list_messages(session.profile_id, scope_id, channel_id)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let body = if r.is_deleted && r.ciphertext.is_empty() {
+                String::new()
+            } else {
+                let aad = message_aad(
+                    AAD_LOCAL_MSG,
+                    &r.msg_id,
+                    &r.scope_id,
+                    &r.channel_id,
+                    &r.sender_pubkey,
+                    r.privacy_level,
+                );
+                let plain = session.dek.decrypt(&r.nonce, &r.ciphertext, &aad)?;
+                String::from_utf8(plain)
+                    .map_err(|_| DaemonError::InvalidState("invalid UTF-8 in message".into()))?
+            };
+            out.push(DecryptedLocalMessage {
+                msg_id: r.msg_id,
+                scope_id: r.scope_id,
+                channel_id: r.channel_id,
+                privacy_level: r.privacy_level,
+                sender_pubkey: r.sender_pubkey,
+                body,
+                created_at: r.created_at,
+                edited_at: r.edited_at,
+                is_deleted: r.is_deleted,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn read_decrypted_secret_messages(
+        &self,
+        scope_id: &str,
+        channel_id: &ChannelId,
+    ) -> Result<Vec<DecryptedLocalMessage>, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let sk = session
+            .secret_key
+            .as_ref()
+            .ok_or(DaemonError::SecretLayerLocked)?;
+        let rows = self
+            .storage
+            .list_secret_messages(session.profile_id, scope_id, channel_id)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let body = if r.is_deleted && r.ciphertext.is_empty() {
+                String::new()
+            } else {
+                let aad = message_aad(
+                    AAD_SECRET_MSG,
+                    &r.msg_id,
+                    &r.scope_id,
+                    &r.channel_id,
+                    &r.sender_pubkey,
+                    PrivacyLevel::Secret,
+                );
+                let plain = sk.decrypt(&r.nonce, &r.ciphertext, &aad)?;
+                String::from_utf8(plain).map_err(|_| {
+                    DaemonError::InvalidState("invalid UTF-8 in secret message".into())
+                })?
+            };
+            out.push(DecryptedLocalMessage {
+                msg_id: r.msg_id,
+                scope_id: r.scope_id,
+                channel_id: r.channel_id,
+                privacy_level: PrivacyLevel::Secret,
+                sender_pubkey: r.sender_pubkey,
+                body,
+                created_at: r.created_at,
+                edited_at: r.edited_at,
+                is_deleted: r.is_deleted,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Queues an offline-first outbound message in `outbox`.
+    /// - `SuperSecret` is rejected (must only be sent live while peer is online).
+    /// - `Shadow` / `Secret` are immediately sealed to `recipient_x25519` (Forward-Encrypted Outbox),
+    ///   so even compromising this device cannot decrypt unsent wire packets; `Secret` local copies
+    ///   are encrypted solely with the RAM-only `SecretLayerKey`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_offline_message(
+        &self,
+        msg_id: MessageId,
+        scope_id: &str,
+        chat_level: PrivacyLevel,
+        msg_level: PrivacyLevel,
+        recipient: Option<(RuneId, X25519PublicKeyBytes)>,
+        plaintext: &[u8],
+        common_wire_ciphertext: Option<Vec<u8>>,
+        now: i64,
+    ) -> Result<(), DaemonError> {
+        validate_message_level(chat_level, msg_level)?;
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+
+        match msg_level {
+            PrivacyLevel::SuperSecret => Err(DaemonError::SuperSecretNotPersistable),
+            PrivacyLevel::Common => {
+                let wire = common_wire_ciphertext.ok_or_else(|| {
+                    DaemonError::InvalidState("Common outbox requires MLS ciphertext".into())
+                })?;
+                let (nonce, local_ct) = session.dek.encrypt(plaintext, AAD_OUTBOX_LOCAL)?;
+                self.storage
+                    .enqueue_outbox(
+                        session.profile_id,
+                        &StoredOutboxItem {
+                            msg_id,
+                            scope_id: scope_id.to_string(),
+                            privacy_level: PrivacyLevel::Common,
+                            recipient_pubkey: recipient.map(|(r, _)| r),
+                            wire_payload: wire,
+                            local_copy_nonce: nonce,
+                            local_copy_ct: local_ct,
+                            created_at: now,
+                            attempts: 0,
+                        },
+                    )
+                    .await
+            }
+            PrivacyLevel::Shadow => {
+                let (peer_id, peer_x25519) = recipient.ok_or_else(|| {
+                    DaemonError::InvalidState("Shadow outbox requires peer X25519 pubkey".into())
+                })?;
+                let sealed: SealedPeerPacket =
+                    seal_for_peer(&peer_x25519, plaintext, AAD_SEALED_OUTBOX)?;
+                let wire = postcard::to_allocvec(&sealed).map_err(|e| {
+                    DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+                })?;
+                let (nonce, local_ct) = session.dek.encrypt(plaintext, AAD_OUTBOX_LOCAL)?;
+                self.storage
+                    .enqueue_outbox(
+                        session.profile_id,
+                        &StoredOutboxItem {
+                            msg_id,
+                            scope_id: scope_id.to_string(),
+                            privacy_level: PrivacyLevel::Shadow,
+                            recipient_pubkey: Some(peer_id),
+                            wire_payload: wire,
+                            local_copy_nonce: nonce,
+                            local_copy_ct: local_ct,
+                            created_at: now,
+                            attempts: 0,
+                        },
+                    )
+                    .await
+            }
+            PrivacyLevel::Secret => {
+                let sk = session
+                    .secret_key
+                    .as_ref()
+                    .ok_or(DaemonError::SecretLayerLocked)?;
+                let (peer_id, peer_x25519) = recipient.ok_or_else(|| {
+                    DaemonError::InvalidState("Secret outbox requires peer X25519 pubkey".into())
+                })?;
+                let sealed = seal_for_peer(&peer_x25519, plaintext, AAD_SEALED_OUTBOX)?;
+                let wire = postcard::to_allocvec(&sealed).map_err(|e| {
+                    DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+                })?;
+                let local_copy = encrypt_secret_local_copy(sk, plaintext)?;
+                self.storage
+                    .enqueue_outbox(
+                        session.profile_id,
+                        &StoredOutboxItem {
+                            msg_id,
+                            scope_id: scope_id.to_string(),
+                            privacy_level: PrivacyLevel::Secret,
+                            recipient_pubkey: Some(peer_id),
+                            wire_payload: wire,
+                            local_copy_nonce: local_copy.nonce,
+                            local_copy_ct: local_copy.ciphertext,
+                            created_at: now,
+                            attempts: 0,
+                        },
+                    )
+                    .await
+            }
+        }
+    }
+
+    pub fn decrypt_secret_outbox_local_copy(
+        &self,
+        item: &StoredOutboxItem,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let sk = session
+            .secret_key
+            .as_ref()
+            .ok_or(DaemonError::SecretLayerLocked)?;
+        let copy = rune_core::outbox::SecretLocalOutboxCopy {
+            nonce: item.local_copy_nonce,
+            ciphertext: item.local_copy_ct.clone(),
+        };
+        Ok(decrypt_secret_local_copy(sk, &copy)?)
+    }
+
+    pub fn burn_super_secret_session(&mut self, peer: &RuneId) {
+        if let Some(session) = self.active.as_mut()
+            && let Some(mut buf) = session.super_secret_sessions.remove(peer)
+        {
+            buf.burn();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Account Deletion (Device-Only vs Global AccountTombstone) & Offline Self-Wipe
+    // -------------------------------------------------------------------------
+
+    /// Removes the account ONLY from this device: signs `DeviceRevocation` and purges local DB.
+    pub async fn delete_from_this_device(
+        &mut self,
+        confirm_password: &str,
+        now: i64,
+    ) -> Result<DeviceRevocation, DaemonError> {
+        let (profile_id, device_id) = {
+            let s = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+            (s.profile_id, s.device.device_id())
+        };
+        let row = self
+            .storage
+            .get_profile(profile_id)
+            .await?
+            .ok_or(DaemonError::ProfileNotFound)?;
+        row.lock_record
+            .primary_slot
+            .unwrap(confirm_password)
+            .map_err(|_| DaemonError::InvalidPassword)?;
+
+        let rev = {
+            let s = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+            sign_device_revocation(&s.identity, device_id, now)?
+        };
+
+        self.lock_profile();
+        self.storage.purge_profile_completely(profile_id).await?;
+        Ok(rev)
+    }
+
+    /// Permanently deletes the account globally: signs `AccountTombstone`, persists it, and purges local DB.
+    pub async fn delete_account_everywhere(
+        &mut self,
+        confirm_password: &str,
+        now: i64,
+    ) -> Result<AccountTombstone, DaemonError> {
+        let profile_id = self
+            .active
+            .as_ref()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let row = self
+            .storage
+            .get_profile(profile_id)
+            .await?
+            .ok_or(DaemonError::ProfileNotFound)?;
+        row.lock_record
+            .primary_slot
+            .unwrap(confirm_password)
+            .map_err(|_| DaemonError::InvalidPassword)?;
+
+        let tombstone = {
+            let s = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+            sign_account_tombstone(&s.identity, now)?
+        };
+
+        self.lock_profile();
+        self.storage.save_account_tombstone(&tombstone).await?;
+        self.storage.purge_profile_completely(profile_id).await?;
+        Ok(tombstone)
+    }
+
+    /// Verifies an incoming `AccountTombstone` received from a node/peer (e.g. when an offline device
+    /// reconnects). If cryptographically valid and matches a local profile (even locked!), immediately
+    /// triggers local self-wipe + `VACUUM`. Returns `true` if a local profile was wiped.
+    pub async fn apply_incoming_account_tombstone(
+        &mut self,
+        tombstone: &AccountTombstone,
+    ) -> Result<bool, DaemonError> {
+        // Reject forged tombstones from malicious nodes before doing anything!
+        verify_account_tombstone(tombstone)?;
+        self.storage.save_account_tombstone(tombstone).await?;
+
+        if let Some(active) = self.active.as_ref()
+            && active.identity.rune_id() == tombstone.identity_pubkey
+        {
+            self.lock_profile();
+        }
+
+        if let Some(row) = self
+            .storage
+            .get_profile_by_rune_id(&tombstone.identity_pubkey)
+            .await?
+        {
+            return self.storage.purge_profile_completely(row.profile_id).await;
+        }
+        Ok(false)
+    }
+}

@@ -1,0 +1,866 @@
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, StatusCode};
+use rune_core::{guild::ROLE_ID_MEMBER, lock::KdfParams};
+use rune_daemon::{
+    engine::DaemonEngine,
+    ipc::{
+        IpcConfig, IpcState, bind_loopback_tcp, build_ipc_router, generate_and_save_ipc_token,
+    },
+    storage::DaemonStorage,
+};
+use rune_node::{
+    api::build_router as build_node_router,
+    config::NodeConfig,
+    keys::NodeKeyPair,
+    service::NodeService,
+    storage::NodeStorage,
+};
+use rune_proto::{
+    ClientCommand, DaemonEvent, HistoryVisibility, IPC_PROTOCOL_VERSION, JoinPolicy, NodeEndpoint,
+    PrivacyLevel,
+};
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message as TungMsg, client::IntoClientRequest, http::HeaderValue},
+};
+
+struct LiveIpcDaemon {
+    addr: SocketAddr,
+    token: String,
+    token_path: std::path::PathBuf,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_ipc_daemon(dir: &TempDir, name: &str) -> LiveIpcDaemon {
+    let sub = dir.path().join(name);
+    std::fs::create_dir_all(&sub).unwrap();
+    let db_path = sub.join("daemon.db");
+    let token_path = sub.join("ipc.token");
+
+    let storage = DaemonStorage::open(&db_path).await.unwrap();
+    let token = generate_and_save_ipc_token(&token_path).unwrap();
+    let engine = Arc::new(Mutex::new(DaemonEngine::new(
+        storage,
+        KdfParams::fast_for_tests(),
+        Some("127.0.0.1:0".parse().unwrap()),
+    )));
+
+    let (listener, addr) = bind_loopback_tcp(0).await.unwrap();
+    let cfg = IpcConfig::default_for_port(addr.port(), vec![]);
+    let state = IpcState::new(engine, token.clone(), cfg);
+    let app = build_ipc_router(state);
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    LiveIpcDaemon {
+        addr,
+        token: token.to_string(),
+        token_path,
+        handle,
+    }
+}
+
+async fn spawn_node(dir: &TempDir) -> (NodeEndpoint, tokio::task::JoinHandle<()>) {
+    let cfg = NodeConfig::public_preset(dir.path().to_path_buf(), None);
+    let kp = NodeKeyPair::load_or_generate(&cfg.key_path()).unwrap();
+    let node_id = kp.node_id();
+    let storage = NodeStorage::open(&cfg.db_path(), &cfg.blobs_dir())
+        .await
+        .unwrap();
+    let svc = NodeService::new(cfg, kp, storage);
+    let app = build_node_router(svc);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (
+        NodeEndpoint {
+            node_id,
+            relay_url: None,
+            api_url: Some(format!("http://{addr}")),
+            direct_addrs: vec![],
+        },
+        handle,
+    )
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_ws(addr: SocketAddr, token: &str, origin: Option<&str>) -> WsStream {
+    let mut req = format!("ws://{addr}/v1/ws").into_client_request().unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    if let Some(o) = origin {
+        req.headers_mut()
+            .insert("Origin", HeaderValue::from_str(o).unwrap());
+    }
+    let (stream, _) = connect_async(req).await.unwrap();
+    stream
+}
+
+async fn send_cmd(ws: &mut WsStream, cmd: &ClientCommand) {
+    let json = serde_json::to_string(cmd).unwrap();
+    ws.send(TungMsg::Text(json.into())).await.unwrap();
+}
+
+async fn recv_event(ws: &mut WsStream) -> DaemonEvent {
+    let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for WS event")
+        .expect("WS closed unexpectedly")
+        .expect("WS read error");
+    match msg {
+        TungMsg::Text(txt) => serde_json::from_str(&txt).unwrap(),
+        other => panic!("expected Text WS frame, got {other:?}"),
+    }
+}
+
+async fn recv_until<F, T>(ws: &mut WsStream, mut pred: F) -> T
+where
+    F: FnMut(DaemonEvent) -> Option<T>,
+{
+    for _ in 0..16 {
+        let ev = recv_event(ws).await;
+        if let Some(found) = pred(ev) {
+            return found;
+        }
+    }
+    panic!("did not receive expected DaemonEvent within 16 frames");
+}
+
+#[tokio::test]
+async fn ipc_security_guards_cswsh_dns_rebinding_bearer_token_and_uds() {
+    let tmp = TempDir::new().unwrap();
+    let d = spawn_ipc_daemon(&tmp, "sec").await;
+    let base = format!("http://{}", d.addr);
+    let http = Client::new();
+
+    // 1. Token file MUST exist with strict 0600 permissions on Unix and be 64 hex chars (32 bytes).
+    assert_eq!(d.token.len(), 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&d.token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "ipc.token must have strict 0600 permissions");
+    }
+
+    // 2. Missing or wrong Bearer token -> 401 Unauthorized.
+    assert_eq!(
+        http.get(format!("{base}/v1/health")).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.get(format!("{base}/v1/health"))
+            .header("Authorization", "Bearer deadbeef")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 3. CSWSH / Evil Origin rejected with 403 Forbidden even WITH valid Bearer token!
+    for evil_origin in [
+        "https://evil.example",
+        "http://localhost.evil.com:5173",
+        "http://127.0.0.1:5173.evil.com",
+        "null",
+    ] {
+        assert_eq!(
+            http.get(format!("{base}/v1/health"))
+                .header("Authorization", format!("Bearer {}", d.token))
+                .header("Origin", evil_origin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN,
+            "origin {evil_origin} must be blocked"
+        );
+
+        let mut ws_req = format!("ws://{}/v1/ws", d.addr).into_client_request().unwrap();
+        ws_req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {}", d.token)).unwrap(),
+        );
+        ws_req
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_str(evil_origin).unwrap());
+        assert!(
+            connect_async(ws_req).await.is_err(),
+            "WS with evil origin {evil_origin} must fail handshake"
+        );
+    }
+
+    // 4. DNS Rebinding guard: non-loopback Host header rejected with 403 Forbidden!
+    assert_eq!(
+        http.get(format!("{base}/v1/health"))
+            .header("Host", format!("attacker.example:{}", d.addr.port()))
+            .header("Authorization", format!("Bearer {}", d.token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 5. Allowed dev Origin + valid Bearer token -> 200 OK with exact CORS header (never '*').
+    let ok_resp = http
+        .get(format!("{base}/v1/health"))
+        .header("Authorization", format!("Bearer {}", d.token))
+        .header("Origin", "http://localhost:5173")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp.headers().get("access-control-allow-origin").unwrap(),
+        "http://localhost:5173"
+    );
+
+    // 6. Browser WebSocket subprotocol auth (`Sec-WebSocket-Protocol: rune-ipc.v1, rune-bearer.<tok>`)
+    //    must negotiate ONLY `rune-ipc.v1` and NEVER echo the token back!
+    let mut subproto_req = format!("ws://{}/v1/ws", d.addr).into_client_request().unwrap();
+    subproto_req
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_static("http://localhost:5173"));
+    subproto_req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_str(&format!("rune-ipc.v1, rune-bearer.{}", d.token)).unwrap(),
+    );
+    let (mut sp_ws, sp_resp) = connect_async(subproto_req).await.unwrap();
+    assert_eq!(
+        sp_resp.headers().get("sec-websocket-protocol").unwrap(),
+        "rune-ipc.v1"
+    );
+    // Sending non-Handshake first must return `handshake_required` and close.
+    send_cmd(&mut sp_ws, &ClientCommand::ListLocalProfiles).await;
+    match recv_event(&mut sp_ws).await {
+        DaemonEvent::Error { code, .. } => assert_eq!(code, "handshake_required"),
+        other => panic!("expected handshake_required error, got {other:?}"),
+    }
+
+    // 7. Incompatible IPC_PROTOCOL_VERSION returns `HandshakeAck { compatible: false }` and closes.
+    let mut bad_ver_ws = connect_ws(d.addr, &d.token, Some("http://localhost:5173")).await;
+    send_cmd(
+        &mut bad_ver_ws,
+        &ClientCommand::Handshake {
+            client_name: "old-ui".into(),
+            ipc_version: 999,
+        },
+    )
+    .await;
+    match recv_event(&mut bad_ver_ws).await {
+        DaemonEvent::HandshakeAck { compatible, .. } => assert!(!compatible),
+        other => panic!("expected HandshakeAck(false), got {other:?}"),
+    }
+
+    // 2b. Security-before-parse on `POST /v1/command`: invalid JSON without auth returns 401 (not 400/422!),
+    //     and invalid JSON with evil Origin returns 403!
+    assert_eq!(
+        http.post(format!("{base}/v1/command"))
+            .header("Content-Type", "application/json")
+            .body("{not valid json")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.post(format!("{base}/v1/command"))
+            .header("Authorization", format!("Bearer {}", d.token))
+            .header("Origin", "https://evil.example")
+            .header("Content-Type", "application/json")
+            .body("{not valid json")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Authenticated `POST /v1/command` executes cleanly.
+    let cmd_resp = http
+        .post(format!("{base}/v1/command"))
+        .header("Authorization", format!("Bearer {}", d.token))
+        .header("Origin", "http://localhost:5173")
+        .json(&ClientCommand::ListLocalProfiles)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmd_resp.status(), StatusCode::OK);
+    let cmd_events: Vec<DaemonEvent> = cmd_resp.json().await.unwrap();
+    assert_eq!(
+        cmd_events,
+        vec![DaemonEvent::LocalProfiles { profiles: vec![] }]
+    );
+
+    // 8. Unix Domain Socket listener sets strict 0600 permissions and refuses to overwrite regular files!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let uds_path = tmp.path().join("daemon.sock");
+        let (_uds_listener, bound_path) = rune_daemon::ipc::bind_uds_0600(&uds_path).unwrap();
+        let mode = std::fs::metadata(&bound_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "UDS socket must have strict 0600 permissions");
+
+        let regular_file = tmp.path().join("do-not-overwrite.txt");
+        std::fs::write(&regular_file, b"important").unwrap();
+        assert!(rune_daemon::ipc::bind_uds_0600(&regular_file).is_err());
+        assert_eq!(std::fs::read(&regular_file).unwrap(), b"important");
+    }
+
+    d.handle.abort();
+}
+
+#[tokio::test]
+async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
+    let node_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+
+    let (node_ep, node_task) = spawn_node(&node_dir).await;
+    let alice_ipc = spawn_ipc_daemon(&daemons_dir, "alice").await;
+    let bob_ipc = spawn_ipc_daemon(&daemons_dir, "bob").await;
+
+    let http = Client::new();
+    let mut alice_ws = connect_ws(alice_ipc.addr, &alice_ipc.token, Some("http://localhost:5173")).await;
+    let mut bob_ws = connect_ws(bob_ipc.addr, &bob_ipc.token, Some("http://127.0.0.1:5173")).await;
+
+    // 1. Handshake on both daemons verifying IPC_PROTOCOL_VERSION.
+    for (ws, name) in [(&mut alice_ws, "alice-web"), (&mut bob_ws, "bob-gpui")] {
+        send_cmd(
+            ws,
+            &ClientCommand::Handshake {
+                client_name: name.into(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        match recv_event(ws).await {
+            DaemonEvent::HandshakeAck {
+                ipc_version,
+                compatible,
+                ..
+            } => {
+                assert_eq!(ipc_version, IPC_PROTOCOL_VERSION);
+                assert!(compatible);
+            }
+            other => panic!("expected HandshakeAck, got {other:?}"),
+        }
+    }
+
+    // 2. Create accounts over WS IPC.
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Alice".into(),
+            local_password: "alice-ipc-pass".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let alice_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::AccountCreated {
+            rune_id, mnemonic, ..
+        } => {
+            assert_eq!(mnemonic.split_whitespace().count(), 12);
+            Some(rune_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Bob".into(),
+            local_password: "bob-ipc-pass".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let bob_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    // Configure Secret layers on both daemons.
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ConfigureSecretLayer {
+            secret_password: "alice-pin".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::ConfigureSecretLayer {
+            secret_password: "bob-pin".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    // 3. Exchange Contact Runes & P2P EndpointAddrs via authenticated IPC.
+    let alice_health: serde_json::Value = http
+        .get(format!("http://{}/v1/health", alice_ipc.addr))
+        .header("Authorization", format!("Bearer {}", alice_ipc.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_health: serde_json::Value = http
+        .get(format!("http://{}/v1/health", bob_ipc.addr))
+        .header("Authorization", format!("Bearer {}", bob_ipc.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alice_p2p_json = serde_json::to_string(&alice_health["p2p_addr"]).unwrap();
+    let bob_p2p_json = serde_json::to_string(&bob_health["p2p_addr"]).unwrap();
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::GenerateContactRune {
+            routing_hints: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let alice_rune = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ContactRuneGenerated { link } => Some(link),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::GenerateContactRune {
+            routing_hints: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let bob_rune = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ContactRuneGenerated { link } => Some(link),
+        _ => None,
+    })
+    .await;
+
+    // Import each other's Contact Runes.
+    send_cmd(&mut alice_ws, &ClientCommand::ImportRuneLink { link: bob_rune }).await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(&mut bob_ws, &ClientCommand::ImportRuneLink { link: alice_rune }).await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::RegisterPeerAddr {
+            peer: bob_id,
+            endpoint_addr_json: bob_p2p_json,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::RegisterPeerAddr {
+            peer: alice_id,
+            endpoint_addr_json: alice_p2p_json,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    // 4. Shared agreed DM chat privacy lifecycle over WebSocket IPC:
+    //    - Alice creates a `Secret` chat -> Bob receives `DmChatInviteReceived` and accepts ->
+    //      BOTH Alice & Bob synchronously receive `ChatPrivacyChanged { new_level: Secret }`!
+    //    - Locking Secret layer blocks proposing downgrade `Secret -> Shadow`.
+    //    - Unlocking Secret allows Alice to propose `Secret -> Shadow`, Bob accepts ->
+    //      BOTH synchronously transition to `Shadow`!
+    //    - Raising `Shadow -> Secret` is REJECTED (`invalid_chat_privacy_transition`).
+    //    - Mutual downgrade `Shadow -> Common` updates BOTH sides to `Common`.
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateDmChat {
+            peer: bob_id,
+            chat_level: PrivacyLevel::Secret,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
+    let inv_level = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::DmChatInviteReceived { peer, chat_level } if peer == alice_id => {
+            Some(chat_level)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(inv_level, PrivacyLevel::Secret);
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::AcceptDmChat {
+            peer: alice_id,
+            chat_level: PrivacyLevel::Secret,
+        },
+    )
+    .await;
+    let bob_agreed = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_agreed, PrivacyLevel::Secret);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut alice_ws, &ClientCommand::DrainP2pInbox).await;
+    let alice_agreed = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
+        _ => None,
+    })
+    .await;
+    assert_eq!(alice_agreed, PrivacyLevel::Secret);
+
+    // Locking Secret layer blocks downgrading out of Secret.
+    send_cmd(&mut alice_ws, &ClientCommand::LockSecretLayer).await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ProposeChatDowngrade {
+            peer: bob_id,
+            new_level: PrivacyLevel::Shadow,
+        },
+    )
+    .await;
+    let err_code = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::Error { code, .. } => Some(code),
+        _ => None,
+    })
+    .await;
+    assert_eq!(err_code, "secret_layer_locked");
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::UnlockSecretLayer {
+            secret_password: "alice-pin".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    // Mutual downgrade Secret -> Shadow.
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ProposeChatDowngrade {
+            peer: bob_id,
+            new_level: PrivacyLevel::Shadow,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
+    let (prop_from, prop_to) = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ChatDowngradeProposed {
+            peer,
+            from_level,
+            to_level,
+        } if peer == alice_id => Some((from_level, to_level)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((prop_from, prop_to), (PrivacyLevel::Secret, PrivacyLevel::Shadow));
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::AcceptChatDowngrade {
+            peer: alice_id,
+            new_level: PrivacyLevel::Shadow,
+        },
+    )
+    .await;
+    let bob_shadow = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_shadow, PrivacyLevel::Shadow);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut alice_ws, &ClientCommand::DrainP2pInbox).await;
+    let alice_shadow = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
+        _ => None,
+    })
+    .await;
+    assert_eq!(alice_shadow, PrivacyLevel::Shadow);
+
+    // Raising Shadow -> Secret MUST be rejected!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ProposeChatDowngrade {
+            peer: bob_id,
+            new_level: PrivacyLevel::Secret,
+        },
+    )
+    .await;
+    let raise_err = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::Error { code, .. } => Some(code),
+        _ => None,
+    })
+    .await;
+    assert_eq!(raise_err, "invalid_chat_privacy_transition");
+
+    // Mutual downgrade Shadow -> Common!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ProposeChatDowngrade {
+            peer: bob_id,
+            new_level: PrivacyLevel::Common,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::ChatDowngradeProposed { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::AcceptChatDowngrade {
+            peer: alice_id,
+            new_level: PrivacyLevel::Common,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ChatPrivacyChanged {
+            new_level: PrivacyLevel::Common,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut alice_ws, &ClientCommand::DrainP2pInbox).await;
+    let lowered_common = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
+        _ => None,
+    })
+    .await;
+    assert_eq!(lowered_common, PrivacyLevel::Common);
+
+    // 5. Full E2EE Guild lifecycle over WebSocket IPC:
+    //    KeyPackage -> CreateGuild -> InviteMember -> SyncMailbox -> JoinGuildWelcome -> Send/Edit/Delete!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PublishKeyPackage {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateGuild {
+            name: "IPC Guild".into(),
+            primary_node: node_ep.clone(),
+            join_policy: JoinPolicy::Private,
+            history_visibility: HistoryVisibility::Strict,
+        },
+    )
+    .await;
+    let (guild_id, chan_id) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::GuildCreated {
+            guild_id,
+            default_channel_id,
+        } => Some((guild_id, default_channel_id)),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::InviteMember {
+            guild_id,
+            member: bob_id,
+            role_id: ROLE_ID_MEMBER,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::SyncMailbox {
+            node: node_ep.clone(),
+            after_seq: 0,
+        },
+    )
+    .await;
+    let (w_gid, w_node, w_bytes) = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::GuildWelcomeReceived {
+            guild_id,
+            primary_node,
+            welcome_bytes,
+            ..
+        } => Some((guild_id, primary_node, welcome_bytes)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(w_gid, guild_id);
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::JoinGuildWelcome {
+            guild_id: w_gid,
+            primary_node: w_node,
+            welcome_bytes: w_bytes,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::GuildJoined { .. }).then_some(())).await;
+
+    // Alice sends E2EE guild message -> Bob syncs and receives decrypted event over WS!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendGuildMessage {
+            guild_id,
+            channel_id: chan_id,
+            body: "Привет через WebSocket IPC!".into(),
+            reply_to: None,
+        },
+    )
+    .await;
+    let sent_msg_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageReceived { msg_id, body, .. } => {
+            assert_eq!(body, "Привет через WebSocket IPC!");
+            Some(msg_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::SyncGuild {
+            guild_id,
+            after_seq: 0,
+        },
+    )
+    .await;
+    let bob_got_text = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::MessageReceived { body, .. } => Some(body),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_got_text, "Привет через WebSocket IPC!");
+
+    // Alice edits message -> Bob receives MessageEdited event!
+    let scope_id = format!("guild:{}", guild_id.0);
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::EditMessage {
+            scope_id: scope_id.clone(),
+            channel_id: chan_id,
+            target_msg_id: sent_msg_id,
+            new_body: "Привет через WS IPC (edited)".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::SyncGuild {
+            guild_id,
+            after_seq: 2,
+        },
+    )
+    .await;
+    let edited_body = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::MessageEdited { new_body, .. } => Some(new_body),
+        _ => None,
+    })
+    .await;
+    assert_eq!(edited_body, "Привет через WS IPC (edited)");
+
+    // 6. Direct P2P `Secret` & `SuperSecret` DM + `BurnForBoth` over WebSocket IPC!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            privacy_level: PrivacyLevel::SuperSecret,
+            body: "RAM-only IPC SuperSecret".into(),
+            reply_to: None,
+            large_file_strategy: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::MessageReceived { .. }).then_some(())).await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
+    let ss_body = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::MessageReceived {
+            privacy_level: PrivacyLevel::SuperSecret,
+            body,
+            ..
+        } => Some(body),
+        _ => None,
+    })
+    .await;
+    assert_eq!(ss_body, "RAM-only IPC SuperSecret");
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CloseSuperSecretSession {
+            peer: bob_id,
+            burn_for_both: true,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::SuperSecretBurned { .. }).then_some(())).await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
+    let burned_peer = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::SuperSecretBurned { peer } => Some(peer),
+        _ => None,
+    })
+    .await;
+    assert_eq!(burned_peer, alice_id);
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    node_task.abort();
+}

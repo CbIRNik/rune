@@ -1,0 +1,663 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+    endpoint::{RecvStream, SendStream, presets},
+};
+use rune_core::{
+    keys::{DeviceKeyPair, IdentityKeyPair, verify_ed25519},
+    outbox::SealedPeerPacket,
+};
+use rune_proto::{BlobId, DeviceId, Hash32, MessageId, PrivacyLevel, RuneId, SignatureBytes};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
+
+use crate::error::DaemonError;
+
+/// ALPN for direct device-to-device Rune P2P messages (`Shadow`, `Secret`, `SuperSecret`, P2P blobs).
+pub const RUNE_PEER_ALPN: &[u8] = b"/rune/peer/1";
+
+const MAX_PEER_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB max single P2P frame
+const PEER_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const PEER_AUTH_MAX_SKEW_SECS: i64 = 300;
+const MAX_DAEMON_CONNS_TOTAL: usize = 64;
+const MAX_DAEMON_CONNS_PER_PEER: usize = 4;
+const MAX_DAEMON_STREAMS_PER_CONN: usize = 16;
+const MAX_HOSTED_P2P_BLOBS: usize = 64;
+const MAX_REPLAY_CACHE_ENTRIES: usize = 4096;
+
+const DOMAIN_PEER_DM: &[u8] = b"rune:v1:peer-dm:";
+const DOMAIN_PEER_BURN: &[u8] = b"rune:v1:peer-burn:";
+const DOMAIN_PEER_CHAT_CTRL: &[u8] = b"rune:v1:peer-chat-ctrl:";
+
+/// Signed mutual-consent control action for shared DM chat creation and privacy downgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerChatControlKind {
+    InviteChat {
+        chat_level: PrivacyLevel,
+    },
+    AcceptChat {
+        chat_level: PrivacyLevel,
+    },
+    ProposeDowngrade {
+        from_level: PrivacyLevel,
+        to_level: PrivacyLevel,
+    },
+    AcceptDowngrade {
+        from_level: PrivacyLevel,
+        to_level: PrivacyLevel,
+    },
+}
+
+/// Direct device-to-device P2P wire request (never hits storage nodes).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PeerWireRequest {
+    DirectMessage {
+        msg_id: MessageId,
+        sender_rune_id: RuneId,
+        sender_device_id: DeviceId,
+        recipient_rune_id: RuneId,
+        privacy_level: PrivacyLevel,
+        packet: SealedPeerPacket,
+        timestamp: i64,
+        signature: SignatureBytes,
+    },
+    BurnSuperSecret {
+        sender_rune_id: RuneId,
+        recipient_rune_id: RuneId,
+        timestamp: i64,
+        signature: SignatureBytes,
+    },
+    ChatControl {
+        sender_rune_id: RuneId,
+        recipient_rune_id: RuneId,
+        control: PeerChatControlKind,
+        timestamp: i64,
+        signature: SignatureBytes,
+    },
+    FetchP2pBlob {
+        blob_id: BlobId,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PeerWireResponse {
+    Ack,
+    BlobData(Vec<u8>),
+    Error(String),
+}
+
+/// Authenticated incoming P2P event handed off from `DaemonP2p` listener to `DaemonEngine`.
+#[derive(Clone, Debug)]
+pub enum IncomingP2pEvent {
+    DirectMessage {
+        msg_id: MessageId,
+        sender_rune_id: RuneId,
+        sender_device_id: DeviceId,
+        privacy_level: PrivacyLevel,
+        packet: SealedPeerPacket,
+        timestamp: i64,
+    },
+    BurnSuperSecret {
+        sender_rune_id: RuneId,
+    },
+    ChatControl {
+        sender_rune_id: RuneId,
+        control: PeerChatControlKind,
+    },
+}
+
+pub fn sign_peer_dm(
+    identity: &IdentityKeyPair,
+    msg_id: &MessageId,
+    recipient: &RuneId,
+    privacy_level: PrivacyLevel,
+    packet: &SealedPeerPacket,
+    timestamp: i64,
+) -> Result<SignatureBytes, DaemonError> {
+    let bytes = canonical_peer_dm_bytes(
+        msg_id,
+        &identity.rune_id(),
+        recipient,
+        privacy_level,
+        packet,
+        timestamp,
+    )?;
+    Ok(identity.sign(&bytes))
+}
+
+pub fn sign_peer_burn(
+    identity: &IdentityKeyPair,
+    recipient: &RuneId,
+    timestamp: i64,
+) -> SignatureBytes {
+    let bytes = canonical_peer_burn_bytes(&identity.rune_id(), recipient, timestamp);
+    identity.sign(&bytes)
+}
+
+pub fn sign_peer_chat_control(
+    identity: &IdentityKeyPair,
+    recipient: &RuneId,
+    control: PeerChatControlKind,
+    timestamp: i64,
+) -> Result<SignatureBytes, DaemonError> {
+    let bytes = canonical_peer_chat_ctrl_bytes(&identity.rune_id(), recipient, control, timestamp)?;
+    Ok(identity.sign(&bytes))
+}
+
+fn canonical_peer_dm_bytes(
+    msg_id: &MessageId,
+    sender: &RuneId,
+    recipient: &RuneId,
+    privacy_level: PrivacyLevel,
+    packet: &SealedPeerPacket,
+    timestamp: i64,
+) -> Result<Vec<u8>, DaemonError> {
+    let pkt_raw = postcard::to_allocvec(packet)
+        .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+    let pkt_hash = Hash32::blake3(&pkt_raw);
+    let mut out = Vec::with_capacity(DOMAIN_PEER_DM.len() + 121);
+    out.extend_from_slice(DOMAIN_PEER_DM);
+    out.extend_from_slice(msg_id.0.as_bytes());
+    out.extend_from_slice(sender.0.as_bytes());
+    out.extend_from_slice(recipient.0.as_bytes());
+    out.push(privacy_level as u8);
+    out.extend_from_slice(&timestamp.to_le_bytes());
+    out.extend_from_slice(pkt_hash.as_bytes());
+    Ok(out)
+}
+
+fn canonical_peer_burn_bytes(sender: &RuneId, recipient: &RuneId, timestamp: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DOMAIN_PEER_BURN.len() + 72);
+    out.extend_from_slice(DOMAIN_PEER_BURN);
+    out.extend_from_slice(sender.0.as_bytes());
+    out.extend_from_slice(recipient.0.as_bytes());
+    out.extend_from_slice(&timestamp.to_le_bytes());
+    out
+}
+
+fn canonical_peer_chat_ctrl_bytes(
+    sender: &RuneId,
+    recipient: &RuneId,
+    control: PeerChatControlKind,
+    timestamp: i64,
+) -> Result<Vec<u8>, DaemonError> {
+    let ctrl_raw = postcard::to_allocvec(&control)
+        .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+    let mut out = Vec::with_capacity(DOMAIN_PEER_CHAT_CTRL.len() + 72 + ctrl_raw.len());
+    out.extend_from_slice(DOMAIN_PEER_CHAT_CTRL);
+    out.extend_from_slice(sender.0.as_bytes());
+    out.extend_from_slice(recipient.0.as_bytes());
+    out.extend_from_slice(&timestamp.to_le_bytes());
+    out.extend_from_slice(&ctrl_raw);
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct PeerConnTracker {
+    max_total: usize,
+    max_per_peer: usize,
+    counts: Arc<Mutex<HashMap<EndpointId, usize>>>,
+}
+
+struct PeerConnPermit {
+    peer: EndpointId,
+    counts: Arc<Mutex<HashMap<EndpointId, usize>>>,
+}
+
+impl Drop for PeerConnPermit {
+    fn drop(&mut self) {
+        let peer = self.peer;
+        let counts = Arc::clone(&self.counts);
+        if let Ok(mut map) = counts.try_lock() {
+            decrement_peer(&mut map, peer);
+        } else {
+            tokio::spawn(async move {
+                let mut map = counts.lock().await;
+                decrement_peer(&mut map, peer);
+            });
+        }
+    }
+}
+
+fn decrement_peer(map: &mut HashMap<EndpointId, usize>, peer: EndpointId) {
+    if let Some(c) = map.get_mut(&peer) {
+        *c = c.saturating_sub(1);
+        if *c == 0 {
+            map.remove(&peer);
+        }
+    }
+}
+
+impl PeerConnTracker {
+    fn new(max_total: usize, max_per_peer: usize) -> Self {
+        Self {
+            max_total,
+            max_per_peer,
+            counts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn try_acquire(&self, peer: EndpointId) -> Option<PeerConnPermit> {
+        let mut map = self.counts.lock().await;
+        let total: usize = map.values().sum();
+        if total >= self.max_total {
+            return None;
+        }
+        let per_peer = map.get(&peer).copied().unwrap_or(0);
+        if per_peer >= self.max_per_peer {
+            return None;
+        }
+        *map.entry(peer).or_insert(0) += 1;
+        Some(PeerConnPermit {
+            peer,
+            counts: Arc::clone(&self.counts),
+        })
+    }
+}
+
+#[derive(Default)]
+struct HostedBlobStore {
+    blobs: HashMap<BlobId, Vec<u8>>,
+    order: VecDeque<BlobId>,
+}
+
+impl HostedBlobStore {
+    fn insert(&mut self, blob_id: BlobId, ciphertext: Vec<u8>) {
+        if self.blobs.contains_key(&blob_id) {
+            return;
+        }
+        while self.blobs.len() >= MAX_HOSTED_P2P_BLOBS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.blobs.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(blob_id);
+        self.blobs.insert(blob_id, ciphertext);
+    }
+
+    fn get(&self, blob_id: &BlobId) -> Option<&Vec<u8>> {
+        self.blobs.get(blob_id)
+    }
+}
+
+/// Device-level `iroh` QUIC P2P endpoint for direct DMs (`Shadow`/`Secret`/`SuperSecret`)
+/// and direct P2P blob seeding (zero hardcoded n0 relays!).
+pub struct DaemonP2p {
+    endpoint: Endpoint,
+    hosted_blobs: Arc<RwLock<HostedBlobStore>>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl DaemonP2p {
+    pub async fn bind(
+        my_rune_id: RuneId,
+        device: &DeviceKeyPair,
+        bind_addr: Option<SocketAddr>,
+        custom_relays: Vec<RelayUrl>,
+    ) -> Result<(Self, mpsc::Receiver<IncomingP2pEvent>), DaemonError> {
+        let (ed_secret, _) = device.to_secret_bytes();
+        let secret = SecretKey::from_bytes(&ed_secret);
+        let relay_mode = if custom_relays.is_empty() {
+            RelayMode::Disabled
+        } else {
+            RelayMode::Custom(RelayMap::from_iter(custom_relays))
+        };
+
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .secret_key(secret)
+            .relay_mode(relay_mode)
+            .alpns(vec![RUNE_PEER_ALPN.to_vec()]);
+        if let Some(addr) = bind_addr {
+            builder = builder
+                .bind_addr(addr)
+                .map_err(|e| DaemonError::Network(format!("invalid P2P bind addr: {e}")))?;
+        }
+        let endpoint = builder
+            .bind()
+            .await
+            .map_err(|e| DaemonError::Network(format!("failed to bind daemon iroh: {e}")))?;
+
+        let hosted_blobs = Arc::new(RwLock::new(HostedBlobStore::default()));
+        let replay_cache: Arc<Mutex<HashMap<Hash32, i64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let tracker = PeerConnTracker::new(MAX_DAEMON_CONNS_TOTAL, MAX_DAEMON_CONNS_PER_PEER);
+        let (tx, rx) = mpsc::channel(256);
+
+        let ep_clone = endpoint.clone();
+        let blobs_clone = Arc::clone(&hosted_blobs);
+        let accept_task = tokio::spawn(async move {
+            while let Some(incoming) = ep_clone.accept().await {
+                let tx_i = tx.clone();
+                let blobs_i = Arc::clone(&blobs_clone);
+                let replay_i = Arc::clone(&replay_cache);
+                let tracker_i = tracker.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let peer_id = conn.remote_id();
+                    let Some(_conn_permit) = tracker_i.try_acquire(peer_id).await else {
+                        conn.close(1u32.into(), b"too many connections");
+                        return;
+                    };
+                    let stream_sem = Arc::new(Semaphore::new(MAX_DAEMON_STREAMS_PER_CONN));
+
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let Ok(stream_permit) = Arc::clone(&stream_sem).acquire_owned().await
+                        else {
+                            break;
+                        };
+                        let tx_s = tx_i.clone();
+                        let blobs_s = Arc::clone(&blobs_i);
+                        let replay_s = Arc::clone(&replay_i);
+                        tokio::spawn(async move {
+                            let _guard = stream_permit;
+                            let req_bytes = match tokio::time::timeout(
+                                PEER_STREAM_TIMEOUT,
+                                read_frame(&mut recv),
+                            )
+                            .await
+                            {
+                                Ok(Ok(b)) => b,
+                                _ => return,
+                            };
+                            let req: PeerWireRequest = match postcard::from_bytes(&req_bytes) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    let _ = write_resp(
+                                        &mut send,
+                                        &PeerWireResponse::Error(e.to_string()),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            };
+                            let resp = handle_peer_request(
+                                my_rune_id,
+                                req,
+                                &tx_s,
+                                &blobs_s,
+                                &replay_s,
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                PEER_STREAM_TIMEOUT,
+                                write_resp(&mut send, &resp),
+                            )
+                            .await;
+                        });
+                    }
+                });
+            }
+        });
+
+        Ok((
+            Self {
+                endpoint,
+                hosted_blobs,
+                accept_task,
+            },
+            rx,
+        ))
+    }
+
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    /// Registers an encrypted blob locally for direct P2P serving (files exceeding node limits).
+    pub async fn host_p2p_blob(&self, blob_id: BlobId, ciphertext: Vec<u8>) {
+        self.hosted_blobs.write().await.insert(blob_id, ciphertext);
+    }
+
+    /// Sends a direct P2P wire request to another peer's `EndpointAddr`.
+    pub async fn send_request(
+        &self,
+        peer_addr: EndpointAddr,
+        req: &PeerWireRequest,
+    ) -> Result<PeerWireResponse, DaemonError> {
+        let conn = self
+            .endpoint
+            .connect(peer_addr, RUNE_PEER_ALPN)
+            .await
+            .map_err(|_| DaemonError::PeerOffline)?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| DaemonError::Network(format!("P2P open_bi failed: {e}")))?;
+
+        let req_bytes = postcard::to_allocvec(req)
+            .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+        tokio::time::timeout(PEER_STREAM_TIMEOUT, write_frame(&mut send, &req_bytes))
+            .await
+            .map_err(|_| DaemonError::Network("P2P write timeout".into()))??;
+
+        let resp_bytes = tokio::time::timeout(PEER_STREAM_TIMEOUT, read_frame(&mut recv))
+            .await
+            .map_err(|_| DaemonError::Network("P2P read timeout".into()))??;
+        let resp: PeerWireResponse = postcard::from_bytes(&resp_bytes)
+            .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+        conn.close(0u32.into(), b"done");
+        Ok(resp)
+    }
+
+    pub async fn shutdown(self) {
+        self.endpoint.close().await;
+        self.accept_task.abort();
+    }
+}
+
+async fn record_replay_key(
+    replay_cache: &Mutex<HashMap<Hash32, i64>>,
+    key: Hash32,
+    timestamp: i64,
+    now: i64,
+) -> bool {
+    let mut cache = replay_cache.lock().await;
+    let cutoff = now - PEER_AUTH_MAX_SKEW_SECS - 1;
+    if cache.len() >= MAX_REPLAY_CACHE_ENTRIES {
+        cache.retain(|_, ts| *ts >= cutoff);
+    }
+    if cache.contains_key(&key) {
+        return false;
+    }
+    cache.insert(key, timestamp);
+    true
+}
+
+async fn handle_peer_request(
+    my_rune_id: RuneId,
+    req: PeerWireRequest,
+    tx: &mpsc::Sender<IncomingP2pEvent>,
+    hosted_blobs: &RwLock<HostedBlobStore>,
+    replay_cache: &Mutex<HashMap<Hash32, i64>>,
+) -> PeerWireResponse {
+    let now = unix_now();
+    match req {
+        PeerWireRequest::DirectMessage {
+            msg_id,
+            sender_rune_id,
+            sender_device_id,
+            recipient_rune_id,
+            privacy_level,
+            packet,
+            timestamp,
+            signature,
+        } => {
+            if matches!(privacy_level, PrivacyLevel::Common) {
+                return PeerWireResponse::Error(
+                    "direct P2P DM requires Shadow, Secret, or SuperSecret privacy level".into(),
+                );
+            }
+            if recipient_rune_id != my_rune_id {
+                return PeerWireResponse::Error("recipient mismatch".into());
+            }
+            if (now - timestamp).abs() > PEER_AUTH_MAX_SKEW_SECS {
+                return PeerWireResponse::Error("timestamp outside window".into());
+            }
+            let Ok(canonical) = canonical_peer_dm_bytes(
+                &msg_id,
+                &sender_rune_id,
+                &recipient_rune_id,
+                privacy_level,
+                &packet,
+                timestamp,
+            ) else {
+                return PeerWireResponse::Error("canonical encode error".into());
+            };
+            if verify_ed25519(&sender_rune_id.0, &canonical, &signature).is_err() {
+                return PeerWireResponse::Error("invalid sender signature".into());
+            }
+
+            let mut rk = Vec::with_capacity(20);
+            rk.extend_from_slice(b"dm:");
+            rk.extend_from_slice(msg_id.0.as_bytes());
+            if !record_replay_key(replay_cache, Hash32::blake3(&rk), timestamp, now).await {
+                return PeerWireResponse::Error("duplicate/replayed message id".into());
+            }
+
+            if tx
+                .send(IncomingP2pEvent::DirectMessage {
+                    msg_id,
+                    sender_rune_id,
+                    sender_device_id,
+                    privacy_level,
+                    packet,
+                    timestamp,
+                })
+                .await
+                .is_err()
+            {
+                return PeerWireResponse::Error("daemon engine unavailable".into());
+            }
+            PeerWireResponse::Ack
+        }
+        PeerWireRequest::BurnSuperSecret {
+            sender_rune_id,
+            recipient_rune_id,
+            timestamp,
+            signature,
+        } => {
+            if recipient_rune_id != my_rune_id {
+                return PeerWireResponse::Error("recipient mismatch".into());
+            }
+            if (now - timestamp).abs() > PEER_AUTH_MAX_SKEW_SECS {
+                return PeerWireResponse::Error("timestamp outside window".into());
+            }
+            let canonical = canonical_peer_burn_bytes(&sender_rune_id, &recipient_rune_id, timestamp);
+            if verify_ed25519(&sender_rune_id.0, &canonical, &signature).is_err() {
+                return PeerWireResponse::Error("invalid burn signature".into());
+            }
+            let mut rk = Vec::with_capacity(70);
+            rk.extend_from_slice(b"burn:");
+            rk.extend_from_slice(signature.as_bytes());
+            if !record_replay_key(replay_cache, Hash32::blake3(&rk), timestamp, now).await {
+                return PeerWireResponse::Error("replayed burn signal".into());
+            }
+            let _ = tx
+                .send(IncomingP2pEvent::BurnSuperSecret { sender_rune_id })
+                .await;
+            PeerWireResponse::Ack
+        }
+        PeerWireRequest::ChatControl {
+            sender_rune_id,
+            recipient_rune_id,
+            control,
+            timestamp,
+            signature,
+        } => {
+            if recipient_rune_id != my_rune_id {
+                return PeerWireResponse::Error("recipient mismatch".into());
+            }
+            if (now - timestamp).abs() > PEER_AUTH_MAX_SKEW_SECS {
+                return PeerWireResponse::Error("timestamp outside window".into());
+            }
+            let Ok(canonical) = canonical_peer_chat_ctrl_bytes(
+                &sender_rune_id,
+                &recipient_rune_id,
+                control,
+                timestamp,
+            ) else {
+                return PeerWireResponse::Error("canonical encode error".into());
+            };
+            if verify_ed25519(&sender_rune_id.0, &canonical, &signature).is_err() {
+                return PeerWireResponse::Error("invalid chat control signature".into());
+            }
+            let mut rk = Vec::with_capacity(70);
+            rk.extend_from_slice(b"ctrl:");
+            rk.extend_from_slice(signature.as_bytes());
+            if !record_replay_key(replay_cache, Hash32::blake3(&rk), timestamp, now).await {
+                return PeerWireResponse::Error("replayed chat control".into());
+            }
+            if tx
+                .send(IncomingP2pEvent::ChatControl {
+                    sender_rune_id,
+                    control,
+                })
+                .await
+                .is_err()
+            {
+                return PeerWireResponse::Error("daemon engine unavailable".into());
+            }
+            PeerWireResponse::Ack
+        }
+        PeerWireRequest::FetchP2pBlob { blob_id } => match hosted_blobs.read().await.get(&blob_id) {
+            Some(bytes) => PeerWireResponse::BlobData(bytes.clone()),
+            None => PeerWireResponse::Error("blob not hosted on this peer".into()),
+        },
+    }
+}
+
+async fn write_frame(send: &mut SendStream, bytes: &[u8]) -> Result<(), DaemonError> {
+    if bytes.len() > MAX_PEER_FRAME_BYTES {
+        return Err(DaemonError::InvalidState("P2P frame exceeds max size".into()));
+    }
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| DaemonError::InvalidState("P2P frame length overflow".into()))?;
+    send.write_all(&len.to_be_bytes())
+        .await
+        .map_err(|e| DaemonError::Network(e.to_string()))?;
+    send.write_all(bytes)
+        .await
+        .map_err(|e| DaemonError::Network(e.to_string()))?;
+    send.finish()
+        .map_err(|e| DaemonError::Network(e.to_string()))?;
+    Ok(())
+}
+
+async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>, DaemonError> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(|e| DaemonError::Network(e.to_string()))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_PEER_FRAME_BYTES {
+        return Err(DaemonError::InvalidState("invalid P2P frame length".into()));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| DaemonError::Network(e.to_string()))?;
+    Ok(buf)
+}
+
+async fn write_resp(send: &mut SendStream, resp: &PeerWireResponse) -> Result<(), DaemonError> {
+    let bytes = postcard::to_allocvec(resp)
+        .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+    write_frame(send, &bytes).await
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

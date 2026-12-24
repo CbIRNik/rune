@@ -1,0 +1,867 @@
+use std::sync::Arc;
+
+use rune_core::{
+    guild::{
+        verify_envelope_delete, verify_genesis_guild_config, verify_guild_config_transition,
+    },
+    identity::{verify_account_tombstone, verify_node_access_ticket},
+    keys::verify_ed25519,
+};
+use rune_proto::{
+    AccountTombstone, BlobId, Envelope, EnvelopeDelete, EnvelopeKind, GuildConfig, GuildId,
+    Hash32, JoinPolicy, MessageId, NodeAccessTicket, NodeId, ProfileVaultBlob, PublicKeyBytes,
+    RolePermissions, RuneId, SignatureBytes,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    config::{NodeConfig, RelayMode, StorageMode},
+    error::NodeError,
+    keys::NodeKeyPair,
+    storage::{MailboxEntry, NodeStorage, StorageStats},
+    ws::{EventHub, NodePushEvent},
+};
+
+/// Maximum acceptable clock skew for signed HTTP/WS requests (5 minutes).
+pub const AUTH_MAX_SKEW_SECS: i64 = 300;
+/// Domain separation prefix for signed HTTP/WS requests to `rune-node`.
+pub const DOMAIN_NODE_AUTH: &[u8] = b"rune:v1:node-auth:";
+/// MLS framing overhead allowance above `max_inline_event_kb` for envelope submissions.
+const MLS_ENVELOPE_FRAMING_OVERHEAD: usize = 16 * 1024;
+
+/// Public capability & quota summary returned by `GET /v1/info`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfoResponse {
+    pub node_id: NodeId,
+    pub relay_mode: RelayMode,
+    pub storage_mode: StorageMode,
+    pub allow_public_vaults: bool,
+    pub accepting_new_guilds: bool,
+    pub current_guilds: u64,
+    pub max_guilds: u32,
+    pub max_inline_event_kb: u32,
+    pub max_stored_blob_bytes: u64,
+    pub max_vault_size_kb: u64,
+    pub blob_ttl_days: u32,
+    pub pow_difficulty: u8,
+    pub envelope_count: u64,
+    pub blob_count: u64,
+    pub total_blob_bytes: u64,
+    pub vault_count: u64,
+}
+
+/// Builds canonical signing bytes for authenticating any HTTP or WebSocket request to `rune-node`.
+pub fn canonical_auth_bytes(
+    method: &str,
+    path: &str,
+    timestamp: i64,
+    body: &[u8],
+) -> Vec<u8> {
+    let body_hash = Hash32::blake3(body);
+    let mut out = Vec::with_capacity(DOMAIN_NODE_AUTH.len() + method.len() + path.len() + 44);
+    out.extend_from_slice(DOMAIN_NODE_AUTH);
+    out.extend_from_slice(method.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(path.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(&timestamp.to_le_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(body_hash.as_bytes());
+    out
+}
+
+/// Verifies a signed client request (clock window + strict Ed25519 signature).
+pub fn verify_signed_request(
+    pubkey: &PublicKeyBytes,
+    timestamp: i64,
+    signature: &SignatureBytes,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<RuneId, NodeError> {
+    if (now - timestamp).abs() > AUTH_MAX_SKEW_SECS {
+        return Err(NodeError::Unauthorized(
+            "request timestamp outside acceptable clock window".into(),
+        ));
+    }
+    let msg = canonical_auth_bytes(method, path, timestamp, body);
+    verify_ed25519(pubkey, &msg, signature)
+        .map_err(|_| NodeError::Unauthorized("invalid request signature".into()))?;
+    Ok(RuneId(*pubkey))
+}
+
+/// Transport-agnostic blind Delivery Service + Storage domain layer for `rune-node`.
+///
+/// Reused by both the `axum` HTTP/WS API (Step 2) and the `iroh` QUIC handler (Step 3).
+#[derive(Clone)]
+pub struct NodeService {
+    config: Arc<NodeConfig>,
+    keys: Arc<NodeKeyPair>,
+    storage: NodeStorage,
+    hub: EventHub,
+}
+
+impl NodeService {
+    pub fn new(config: NodeConfig, keys: NodeKeyPair, storage: NodeStorage) -> Self {
+        Self {
+            config: Arc::new(config),
+            keys: Arc::new(keys),
+            storage,
+            hub: EventHub::new(),
+        }
+    }
+
+    pub fn config(&self) -> &NodeConfig {
+        &self.config
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.keys.node_id()
+    }
+
+    pub fn storage(&self) -> &NodeStorage {
+        &self.storage
+    }
+
+    pub fn hub(&self) -> &EventHub {
+        &self.hub
+    }
+
+    fn ensure_storage_enabled(&self) -> Result<(), NodeError> {
+        if matches!(self.config.storage.mode, StorageMode::Off) {
+            return Err(NodeError::ServiceUnavailable(
+                "storage role is disabled on this node".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ensure_not_tombstoned(&self, user: &RuneId) -> Result<(), NodeError> {
+        if self.storage.get_account_tombstone(user).await?.is_some() {
+            return Err(NodeError::AccountDeleted);
+        }
+        Ok(())
+    }
+
+    /// Checks whether `requester` is permitted to perform write/host operations according to `storage.mode`.
+    fn check_node_admission(
+        &self,
+        requester: &RuneId,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.ensure_storage_enabled()?;
+        if self.config.is_owner(requester) {
+            return Ok(());
+        }
+        match self.config.storage.mode {
+            StorageMode::Public => Ok(()),
+            StorageMode::Off => Err(NodeError::ServiceUnavailable(
+                "storage role is disabled".into(),
+            )),
+            StorageMode::Private | StorageMode::InviteOnly => {
+                let Some(t) = ticket else {
+                    return Err(NodeError::Forbidden(
+                        "private/invite-only node requires owner identity or valid NodeAccessTicket"
+                            .into(),
+                    ));
+                };
+                verify_node_access_ticket(
+                    t,
+                    &self.node_id(),
+                    &self.config.node.owners,
+                    requester,
+                    now,
+                )
+                .map_err(|e| NodeError::Forbidden(e.to_string()))
+            }
+        }
+    }
+
+    pub async fn info(&self) -> Result<NodeInfoResponse, NodeError> {
+        let stats: StorageStats = self.storage.stats().await?;
+        let accepting_new_guilds = !matches!(self.config.storage.mode, StorageMode::Off)
+            && stats.guild_count < u64::from(self.config.storage.max_guilds);
+        Ok(NodeInfoResponse {
+            node_id: self.node_id(),
+            relay_mode: self.config.relay.mode,
+            storage_mode: self.config.storage.mode,
+            allow_public_vaults: self.config.storage.allow_public_vaults,
+            accepting_new_guilds,
+            current_guilds: stats.guild_count,
+            max_guilds: self.config.storage.max_guilds,
+            max_inline_event_kb: self.config.storage.max_inline_event_kb,
+            max_stored_blob_bytes: self.config.storage.max_stored_blob_bytes.as_bytes(),
+            max_vault_size_kb: self.config.storage.max_vault_size_kb,
+            blob_ttl_days: self.config.storage.blob_ttl_days,
+            pow_difficulty: self.config.storage.pow_difficulty,
+            envelope_count: stats.envelope_count,
+            blob_count: stats.blob_count,
+            total_blob_bytes: stats.total_blob_bytes,
+            vault_count: stats.vault_count,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // GuildConfig (two-sided validation: genesis & transition chain)
+    // -------------------------------------------------------------------------
+
+    pub async fn submit_guild_config(
+        &self,
+        config: GuildConfig,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<GuildConfig, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(&config.signed_by).await?;
+
+        let existing = self.storage.get_latest_guild_config(&config.guild_id).await?;
+        match existing {
+            None => {
+                // Verify cryptographic genesis signature FIRST before admission or quota checks.
+                verify_genesis_guild_config(&config)?;
+                // New guild genesis: check node admission & max_guilds quota.
+                self.check_node_admission(&config.owner_pubkey, ticket, now)?;
+                if !self.config.is_owner(&config.owner_pubkey) {
+                    let count = self.storage.count_guilds().await?;
+                    if count >= u64::from(self.config.storage.max_guilds) {
+                        return Err(NodeError::QuotaExceeded(format!(
+                            "node reached max_guilds limit ({})",
+                            self.config.storage.max_guilds
+                        )));
+                    }
+                }
+            }
+            Some(prev) => {
+                verify_guild_config_transition(&prev, &config)?;
+            }
+        }
+
+        self.storage.put_guild_config(&config).await?;
+        self.hub
+            .publish_guild(
+                &config.guild_id,
+                NodePushEvent::GuildConfigUpdated {
+                    guild_id: config.guild_id,
+                    version: config.version,
+                },
+            )
+            .await;
+        Ok(config)
+    }
+
+    pub async fn get_latest_guild_config(
+        &self,
+        guild_id: &GuildId,
+        requester: Option<&RuneId>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<GuildConfig, NodeError> {
+        self.ensure_storage_enabled()?;
+        if let Some(u) = requester {
+            self.ensure_not_tombstoned(u).await?;
+        }
+        let cfg = self
+            .storage
+            .get_latest_guild_config(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild config not found".into()))?;
+
+        // Public guilds expose their config (needed for External Commit); private guilds check membership/admission.
+        if !matches!(cfg.join_policy, JoinPolicy::Public) {
+            let user = requester.ok_or_else(|| {
+                NodeError::Unauthorized("authentication required for private guild".into())
+            })?;
+            if cfg.is_banned(user) {
+                return Err(NodeError::Forbidden("user is banned from guild".into()));
+            }
+            if !cfg.is_member(user) && !self.config.is_owner(user) {
+                self.check_node_admission(user, ticket, now)?;
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    // -------------------------------------------------------------------------
+    // Blind Envelopes & Authorized Deletion (Tombstone)
+    // -------------------------------------------------------------------------
+
+    pub async fn submit_envelope(
+        &self,
+        requester: &RuneId,
+        env: Envelope,
+        now: i64,
+    ) -> Result<Envelope, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+
+        if env.sender_pubkey != *requester {
+            return Err(NodeError::Forbidden(
+                "envelope sender_pubkey must match authenticated requester".into(),
+            ));
+        }
+
+        let max_inline = (self.config.storage.max_inline_event_kb as usize)
+            .saturating_mul(1024)
+            .saturating_add(MLS_ENVELOPE_FRAMING_OVERHEAD);
+        if env.ciphertext.len() > max_inline {
+            return Err(NodeError::BlobTooLarge {
+                size: env.ciphertext.len() as u64,
+                max_allowed: max_inline as u64,
+            });
+        }
+
+        let cfg = self
+            .storage
+            .get_latest_guild_config(&env.guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+
+        if cfg.is_banned(requester) {
+            return Err(NodeError::Forbidden("user is banned from guild".into()));
+        }
+
+        match env.kind {
+            EnvelopeKind::MlsApplication | EnvelopeKind::MlsProposal => {
+                if !cfg.has_permission(requester, RolePermissions::WRITE) {
+                    return Err(NodeError::Forbidden(
+                        "member lacks WRITE permission in guild".into(),
+                    ));
+                }
+            }
+            EnvelopeKind::MlsCommit => {
+                let allowed_existing = cfg.has_permission(requester, RolePermissions::WRITE)
+                    || cfg.has_permission(requester, RolePermissions::MANAGE_CONFIG)
+                    || cfg.has_permission(requester, RolePermissions::KICK_BAN);
+                let allowed_public_external_commit = matches!(cfg.join_policy, JoinPolicy::Public);
+                if !allowed_existing && !allowed_public_external_commit {
+                    return Err(NodeError::Forbidden(
+                        "not authorized to submit MLS commit to this guild".into(),
+                    ));
+                }
+            }
+            EnvelopeKind::GuildConfigUpdate | EnvelopeKind::Tombstone => {
+                return Err(NodeError::BadRequest(
+                    "use dedicated config/delete endpoints for config updates and tombstones"
+                        .into(),
+                ));
+            }
+        }
+
+        let mut to_store = env;
+        to_store.created_at = now;
+        let saved = self.storage.append_envelope(to_store).await?;
+
+        self.hub
+            .publish_guild(
+                &saved.guild_id,
+                NodePushEvent::Envelope {
+                    envelope: saved.clone(),
+                },
+            )
+            .await;
+
+        Ok(saved)
+    }
+
+    pub async fn fetch_envelopes(
+        &self,
+        requester: &RuneId,
+        guild_id: &GuildId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<Envelope>, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+
+        let cfg = self
+            .storage
+            .get_latest_guild_config(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+
+        if cfg.is_banned(requester) {
+            return Err(NodeError::Forbidden("user is banned from guild".into()));
+        }
+        if !matches!(cfg.join_policy, JoinPolicy::Public)
+            && !cfg.is_member(requester)
+            && !self.config.is_owner(requester)
+        {
+            return Err(NodeError::Forbidden("not a member of private guild".into()));
+        }
+
+        self.storage.fetch_envelopes(guild_id, after_seq, limit).await
+    }
+
+    pub async fn delete_envelope(&self, del: EnvelopeDelete) -> Result<(), NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(&del.requested_by).await?;
+
+        let cfg = self
+            .storage
+            .get_latest_guild_config(&del.guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+
+        let existing = self
+            .storage
+            .get_envelope_by_msg_id(&del.guild_id, &del.target_msg_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("target message not found".into()))?;
+
+        verify_envelope_delete(&del, &existing.sender_pubkey, &cfg)?;
+
+        self.storage
+            .tombstone_envelope(
+                &del.guild_id,
+                &del.target_msg_id,
+                &del.requested_by,
+                del.deleted_at,
+            )
+            .await?;
+
+        self.hub
+            .publish_guild(
+                &del.guild_id,
+                NodePushEvent::EnvelopeDeleted {
+                    guild_id: del.guild_id,
+                    msg_id: del.target_msg_id,
+                    deleted_by: del.requested_by,
+                    deleted_at: del.deleted_at,
+                },
+            )
+            .await;
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // MLS GroupInfo & single-use KeyPackages
+    // -------------------------------------------------------------------------
+
+    pub async fn put_mls_group_info(
+        &self,
+        requester: &RuneId,
+        guild_id: &GuildId,
+        epoch: u64,
+        raw_group_info: &[u8],
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+
+        if raw_group_info.len() > 512 * 1024 {
+            return Err(NodeError::BlobTooLarge {
+                size: raw_group_info.len() as u64,
+                max_allowed: 512 * 1024,
+            });
+        }
+
+        let cfg = self
+            .storage
+            .get_latest_guild_config(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+
+        if cfg.is_banned(requester) {
+            return Err(NodeError::Forbidden("user is banned from guild".into()));
+        }
+        let is_member_or_owner = cfg.is_member(requester) || self.config.is_owner(requester);
+        if !is_member_or_owner {
+            if !matches!(cfg.join_policy, JoinPolicy::Public) {
+                return Err(NodeError::Forbidden(
+                    "only guild members may publish MLS GroupInfo".into(),
+                ));
+            }
+            // Public External Commit joiners may only advance epoch by +1 (prevents u64::MAX epoch poisoning).
+            if let Some((cur_epoch, _)) = self.storage.get_mls_group_info(guild_id).await?
+                && epoch != cur_epoch.saturating_add(1)
+            {
+                return Err(NodeError::Forbidden(
+                    "public External Commit GroupInfo must advance epoch by +1".into(),
+                ));
+            }
+        }
+
+        self.storage
+            .put_mls_group_info(guild_id, epoch, raw_group_info, now)
+            .await
+    }
+
+    pub async fn get_mls_group_info(
+        &self,
+        guild_id: &GuildId,
+        requester: Option<&RuneId>,
+    ) -> Result<(u64, Vec<u8>), NodeError> {
+        self.ensure_storage_enabled()?;
+        if let Some(u) = requester {
+            self.ensure_not_tombstoned(u).await?;
+        }
+        let cfg = self
+            .storage
+            .get_latest_guild_config(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+        if !matches!(cfg.join_policy, JoinPolicy::Public) {
+            let u = requester.ok_or_else(|| {
+                NodeError::Unauthorized("authentication required for private guild GroupInfo".into())
+            })?;
+            if cfg.is_banned(u) || !cfg.is_member(u) {
+                return Err(NodeError::Forbidden("access denied".into()));
+            }
+        }
+        self.storage
+            .get_mls_group_info(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("MLS GroupInfo not published yet".into()))
+    }
+
+    pub async fn add_key_package(
+        &self,
+        requester: &RuneId,
+        device_id: &[u8; 32],
+        raw_key_package: &[u8],
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.check_node_admission(requester, ticket, now)?;
+        self.ensure_not_tombstoned(requester).await?;
+        if raw_key_package.len() > 64 * 1024 {
+            return Err(NodeError::BlobTooLarge {
+                size: raw_key_package.len() as u64,
+                max_allowed: 64 * 1024,
+            });
+        }
+        self.storage
+            .add_key_package(requester, device_id, raw_key_package, now)
+            .await
+    }
+
+    pub async fn claim_key_package(
+        &self,
+        requester: &RuneId,
+        target_rune_id: &RuneId,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<Vec<u8>, NodeError> {
+        self.check_node_admission(requester, ticket, now)?;
+        self.ensure_not_tombstoned(requester).await?;
+        self.ensure_not_tombstoned(target_rune_id).await?;
+        self.storage
+            .claim_key_package(target_rune_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("no unconsumed key packages available".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Encrypted Blobs (supports both guild storage & External Blob Host!)
+    // -------------------------------------------------------------------------
+
+    pub async fn upload_blob(
+        &self,
+        requester: &RuneId,
+        guild_id: &GuildId,
+        blob_id: &BlobId,
+        ciphertext: &[u8],
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+
+        // If the guild is hosted here, check membership & WRITE; otherwise allow External Blob Host
+        // uploads subject to node admission (owner / public / valid ticket).
+        if let Some(cfg) = self.storage.get_latest_guild_config(guild_id).await? {
+            if cfg.is_banned(requester) {
+                return Err(NodeError::Forbidden("user is banned from guild".into()));
+            }
+            if !cfg.has_permission(requester, RolePermissions::WRITE)
+                && !self.config.is_owner(requester)
+            {
+                return Err(NodeError::Forbidden(
+                    "member lacks WRITE permission to upload blobs".into(),
+                ));
+            }
+        } else {
+            self.check_node_admission(requester, ticket, now)?;
+        }
+
+        self.storage
+            .store_blob(&self.config, guild_id, requester, blob_id, ciphertext, now)
+            .await
+    }
+
+    pub async fn download_blob(
+        &self,
+        requester: Option<&RuneId>,
+        blob_id: &BlobId,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<Vec<u8>, NodeError> {
+        self.authorize_blob_read(requester, ticket, now).await?;
+        self.storage.load_blob(blob_id).await
+    }
+
+    pub async fn download_blob_chunk(
+        &self,
+        requester: Option<&RuneId>,
+        blob_id: &BlobId,
+        offset: u64,
+        len: usize,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(u64, Vec<u8>), NodeError> {
+        self.authorize_blob_read(requester, ticket, now).await?;
+        self.storage.load_blob_chunk(blob_id, offset, len).await
+    }
+
+    async fn authorize_blob_read(
+        &self,
+        requester: Option<&RuneId>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.ensure_storage_enabled()?;
+        if let Some(u) = requester {
+            self.ensure_not_tombstoned(u).await?;
+        }
+        if matches!(
+            self.config.storage.mode,
+            StorageMode::Private | StorageMode::InviteOnly
+        ) {
+            let u = requester.ok_or_else(|| {
+                NodeError::Unauthorized(
+                    "private node requires authentication to download blobs".into(),
+                )
+            })?;
+            if !self.config.is_owner(u) {
+                self.check_node_admission(u, ticket, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Blind Mailboxes (Common DMs)
+    // -------------------------------------------------------------------------
+
+    pub async fn push_mailbox(
+        &self,
+        sender: &RuneId,
+        recipient: &RuneId,
+        msg_id: MessageId,
+        ciphertext: Vec<u8>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<u64, NodeError> {
+        self.check_node_admission(sender, ticket, now)?;
+        self.ensure_not_tombstoned(sender).await?;
+        self.ensure_not_tombstoned(recipient).await?;
+
+        let max_inline = (self.config.storage.max_inline_event_kb as usize)
+            .saturating_mul(1024)
+            .saturating_add(MLS_ENVELOPE_FRAMING_OVERHEAD);
+        if ciphertext.len() > max_inline {
+            return Err(NodeError::BlobTooLarge {
+                size: ciphertext.len() as u64,
+                max_allowed: max_inline as u64,
+            });
+        }
+
+        let seq = self
+            .storage
+            .append_mailbox_message(recipient, &msg_id, sender, &ciphertext, now)
+            .await?;
+
+        self.hub
+            .publish_user(
+                recipient,
+                NodePushEvent::MailboxMessage {
+                    recipient: *recipient,
+                    seq,
+                    msg_id,
+                    sender: *sender,
+                    ciphertext,
+                    created_at: now,
+                },
+            )
+            .await;
+
+        Ok(seq)
+    }
+
+    pub async fn fetch_mailbox(
+        &self,
+        requester: &RuneId,
+        recipient: &RuneId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<MailboxEntry>, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+        if requester != recipient {
+            return Err(NodeError::Forbidden(
+                "cannot fetch another user's mailbox".into(),
+            ));
+        }
+        self.storage
+            .fetch_mailbox_messages(recipient, after_seq, limit)
+            .await
+    }
+
+    pub async fn purge_mailbox(
+        &self,
+        requester: &RuneId,
+        recipient: &RuneId,
+    ) -> Result<u64, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+        if requester != recipient {
+            return Err(NodeError::Forbidden(
+                "cannot purge another user's mailbox".into(),
+            ));
+        }
+        self.storage.purge_mailbox(recipient).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Blind Profile Vaults (self-signed, monotonic version)
+    // -------------------------------------------------------------------------
+
+    pub async fn put_vault(
+        &self,
+        blob: ProfileVaultBlob,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(&blob.owner_pubkey).await?;
+
+        // Verify cryptographic Ed25519 signature by `owner_pubkey` before checking quotas or writing!
+        let signing_bytes = blob.canonical_signing_bytes()?;
+        verify_ed25519(&blob.owner_pubkey.0, &signing_bytes, &blob.signature)
+            .map_err(|_| NodeError::Unauthorized("invalid vault blob signature".into()))?;
+
+        if !self.config.is_owner(&blob.owner_pubkey) {
+            if !self.config.storage.allow_public_vaults {
+                // Non-owner requires an explicit access ticket when public vaults are disabled.
+                let Some(t) = ticket else {
+                    return Err(NodeError::Forbidden(
+                        "public vaults are disabled on this node".into(),
+                    ));
+                };
+                verify_node_access_ticket(
+                    t,
+                    &self.node_id(),
+                    &self.config.node.owners,
+                    &blob.owner_pubkey,
+                    now,
+                )
+                .map_err(|e| NodeError::Forbidden(e.to_string()))?;
+            } else {
+                self.check_node_admission(&blob.owner_pubkey, ticket, now)?;
+            }
+        }
+
+        self.storage.put_vault(&self.config, &blob, now).await
+    }
+
+    pub async fn get_vault(
+        &self,
+        owner: &RuneId,
+        requester: Option<&RuneId>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<ProfileVaultBlob, NodeError> {
+        self.ensure_storage_enabled()?;
+        let u = requester.ok_or_else(|| {
+            NodeError::Unauthorized("signed authentication required to fetch vault".into())
+        })?;
+        self.ensure_not_tombstoned(u).await?;
+        self.ensure_not_tombstoned(owner).await?;
+        // Strict privacy guard: only the vault owner (whose seed derives IdentityKeyPair)
+        // may fetch their encrypted vault — prevents unauthenticated metadata/ciphertext scraping!
+        if u != owner {
+            return Err(NodeError::Forbidden(
+                "only the vault owner may fetch their vault".into(),
+            ));
+        }
+        if matches!(
+            self.config.storage.mode,
+            StorageMode::Private | StorageMode::InviteOnly
+        ) && !self.config.is_owner(u)
+        {
+            self.check_node_admission(u, ticket, now)?;
+        }
+        self.storage
+            .get_vault(owner)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("vault not found".into()))
+    }
+
+    pub async fn delete_vault(&self, requester: &RuneId, owner: &RuneId) -> Result<bool, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+        if requester != owner {
+            return Err(NodeError::Forbidden(
+                "only the vault owner may delete their vault".into(),
+            ));
+        }
+        self.storage.delete_vault(owner).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Account Tombstones (verified self-signed permanent deletion)
+    // -------------------------------------------------------------------------
+
+    pub async fn submit_account_tombstone(
+        &self,
+        tombstone: AccountTombstone,
+    ) -> Result<(), NodeError> {
+        verify_account_tombstone(&tombstone)
+            .map_err(|_| NodeError::Unauthorized("invalid AccountTombstone signature".into()))?;
+
+        let target = tombstone.identity_pubkey;
+        self.storage.record_account_tombstone(&tombstone).await?;
+
+        // Immediately notify any online WebSocket sessions of this account so they self-wipe.
+        self.hub
+            .publish_user(&target, NodePushEvent::AccountTombstone { tombstone })
+            .await;
+
+        Ok(())
+    }
+
+    pub async fn get_account_tombstone(
+        &self,
+        rune_id: &RuneId,
+    ) -> Result<Option<AccountTombstone>, NodeError> {
+        self.storage.get_account_tombstone(rune_id).await
+    }
+
+    /// Authorizes a WebSocket guild subscription.
+    pub async fn authorize_guild_subscription(
+        &self,
+        requester: &RuneId,
+        guild_id: &GuildId,
+    ) -> Result<(), NodeError> {
+        self.ensure_not_tombstoned(requester).await?;
+        let cfg = self
+            .storage
+            .get_latest_guild_config(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+        if cfg.is_banned(requester) {
+            return Err(NodeError::Forbidden("user is banned from guild".into()));
+        }
+        if !matches!(cfg.join_policy, JoinPolicy::Public)
+            && !cfg.is_member(requester)
+            && !self.config.is_owner(requester)
+        {
+            return Err(NodeError::Forbidden("not a member of private guild".into()));
+        }
+        Ok(())
+    }
+}

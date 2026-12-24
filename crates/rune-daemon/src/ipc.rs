@@ -1,0 +1,1202 @@
+use std::{
+    collections::HashSet,
+    hint::black_box,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit, State,
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use futures_util::{SinkExt, StreamExt};
+use iroh::EndpointAddr;
+use rand::{RngCore, rngs::OsRng};
+use rune_core::keys::SeedWordCount;
+use rune_proto::{
+    ChannelId, ClientCommand, DaemonEvent, GuildId, IPC_PROTOCOL_VERSION, PrivacyLevel,
+    PublicKeyBytes, RuneLink,
+};
+use serde::Serialize;
+use tokio::sync::{Mutex, Semaphore, broadcast::error::RecvError};
+use tower_http::trace::TraceLayer;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    engine::DaemonEngine,
+    error::DaemonError,
+    profile::ProfileUnlockResult,
+};
+
+const MAX_IPC_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+const MAX_IPC_WS_FRAME_BYTES: usize = 256 * 1024; // 256 KiB
+const MAX_CONCURRENT_IPC_WS: usize = 32;
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_PROTOCOL_NAME: &str = "rune-ipc.v1";
+const WS_TOKEN_PROTOCOL_PREFIX: &str = "rune-bearer.";
+
+/// Deterministic DM channel ID used for 1-to-1 DM IPC commands.
+pub const DEFAULT_DM_CHANNEL_ID: ChannelId = ChannelId(Uuid::nil());
+
+/// Configuration for the local IPC server (`127.0.0.1` HTTP/WS and optional Unix Domain Socket).
+#[derive(Clone, Debug)]
+pub struct IpcConfig {
+    /// Allowed browser `Origin` headers (exact `scheme://host[:port]` matches).
+    pub allowed_origins: Vec<String>,
+    /// True when serving on a local Unix Domain Socket (allows omitted `Host` header).
+    pub allow_uds_without_host: bool,
+}
+
+impl IpcConfig {
+    /// Strict default allowlist for local Web UI (`apps/web` Vite/Tauri) and loopback IPC port.
+    pub fn default_for_port(ipc_port: u16, extra_origins: Vec<String>) -> Self {
+        let mut allowed = vec![
+            "http://localhost:5173".to_string(),
+            "http://127.0.0.1:5173".to_string(),
+            "http://localhost:3000".to_string(),
+            "http://127.0.0.1:3000".to_string(),
+            "tauri://localhost".to_string(),
+            "https://tauri.localhost".to_string(),
+        ];
+        if ipc_port > 0 {
+            allowed.push(format!("http://127.0.0.1:{ipc_port}"));
+            allowed.push(format!("http://localhost:{ipc_port}"));
+        }
+        allowed.extend(extra_origins);
+        Self {
+            allowed_origins: allowed,
+            allow_uds_without_host: false,
+        }
+    }
+}
+
+/// Shared IPC server state holding the single local `DaemonEngine` and `0600` Bearer token.
+#[derive(Clone)]
+pub struct IpcState {
+    engine: Arc<Mutex<DaemonEngine>>,
+    token: Arc<Zeroizing<String>>,
+    allowed_origins: Arc<HashSet<String>>,
+    allow_uds_without_host: bool,
+    ws_slots: Arc<Semaphore>,
+}
+
+impl IpcState {
+    pub fn new(engine: Arc<Mutex<DaemonEngine>>, token: Zeroizing<String>, cfg: IpcConfig) -> Self {
+        let allowed_origins = cfg
+            .allowed_origins
+            .into_iter()
+            .filter_map(|o| normalize_origin(&o))
+            .collect();
+        Self {
+            engine,
+            token: Arc::new(token),
+            allowed_origins: Arc::new(allowed_origins),
+            allow_uds_without_host: cfg.allow_uds_without_host,
+            ws_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_WS)),
+        }
+    }
+
+    pub fn engine(&self) -> &Arc<Mutex<DaemonEngine>> {
+        &self.engine
+    }
+}
+
+/// Generates a fresh 32-byte cryptographically random Bearer token and writes it atomically
+/// to `token_path` with strict `0600` permissions (and `0700` parent directory) on Unix.
+pub fn generate_and_save_ipc_token(token_path: &Path) -> Result<Zeroizing<String>, DaemonError> {
+    if let Some(parent) = token_path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let token = Zeroizing::new(hex::encode(raw));
+
+    let tmp_path = token_path.with_file_name(format!(".ipc.token.{}.tmp", Uuid::new_v4()));
+    write_secret_file_0600(&tmp_path, token.as_bytes())?;
+    std::fs::rename(&tmp_path, token_path)?;
+    Ok(token)
+}
+
+fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+}
+
+/// Builds the hardened `axum::Router` for local `rune-daemon` IPC (HTTP + WS).
+pub fn build_ipc_router(state: IpcState) -> Router {
+    Router::new()
+        .route("/v1/health", get(health_handler).options(cors_preflight))
+        .route("/v1/command", post(command_handler).options(cors_preflight))
+        .route("/v1/ws", get(ws_handler).options(cors_preflight))
+        .layer(DefaultBodyLimit::max(MAX_IPC_HTTP_BODY_BYTES))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// Starts the IPC TCP listener strictly on loopback `127.0.0.1:<port>` (NEVER `0.0.0.0`!).
+pub async fn bind_loopback_tcp(port: u16) -> Result<(tokio::net::TcpListener, SocketAddr), DaemonError> {
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let addr = listener.local_addr()?;
+    Ok((listener, addr))
+}
+
+/// Starts an IPC Unix Domain Socket listener with strict `0600` socket permissions (macOS/Linux).
+#[cfg(unix)]
+pub fn bind_uds_0600(path: &Path) -> Result<(tokio::net::UnixListener, PathBuf), DaemonError> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(DaemonError::InvalidState(
+                "refusing to overwrite existing non-socket path for UDS IPC".into(),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, path.to_path_buf()))
+}
+
+// -----------------------------------------------------------------------------
+// Security Guards: DNS Rebinding (Host), CSWSH (Origin), Bearer Token (CT-eq)
+// -----------------------------------------------------------------------------
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    black_box(diff) == 0
+}
+
+fn validate_host(headers: &HeaderMap, allow_missing_uds: bool) -> Result<(), StatusCode> {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host_val) = hosts.next() else {
+        return if allow_missing_uds {
+            Ok(())
+        } else {
+            Err(StatusCode::FORBIDDEN)
+        };
+    };
+    // Reject duplicate Host headers (HTTP request smuggling / DNS rebinding bypass defense).
+    if hosts.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Ok(raw) = host_val.to_str() else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let host_only = strip_host_port(raw.trim()).ok_or(StatusCode::FORBIDDEN)?;
+    let lower = host_only.to_ascii_lowercase();
+    if lower == "127.0.0.1" || lower == "localhost" || lower == "[::1]" {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+fn strip_host_port(raw: &str) -> Option<&str> {
+    if raw.is_empty() || raw.contains('/') || raw.contains('@') || raw.contains(' ') {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some(&raw[..=close + 1]);
+        }
+        let port = after.strip_prefix(':')?;
+        port.parse::<u16>().ok()?;
+        return Some(&raw[..=close + 1]);
+    }
+    if let Some((h, port)) = raw.rsplit_once(':') {
+        port.parse::<u16>().ok()?;
+        Some(h)
+    } else {
+        Some(raw)
+    }
+}
+
+fn normalize_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(scheme_lower.as_str(), "http" | "https" | "tauri") {
+        return None;
+    }
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') || rest.contains(' ') {
+        return None;
+    }
+    let host_part = strip_host_port(rest)?;
+    if host_part.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme_lower}://{}", rest.to_ascii_lowercase()))
+}
+
+fn validate_origin(headers: &HeaderMap, allowed: &HashSet<String>) -> Result<Option<String>, StatusCode> {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(val) = origins.next() else {
+        // Native clients (gpui, CLI, UDS) may omit Origin; Bearer token + Host still enforced.
+        return Ok(None);
+    };
+    // Reject duplicate Origin headers.
+    if origins.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Ok(raw) = val.to_str() else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let Some(norm) = normalize_origin(raw) else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    if allowed.contains(&norm) {
+        Ok(Some(raw.to_string()))
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+fn extract_bearer_from_auth_header(headers: &HeaderMap) -> Option<&str> {
+    let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    val.strip_prefix("Bearer ")
+}
+
+fn extract_ws_bearer_subprotocol(headers: &HeaderMap) -> Option<&str> {
+    let val = headers.get(header::SEC_WEBSOCKET_PROTOCOL)?.to_str().ok()?;
+    for item in val.split(',') {
+        let trimmed = item.trim();
+        if let Some(tok) = trimmed.strip_prefix(WS_TOKEN_PROTOCOL_PREFIX) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+fn has_ws_ipc_subprotocol(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.split(',').any(|p| p.trim() == WS_PROTOCOL_NAME))
+}
+
+fn verify_request_security(
+    state: &IpcState,
+    headers: &HeaderMap,
+    allow_ws_subprotocol_token: bool,
+) -> Result<Option<String>, StatusCode> {
+    // 1. DNS Rebinding guard (Host header).
+    validate_host(headers, state.allow_uds_without_host)?;
+    // 2. CSWSH / CSRF guard (strict Origin allowlist).
+    let origin = validate_origin(headers, &state.allowed_origins)?;
+    // 3. Constant-time Bearer token check.
+    let provided = extract_bearer_from_auth_header(headers).or_else(|| {
+        if allow_ws_subprotocol_token && has_ws_ipc_subprotocol(headers) {
+            extract_ws_bearer_subprotocol(headers)
+        } else {
+            None
+        }
+    });
+    let Some(tok) = provided else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if !constant_time_eq(tok.as_bytes(), state.token.as_bytes()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(origin)
+}
+
+fn attach_cors(mut resp: Response, origin: Option<String>) -> Response {
+    if let Some(o) = origin
+        && let Ok(val) = HeaderValue::from_str(&o)
+    {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+    }
+    resp
+}
+
+// -----------------------------------------------------------------------------
+// HTTP & WebSocket Handlers
+// -----------------------------------------------------------------------------
+
+async fn cors_preflight(State(state): State<IpcState>, headers: HeaderMap) -> Response {
+    if validate_host(&headers, state.allow_uds_without_host).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(origin) = validate_origin(&headers, &state.allowed_origins) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let req_method = headers
+        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<Method>().ok());
+    if let Some(m) = req_method
+        && !matches!(m, Method::GET | Method::POST | Method::OPTIONS)
+    {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    attach_cors(StatusCode::NO_CONTENT.into_response(), origin)
+}
+
+#[derive(Serialize)]
+struct IpcHealthResponse {
+    status: &'static str,
+    daemon_version: &'static str,
+    ipc_version: u32,
+    unlocked: bool,
+    p2p_addr: Option<EndpointAddr>,
+}
+
+async fn health_handler(State(state): State<IpcState>, headers: HeaderMap) -> Response {
+    let origin = match verify_request_security(&state, &headers, false) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    let (unlocked, p2p_addr) = {
+        let eng = state.engine.lock().await;
+        (eng.profiles().active_session().is_some(), eng.p2p_addr())
+    };
+    let resp = Json(IpcHealthResponse {
+        status: "ok",
+        daemon_version: env!("CARGO_PKG_VERSION"),
+        ipc_version: IPC_PROTOCOL_VERSION,
+        unlocked,
+        p2p_addr,
+    })
+    .into_response();
+    attach_cors(resp, origin)
+}
+
+async fn command_handler(
+    State(state): State<IpcState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Authenticate & check Host/Origin BEFORE parsing a single byte of JSON!
+    let origin = match verify_request_security(&state, &headers, false) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    let cmd: ClientCommand = match serde_json::from_slice(&body) {
+        Ok(c) => c,
+        Err(e) => {
+            let err_events = vec![DaemonEvent::Error {
+                code: "invalid_command".into(),
+                message: e.to_string(),
+            }];
+            return attach_cors((StatusCode::BAD_REQUEST, Json(err_events)).into_response(), origin);
+        }
+    };
+    let events = dispatch_command(&state.engine, cmd, true).await;
+    attach_cors(Json(events).into_response(), origin)
+}
+
+async fn ws_handler(
+    State(state): State<IpcState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(code) = verify_request_security(&state, &headers, true) {
+        return code.into_response();
+    }
+    let Ok(permit) = Arc::clone(&state.ws_slots).try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut ws = ws.max_message_size(MAX_IPC_WS_FRAME_BYTES);
+    // If browser passed `Sec-WebSocket-Protocol: rune-ipc.v1, rune-bearer.<tok>`,
+    // negotiate ONLY `rune-ipc.v1` and NEVER echo the token subprotocol back!
+    if has_ws_ipc_subprotocol(&headers) {
+        ws = ws.protocols([WS_PROTOCOL_NAME]);
+    }
+    ws.on_upgrade(move |socket| async move {
+        let _ws_permit = permit;
+        handle_ws_connection(socket, state).await;
+    })
+}
+
+async fn handle_ws_connection(socket: WebSocket, state: IpcState) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    // 1. Mandatory `Handshake` with `IPC_PROTOCOL_VERSION` check within `WS_HANDSHAKE_TIMEOUT`.
+    let first_msg = match tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, ws_rx.next()).await {
+        Ok(Some(Ok(msg))) => msg,
+        _ => return,
+    };
+    let text = match first_msg {
+        WsMessage::Text(t) => t,
+        WsMessage::Close(_) => return,
+        _ => {
+            let _ = send_ws_event(
+                &mut ws_tx,
+                &DaemonEvent::Error {
+                    code: "handshake_required".into(),
+                    message: "first WebSocket frame must be a JSON Handshake command".into(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    if text.len() > MAX_IPC_WS_FRAME_BYTES {
+        return;
+    }
+
+    match serde_json::from_str::<ClientCommand>(&text) {
+        Ok(ClientCommand::Handshake { ipc_version, .. }) => {
+            let compatible = ipc_version == IPC_PROTOCOL_VERSION;
+            let ack = DaemonEvent::HandshakeAck {
+                daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+                compatible,
+            };
+            if send_ws_event(&mut ws_tx, &ack).await.is_err() || !compatible {
+                return;
+            }
+        }
+        _ => {
+            let _ = send_ws_event(
+                &mut ws_tx,
+                &DaemonEvent::Error {
+                    code: "handshake_required".into(),
+                    message: "first command on WebSocket IPC must be Handshake".into(),
+                },
+            )
+            .await;
+            return;
+        }
+    }
+
+    // 2. Subscribe to live `DaemonEvent` broadcast stream and enter command/event loop.
+    let mut events_rx = {
+        let eng = state.engine.lock().await;
+        eng.subscribe_events()
+    };
+
+    loop {
+        tokio::select! {
+            broadcast_item = events_rx.recv() => {
+                match broadcast_item {
+                    Ok(ev) => {
+                        if send_ws_event(&mut ws_tx, &ev).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            incoming = ws_rx.next() => {
+                let Some(frame_res) = incoming else {
+                    break;
+                };
+                let Ok(frame) = frame_res else {
+                    break;
+                };
+                match frame {
+                    WsMessage::Text(txt) => {
+                        if txt.len() > MAX_IPC_WS_FRAME_BYTES {
+                            let _ = send_ws_event(&mut ws_tx, &DaemonEvent::Error {
+                                code: "frame_too_large".into(),
+                                message: "IPC frame exceeds 256 KiB limit".into(),
+                            }).await;
+                            break;
+                        }
+                        match serde_json::from_str::<ClientCommand>(&txt) {
+                            Ok(cmd) => {
+                                let replies = dispatch_command(&state.engine, cmd, false).await;
+                                for ev in replies {
+                                    if send_ws_event(&mut ws_tx, &ev).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if send_ws_event(&mut ws_tx, &DaemonEvent::Error {
+                                    code: "invalid_command".into(),
+                                    message: e.to_string(),
+                                }).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    WsMessage::Ping(p) => {
+                        if ws_tx.send(WsMessage::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    WsMessage::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn send_ws_event(
+    tx: &mut futures_util::stream::SplitSink<WebSocket, WsMessage>,
+    ev: &DaemonEvent,
+) -> Result<(), ()> {
+    let json = serde_json::to_string(ev).map_err(|_| ())?;
+    tx.send(WsMessage::Text(json.into())).await.map_err(|_| ())
+}
+
+// -----------------------------------------------------------------------------
+// Command Router (`ClientCommand` -> `DaemonEngine` -> `DaemonEvent`)
+// -----------------------------------------------------------------------------
+
+/// Routes a `ClientCommand` to `DaemonEngine`.
+/// When `include_broadcast_events == false` (WebSocket mode), events already published by
+/// `DaemonEngine` onto `events_tx` are omitted from the direct return vector to avoid duplicates.
+pub async fn dispatch_command(
+    engine: &Arc<Mutex<DaemonEngine>>,
+    cmd: ClientCommand,
+    include_broadcast_events: bool,
+) -> Vec<DaemonEvent> {
+    let res = dispatch_command_inner(engine, cmd, include_broadcast_events).await;
+    match res {
+        Ok(events) => events,
+        Err(err) => vec![daemon_error_to_event(err)],
+    }
+}
+
+async fn dispatch_command_inner(
+    engine: &Arc<Mutex<DaemonEngine>>,
+    cmd: ClientCommand,
+    include_broadcast: bool,
+) -> Result<Vec<DaemonEvent>, DaemonError> {
+    let mut eng = engine.lock().await;
+    match cmd {
+        ClientCommand::Handshake { ipc_version, .. } => Ok(vec![DaemonEvent::HandshakeAck {
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            ipc_version: IPC_PROTOCOL_VERSION,
+            compatible: ipc_version == IPC_PROTOCOL_VERSION,
+        }]),
+        ClientCommand::ListLocalProfiles => {
+            let profiles = eng.list_visible_profiles().await?;
+            Ok(vec![DaemonEvent::LocalProfiles { profiles }])
+        }
+        ClientCommand::CreateAccount {
+            display_name,
+            local_password,
+            hidden,
+            word_count,
+        } => {
+            if display_name.trim().is_empty() || local_password.is_empty() {
+                return Err(DaemonError::InvalidState(
+                    "display_name and local_password must not be empty".into(),
+                ));
+            }
+            let words = match word_count {
+                12 => SeedWordCount::Words12,
+                24 => SeedWordCount::Words24,
+                _ => {
+                    return Err(DaemonError::InvalidState(
+                        "word_count must be 12 or 24".into(),
+                    ));
+                }
+            };
+            let created = eng
+                .create_account(display_name, &local_password, hidden, words, "Local Device")
+                .await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::AccountCreated {
+                    profile_id: created.profile_id,
+                    rune_id: created.rune_id,
+                    mnemonic: created.mnemonic,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::RecoverFromSeed {
+            mnemonic,
+            display_name,
+            local_password,
+            hidden,
+            vault_node,
+        } => {
+            let (profile_id, rune_id) = eng
+                .recover_from_seed(
+                    &mnemonic,
+                    display_name.clone(),
+                    &local_password,
+                    hidden,
+                    "Recovered Device",
+                    vault_node.as_ref(),
+                )
+                .await?;
+            Ok(vec![DaemonEvent::ProfileUnlocked {
+                profile_id,
+                rune_id,
+                display_name,
+            }])
+        }
+        ClientCommand::UnlockProfile {
+            profile_id,
+            password,
+        } => match eng.unlock_profile(profile_id, &password).await? {
+            ProfileUnlockResult::Unlocked {
+                profile_id,
+                rune_id,
+                display_name,
+            } => {
+                if include_broadcast {
+                    Ok(vec![DaemonEvent::ProfileUnlocked {
+                        profile_id,
+                        rune_id,
+                        display_name,
+                    }])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            ProfileUnlockResult::DuressWiped { .. } => {
+                if include_broadcast {
+                    Ok(vec![DaemonEvent::AccountWiped {
+                        reason: "duress wipe".into(),
+                    }])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            ProfileUnlockResult::MaxAttemptsWiped { .. } => {
+                if include_broadcast {
+                    Ok(vec![DaemonEvent::AccountWiped {
+                        reason: "max wrong password attempts".into(),
+                    }])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            ProfileUnlockResult::InvalidPassword { .. } => Err(DaemonError::InvalidPassword),
+        },
+        ClientCommand::LockProfile => {
+            eng.lock_profile().await;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::ProfileLocked])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::ChangeLocalPassword {
+            old_password,
+            new_password,
+        } => {
+            eng.profiles_mut()
+                .change_local_password(&old_password, &new_password)
+                .await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "change_local_password".into(),
+            }])
+        }
+        ClientCommand::UpdateWipePolicy { policy } => {
+            eng.profiles_mut().update_wipe_policy(policy).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "update_wipe_policy".into(),
+            }])
+        }
+        ClientCommand::DeleteAccount {
+            delete_everywhere,
+            confirm_password,
+            ..
+        } => {
+            if delete_everywhere {
+                let nodes = {
+                    let s = eng
+                        .profiles()
+                        .active_session()
+                        .ok_or(DaemonError::ProfileLocked)?;
+                    let mut all = Vec::new();
+                    let mut push_unique = |ep: rune_proto::NodeEndpoint| {
+                        if !all.iter().any(|n: &rune_proto::NodeEndpoint| n.node_id == ep.node_id) {
+                            all.push(ep);
+                        }
+                    };
+                    for n in &s.social_graph.known_nodes {
+                        push_unique(n.clone());
+                    }
+                    for n in &s.social_graph.vault_config.manual_nodes {
+                        push_unique(n.clone());
+                    }
+                    for g in s.social_graph.guilds.values() {
+                        push_unique(g.primary_node.clone());
+                        for b in &g.backup_nodes {
+                            push_unique(b.clone());
+                        }
+                    }
+                    for f in s.social_graph.friends.values() {
+                        for h in &f.routing_hints {
+                            push_unique(h.clone());
+                        }
+                    }
+                    all
+                };
+                eng.delete_account_everywhere(&confirm_password, &nodes)
+                    .await?;
+            } else {
+                eng.delete_from_this_device(&confirm_password).await?;
+            }
+            if include_broadcast {
+                Ok(vec![DaemonEvent::AccountWiped {
+                    reason: if delete_everywhere {
+                        "account deleted globally".into()
+                    } else {
+                        "account deleted from this device".into()
+                    },
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::GenerateContactRune { routing_hints } => {
+            let link = eng.generate_contact_rune(routing_hints)?;
+            Ok(vec![DaemonEvent::ContactRuneGenerated { link }])
+        }
+        ClientCommand::ImportRuneLink { link } => match RuneLink::decode(&link)? {
+            RuneLink::User(_) => {
+                eng.add_friend_from_rune(&link, None).await?;
+                Ok(vec![DaemonEvent::CommandOk {
+                    command: "import_user_rune".into(),
+                }])
+            }
+            RuneLink::Node(n) => {
+                eng.add_known_node(n.endpoint).await?;
+                Ok(vec![DaemonEvent::CommandOk {
+                    command: "import_node_rune".into(),
+                }])
+            }
+            RuneLink::Guild(g) => {
+                let cfg = eng
+                    .join_public_guild_external_commit(&g.guild_id, g.primary_node)
+                    .await?;
+                let default_channel_id = *cfg.channels.keys().next().ok_or_else(|| {
+                    DaemonError::InvalidState("guild has no channels".into())
+                })?;
+                Ok(vec![DaemonEvent::GuildJoined {
+                    guild_id: cfg.guild_id,
+                    default_channel_id,
+                }])
+            }
+            RuneLink::Device(_) => Err(DaemonError::InvalidState(
+                "device pairing rune requires pairing workflow".into(),
+            )),
+        },
+        ClientCommand::CreateDmChat { peer, chat_level } => {
+            eng.create_dm_chat(&peer, chat_level).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "create_dm_chat".into(),
+            }])
+        }
+        ClientCommand::AcceptDmChat { peer, chat_level } => {
+            eng.accept_dm_chat(&peer, chat_level).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::ChatPrivacyChanged {
+                    peer,
+                    new_level: chat_level,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::ProposeChatDowngrade { peer, new_level } => {
+            eng.propose_chat_downgrade(&peer, new_level).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "propose_chat_downgrade".into(),
+            }])
+        }
+        ClientCommand::AcceptChatDowngrade { peer, new_level } => {
+            eng.accept_chat_downgrade(&peer, new_level).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::ChatPrivacyChanged { peer, new_level }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::RegisterPeerAddr {
+            peer,
+            endpoint_addr_json,
+        } => {
+            let addr: EndpointAddr = serde_json::from_str(&endpoint_addr_json)
+                .map_err(|e| DaemonError::InvalidState(format!("invalid EndpointAddr JSON: {e}")))?;
+            eng.register_peer_addr(peer, addr);
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "register_peer_addr".into(),
+            }])
+        }
+        ClientCommand::PublishKeyPackage { node } => {
+            eng.publish_my_key_package(&node).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "publish_key_package".into(),
+            }])
+        }
+        ClientCommand::CreateGuild {
+            name,
+            primary_node,
+            join_policy,
+            history_visibility,
+        } => {
+            let (cfg, default_channel_id) = eng
+                .create_guild(name, primary_node, join_policy, history_visibility)
+                .await?;
+            Ok(vec![DaemonEvent::GuildCreated {
+                guild_id: cfg.guild_id,
+                default_channel_id,
+            }])
+        }
+        ClientCommand::InviteMember {
+            guild_id,
+            member,
+            role_id,
+        } => {
+            let _ = eng.invite_member_to_guild(&guild_id, &member, role_id).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "invite_member".into(),
+            }])
+        }
+        ClientCommand::JoinGuildWelcome {
+            guild_id,
+            primary_node,
+            welcome_bytes,
+        } => {
+            let cfg = eng
+                .join_guild_from_welcome(&guild_id, primary_node, &welcome_bytes)
+                .await?;
+            let default_channel_id = *cfg
+                .channels
+                .keys()
+                .next()
+                .ok_or_else(|| DaemonError::InvalidState("guild has no channels".into()))?;
+            Ok(vec![DaemonEvent::GuildJoined {
+                guild_id: cfg.guild_id,
+                default_channel_id,
+            }])
+        }
+        ClientCommand::JoinPublicGuild {
+            guild_id,
+            primary_node,
+        } => {
+            let cfg = eng
+                .join_public_guild_external_commit(&guild_id, primary_node)
+                .await?;
+            let default_channel_id = *cfg
+                .channels
+                .keys()
+                .next()
+                .ok_or_else(|| DaemonError::InvalidState("guild has no channels".into()))?;
+            Ok(vec![DaemonEvent::GuildJoined {
+                guild_id: cfg.guild_id,
+                default_channel_id,
+            }])
+        }
+        ClientCommand::SyncGuild {
+            guild_id,
+            after_seq,
+        } => {
+            let _ = eng.sync_guild(&guild_id, after_seq).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "sync_guild".into(),
+            }])
+        }
+        ClientCommand::SyncMailbox { node, after_seq } => {
+            let (dms, welcomes) = eng
+                .sync_mailbox(&node, after_seq, DEFAULT_DM_CHANNEL_ID)
+                .await?;
+            let mut out = Vec::new();
+            for dm in dms {
+                out.push(DaemonEvent::MessageReceived {
+                    scope_id: dm.scope_id,
+                    channel_id: dm.channel_id,
+                    msg_id: dm.msg_id,
+                    sender: dm.sender_pubkey,
+                    privacy_level: dm.privacy_level,
+                    body: dm.body,
+                    created_at: dm.created_at,
+                });
+            }
+            for w in welcomes {
+                out.push(DaemonEvent::GuildWelcomeReceived {
+                    sender: w.sender,
+                    guild_id: w.guild_id,
+                    primary_node: w.primary_node,
+                    welcome_bytes: w.welcome_bytes,
+                });
+            }
+            out.push(DaemonEvent::CommandOk {
+                command: "sync_mailbox".into(),
+            });
+            Ok(out)
+        }
+        ClientCommand::SyncVault => {
+            let _ = eng.sync_vault_according_to_config().await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "sync_vault".into(),
+            }])
+        }
+        ClientCommand::DrainP2pInbox => {
+            let msgs = eng
+                .process_incoming_p2p_events(DEFAULT_DM_CHANNEL_ID)
+                .await?;
+            if include_broadcast {
+                Ok(msgs
+                    .into_iter()
+                    .map(|m| DaemonEvent::MessageReceived {
+                        scope_id: m.scope_id,
+                        channel_id: m.channel_id,
+                        msg_id: m.msg_id,
+                        sender: m.sender_pubkey,
+                        privacy_level: m.privacy_level,
+                        body: m.body,
+                        created_at: m.created_at,
+                    })
+                    .collect())
+            } else {
+                Ok(vec![DaemonEvent::CommandOk {
+                    command: "drain_p2p_inbox".into(),
+                }])
+            }
+        }
+        ClientCommand::DrainP2pOutbox { peer } => {
+            let _ = eng.drain_p2p_outbox(&peer).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "drain_p2p_outbox".into(),
+            }])
+        }
+        ClientCommand::CreateChannel {
+            guild_id,
+            name,
+            kind,
+        } => {
+            let _ = eng.create_channel(&guild_id, name, kind).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "create_channel".into(),
+            }])
+        }
+        ClientCommand::BanMember { guild_id, member } => {
+            eng.ban_member_from_guild(&guild_id, &member).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "ban_member".into(),
+            }])
+        }
+        ClientCommand::AssignRole {
+            guild_id,
+            member,
+            role_id,
+        } => {
+            eng.assign_role(&guild_id, &member, role_id).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "assign_role".into(),
+            }])
+        }
+        ClientCommand::SendGuildMessage {
+            guild_id,
+            channel_id,
+            body,
+            reply_to,
+        } => {
+            let msg_id = eng
+                .send_guild_message(&guild_id, channel_id, body.clone(), reply_to)
+                .await?;
+            let sender = eng
+                .profiles()
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?
+                .identity
+                .rune_id();
+            Ok(vec![DaemonEvent::MessageReceived {
+                scope_id: format!("guild:{}", guild_id.0),
+                channel_id,
+                msg_id,
+                sender,
+                privacy_level: PrivacyLevel::Common,
+                body,
+                created_at: unix_now(),
+            }])
+        }
+        ClientCommand::SendDirectMessage {
+            peer,
+            privacy_level,
+            body,
+            ..
+        } => {
+            let msg_id = eng
+                .send_direct_message(&peer, DEFAULT_DM_CHANNEL_ID, privacy_level, body.clone())
+                .await?;
+            let sender = eng
+                .profiles()
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?
+                .identity
+                .rune_id();
+            Ok(vec![DaemonEvent::MessageReceived {
+                scope_id: format!("dm:{}", peer.0),
+                channel_id: DEFAULT_DM_CHANNEL_ID,
+                msg_id,
+                sender,
+                privacy_level,
+                body,
+                created_at: unix_now(),
+            }])
+        }
+        ClientCommand::EditMessage {
+            scope_id,
+            channel_id,
+            target_msg_id,
+            new_body,
+        } => {
+            let guild_id = parse_guild_scope(&scope_id)?;
+            eng.edit_guild_message(&guild_id, channel_id, target_msg_id, new_body)
+                .await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "edit_message".into(),
+            }])
+        }
+        ClientCommand::DeleteMessage {
+            scope_id,
+            channel_id,
+            target_msg_id,
+        } => {
+            let guild_id = parse_guild_scope(&scope_id)?;
+            eng.delete_guild_message(&guild_id, channel_id, target_msg_id)
+                .await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "delete_message".into(),
+            }])
+        }
+        ClientCommand::ConfigureSecretLayer { secret_password } => {
+            eng.profiles_mut()
+                .configure_secret_layer(&secret_password)
+                .await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "configure_secret_layer".into(),
+            }])
+        }
+        ClientCommand::UnlockSecretLayer { secret_password } => {
+            eng.profiles_mut()
+                .unlock_secret_layer(&secret_password)
+                .await?;
+            // Immediately process any deferred `Secret` P2P messages that arrived while locked!
+            let _ = eng
+                .process_incoming_p2p_events(DEFAULT_DM_CHANNEL_ID)
+                .await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "unlock_secret_layer".into(),
+            }])
+        }
+        ClientCommand::LockSecretLayer => {
+            eng.profiles_mut().lock_secret_layer();
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "lock_secret_layer".into(),
+            }])
+        }
+        ClientCommand::CloseSuperSecretSession {
+            peer,
+            burn_for_both,
+        } => {
+            eng.close_super_secret_session(&peer, burn_for_both).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::SuperSecretBurned { peer }])
+            } else {
+                Ok(vec![])
+            }
+        }
+    }
+}
+
+fn parse_guild_scope(scope_id: &str) -> Result<GuildId, DaemonError> {
+    let hex_part = scope_id.strip_prefix("guild:").ok_or_else(|| {
+        DaemonError::InvalidState("scope_id must start with 'guild:' for guild message edits/deletes".into())
+    })?;
+    Ok(GuildId(PublicKeyBytes::from_hex(hex_part)?))
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn daemon_error_to_event(err: DaemonError) -> DaemonEvent {
+    let code = match &err {
+        DaemonError::ProfileLocked => "profile_locked",
+        DaemonError::ProfileNotFound => "profile_not_found",
+        DaemonError::SecretLayerLocked => "secret_layer_locked",
+        DaemonError::InvalidPassword => "invalid_password",
+        DaemonError::AccountTombstoned | DaemonError::RemoteAccountDeleted(_) => {
+            "account_tombstoned"
+        }
+        DaemonError::PeerOffline => "peer_offline",
+        DaemonError::SuperSecretNotPersistable => "super_secret_not_persistable",
+        DaemonError::Proto(rune_proto::ProtoError::PrivacyLevelViolation { .. }) => {
+            "privacy_level_violation"
+        }
+        DaemonError::Proto(rune_proto::ProtoError::InvalidChatPrivacyTransition { .. }) => {
+            "invalid_chat_privacy_transition"
+        }
+        DaemonError::RemoteNode { .. } => "remote_node_error",
+        DaemonError::Network(_) => "network_error",
+        _ => "daemon_error",
+    };
+    DaemonEvent::Error {
+        code: code.to_string(),
+        message: err.to_string(),
+    }
+}

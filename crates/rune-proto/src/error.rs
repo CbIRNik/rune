@@ -26,6 +26,12 @@ pub enum ProtoError {
         msg_level: PrivacyLevel,
     },
 
+    #[error("invalid chat privacy transition from {from:?} to {to:?}: chat privacy can only be lowered (Secret -> Shadow -> Common), never raised, and SuperSecret is immutable")]
+    InvalidChatPrivacyTransition {
+        from: PrivacyLevel,
+        to: PrivacyLevel,
+    },
+
     #[error("invalid payload: {0}")]
     InvalidPayload(String),
 }

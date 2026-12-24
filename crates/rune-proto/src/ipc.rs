@@ -69,15 +69,68 @@ pub enum ClientCommand {
         delete_guild_messages: bool,
         confirm_password: String,
     },
-    GenerateContactRune,
+    GenerateContactRune {
+        #[serde(default)]
+        routing_hints: Vec<NodeEndpoint>,
+    },
     ImportRuneLink {
         link: String,
+    },
+    CreateDmChat {
+        peer: RuneId,
+        chat_level: PrivacyLevel,
+    },
+    AcceptDmChat {
+        peer: RuneId,
+        chat_level: PrivacyLevel,
+    },
+    ProposeChatDowngrade {
+        peer: RuneId,
+        new_level: PrivacyLevel,
+    },
+    AcceptChatDowngrade {
+        peer: RuneId,
+        new_level: PrivacyLevel,
+    },
+    RegisterPeerAddr {
+        peer: RuneId,
+        endpoint_addr_json: String,
+    },
+    PublishKeyPackage {
+        node: NodeEndpoint,
     },
     CreateGuild {
         name: String,
         primary_node: NodeEndpoint,
         join_policy: JoinPolicy,
         history_visibility: HistoryVisibility,
+    },
+    InviteMember {
+        guild_id: GuildId,
+        member: RuneId,
+        role_id: RoleId,
+    },
+    JoinGuildWelcome {
+        guild_id: GuildId,
+        primary_node: NodeEndpoint,
+        welcome_bytes: Vec<u8>,
+    },
+    JoinPublicGuild {
+        guild_id: GuildId,
+        primary_node: NodeEndpoint,
+    },
+    SyncGuild {
+        guild_id: GuildId,
+        after_seq: u64,
+    },
+    SyncMailbox {
+        node: NodeEndpoint,
+        after_seq: u64,
+    },
+    SyncVault,
+    DrainP2pInbox,
+    DrainP2pOutbox {
+        peer: RuneId,
     },
     CreateChannel {
         guild_id: GuildId,
@@ -116,6 +169,9 @@ pub enum ClientCommand {
         scope_id: String,
         channel_id: ChannelId,
         target_msg_id: MessageId,
+    },
+    ConfigureSecretLayer {
+        secret_password: String,
     },
     UnlockSecretLayer {
         secret_password: String,
@@ -156,6 +212,36 @@ pub enum DaemonEvent {
     },
     ContactRuneGenerated {
         link: String,
+    },
+    GuildCreated {
+        guild_id: GuildId,
+        default_channel_id: ChannelId,
+    },
+    GuildJoined {
+        guild_id: GuildId,
+        default_channel_id: ChannelId,
+    },
+    GuildWelcomeReceived {
+        sender: RuneId,
+        guild_id: GuildId,
+        primary_node: NodeEndpoint,
+        welcome_bytes: Vec<u8>,
+    },
+    DmChatInviteReceived {
+        peer: RuneId,
+        chat_level: PrivacyLevel,
+    },
+    ChatDowngradeProposed {
+        peer: RuneId,
+        from_level: PrivacyLevel,
+        to_level: PrivacyLevel,
+    },
+    ChatPrivacyChanged {
+        peer: RuneId,
+        new_level: PrivacyLevel,
+    },
+    CommandOk {
+        command: String,
     },
     MessageReceived {
         scope_id: String,

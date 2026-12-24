@@ -185,7 +185,8 @@ pub struct FriendRecord {
     pub display_name: String,
     pub petname: Option<String>,
     pub routing_hints: Vec<NodeEndpoint>,
-    pub min_chat_level: PrivacyLevel,
+    /// Shared agreed privacy level of the DM chat with this friend (identical on both sides).
+    pub chat_level: PrivacyLevel,
     pub added_at: i64,
 }
 

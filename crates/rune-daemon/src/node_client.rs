@@ -1,0 +1,710 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use reqwest::{Client, StatusCode, header::HeaderMap, redirect};
+use rune_core::{CoreError, keys::IdentityKeyPair, traits::Transport};
+use rune_proto::{
+    AccountTombstone, BlobId, Envelope, EnvelopeDelete, GuildConfig, GuildId, Hash32, MessageId,
+    NodeAccessTicket, NodeEndpoint, ProfileVaultBlob, PublicKeyBytes, RuneId,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::DaemonError;
+
+const DOMAIN_NODE_AUTH: &[u8] = b"rune:v1:node-auth:";
+const HEADER_PUBKEY: &str = "x-rune-pubkey";
+const HEADER_TIMESTAMP: &str = "x-rune-timestamp";
+const HEADER_SIGNATURE: &str = "x-rune-signature";
+const HEADER_ACCESS_TICKET: &str = "x-rune-access-ticket";
+const MAX_DOWNLOAD_BLOB_BYTES: usize = 256 * 1024 * 1024; // 256 MiB OOM guard
+
+/// Subset of `GET /v1/info` returned by a `rune-node`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct RemoteNodeInfo {
+    pub max_stored_blob_bytes: u64,
+    pub max_inline_event_kb: u32,
+    pub allow_public_vaults: bool,
+    pub accepting_new_guilds: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RemoteMailboxItem {
+    pub seq: u64,
+    pub msg_id: MessageId,
+    pub sender_pubkey: RuneId,
+    pub ciphertext: Vec<u8>,
+    pub created_at: i64,
+}
+
+#[derive(Deserialize)]
+struct ErrorPayload {
+    #[serde(default)]
+    error: String,
+    tombstone: Option<AccountTombstone>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GroupInfoDto {
+    epoch: u64,
+    raw_group_info: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct ClaimKeyPackageDto {
+    raw_key_package: Vec<u8>,
+}
+
+/// Signed HTTP client for talking to any `rune-node` (`api_url`).
+#[derive(Clone)]
+pub struct NodeHttpClient {
+    http: Client,
+}
+
+impl Default for NodeHttpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NodeHttpClient {
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            // Signed node API requests must NEVER silently follow HTTP redirects (prevents SSRF / credential forwarding).
+            .redirect(redirect::Policy::none())
+            .build()
+            .expect("reqwest client build");
+        Self { http }
+    }
+
+    fn base_url(node: &NodeEndpoint) -> Result<String, DaemonError> {
+        let raw = node
+            .api_url
+            .as_deref()
+            .ok_or_else(|| DaemonError::Network("node endpoint has no api_url".into()))?;
+        Ok(raw.trim_end_matches('/').to_string())
+    }
+
+    fn signed_headers(
+        identity: &IdentityKeyPair,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<HeaderMap, DaemonError> {
+        let ts = unix_now();
+        let body_hash = Hash32::blake3(body);
+        let mut msg = Vec::with_capacity(DOMAIN_NODE_AUTH.len() + method.len() + path.len() + 44);
+        msg.extend_from_slice(DOMAIN_NODE_AUTH);
+        msg.extend_from_slice(method.as_bytes());
+        msg.push(b'\n');
+        msg.extend_from_slice(path.as_bytes());
+        msg.push(b'\n');
+        msg.extend_from_slice(&ts.to_le_bytes());
+        msg.push(b'\n');
+        msg.extend_from_slice(body_hash.as_bytes());
+
+        let sig = identity.sign(&msg);
+        let mut map = HeaderMap::new();
+        map.insert(
+            HEADER_PUBKEY,
+            identity
+                .public_key()
+                .to_hex()
+                .parse()
+                .map_err(|_| DaemonError::InvalidState("header encode".into()))?,
+        );
+        map.insert(
+            HEADER_TIMESTAMP,
+            ts.to_string()
+                .parse()
+                .map_err(|_| DaemonError::InvalidState("header encode".into()))?,
+        );
+        map.insert(
+            HEADER_SIGNATURE,
+            sig.to_hex()
+                .parse()
+                .map_err(|_| DaemonError::InvalidState("header encode".into()))?,
+        );
+        if let Some(t) = ticket {
+            let raw = postcard::to_allocvec(t)
+                .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+            map.insert(
+                HEADER_ACCESS_TICKET,
+                URL_SAFE_NO_PAD
+                    .encode(raw)
+                    .parse()
+                    .map_err(|_| DaemonError::InvalidState("ticket header encode".into()))?,
+            );
+        }
+        Ok(map)
+    }
+
+    async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response, DaemonError> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.bytes().await.unwrap_or_default();
+        if status == StatusCode::GONE {
+            let parsed = serde_json::from_slice::<ErrorPayload>(&body).ok();
+            let ts = parsed.and_then(|p| p.tombstone).map(Box::new);
+            return Err(DaemonError::RemoteAccountDeleted(ts));
+        }
+        let message = serde_json::from_slice::<ErrorPayload>(&body)
+            .map(|p| p.error)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&body).into_owned());
+        Err(DaemonError::RemoteNode {
+            status: status.as_u16(),
+            message,
+        })
+    }
+
+    pub async fn get_info(&self, node: &NodeEndpoint) -> Result<RemoteNodeInfo, DaemonError> {
+        let url = format!("{}/v1/info", Self::base_url(node)?);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn submit_guild_config(
+        &self,
+        node: &NodeEndpoint,
+        config: &GuildConfig,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<GuildConfig, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/config", config.guild_id.0.to_hex());
+        let mut req = self.http.put(format!("{base}{path}")).json(config);
+        if let Some(t) = ticket {
+            let raw = postcard::to_allocvec(t)
+                .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+            req = req.header(HEADER_ACCESS_TICKET, URL_SAFE_NO_PAD.encode(raw));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn get_guild_config(
+        &self,
+        node: &NodeEndpoint,
+        guild_id: &GuildId,
+        identity: Option<&IdentityKeyPair>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<GuildConfig, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/config", guild_id.0.to_hex());
+        let mut req = self.http.get(format!("{base}{path}"));
+        if let Some(id) = identity {
+            req = req.headers(Self::signed_headers(id, "GET", &path, &[], ticket)?);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn submit_envelope(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        envelope: &Envelope,
+    ) -> Result<Envelope, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/envelopes", envelope.guild_id.0.to_hex());
+        let body = serde_json::to_vec(envelope)
+            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let headers = Self::signed_headers(identity, "POST", &path, &body, None)?;
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn fetch_envelopes(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        guild_id: &GuildId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<Envelope>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/envelopes", guild_id.0.to_hex());
+        let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        let resp = self
+            .http
+            .get(format!("{base}{path}?after_seq={after_seq}&limit={limit}"))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn delete_envelope(
+        &self,
+        node: &NodeEndpoint,
+        del: &EnvelopeDelete,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/envelopes/delete", del.guild_id.0.to_hex());
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .json(del)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn put_mls_group_info(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        guild_id: &GuildId,
+        epoch: u64,
+        raw_group_info: Vec<u8>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/group-info", guild_id.0.to_hex());
+        let body = serde_json::to_vec(&GroupInfoDto {
+            epoch,
+            raw_group_info,
+        })
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let headers = Self::signed_headers(identity, "PUT", &path, &body, None)?;
+        let resp = self
+            .http
+            .put(format!("{base}{path}"))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn get_mls_group_info(
+        &self,
+        node: &NodeEndpoint,
+        guild_id: &GuildId,
+        identity: Option<&IdentityKeyPair>,
+    ) -> Result<(u64, Vec<u8>), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/group-info", guild_id.0.to_hex());
+        let mut req = self.http.get(format!("{base}{path}"));
+        if let Some(id) = identity {
+            req = req.headers(Self::signed_headers(id, "GET", &path, &[], None)?);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        let dto: GroupInfoDto = resp
+            .json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        Ok((dto.epoch, dto.raw_group_info))
+    }
+
+    pub async fn upload_key_package(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        device_id: PublicKeyBytes,
+        raw_key_package: Vec<u8>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = "/v1/key-packages";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "device_id": device_id,
+            "raw_key_package": raw_key_package,
+        }))
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let headers = Self::signed_headers(identity, "POST", path, &body, ticket)?;
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn claim_key_package(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        target: &RuneId,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/key-packages/{}/claim", target.to_hex());
+        let headers = Self::signed_headers(identity, "POST", &path, &[], ticket)?;
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        let dto: ClaimKeyPackageDto = resp
+            .json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        Ok(dto.raw_key_package)
+    }
+
+    pub async fn upload_blob(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        guild_id: &GuildId,
+        blob_id: &BlobId,
+        ciphertext: Vec<u8>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!(
+            "/v1/guilds/{}/blobs/{}",
+            guild_id.0.to_hex(),
+            blob_id.0.to_hex()
+        );
+        let headers = Self::signed_headers(identity, "PUT", &path, &ciphertext, ticket)?;
+        let resp = self
+            .http
+            .put(format!("{base}{path}"))
+            .headers(headers)
+            .body(ciphertext)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn download_blob(
+        &self,
+        node: &NodeEndpoint,
+        identity: Option<&IdentityKeyPair>,
+        blob_id: &BlobId,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/blobs/{}", blob_id.0.to_hex());
+        let mut req = self.http.get(format!("{base}{path}"));
+        if let Some(id) = identity {
+            req = req.headers(Self::signed_headers(id, "GET", &path, &[], ticket)?);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let mut resp = Self::check_status(resp).await?;
+        if let Some(len) = resp.content_length()
+            && len > MAX_DOWNLOAD_BLOB_BYTES as u64
+        {
+            return Err(DaemonError::Core(CoreError::PayloadTooLarge {
+                size: len,
+                max_allowed: MAX_DOWNLOAD_BLOB_BYTES as u64,
+            }));
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?
+        {
+            if out.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BLOB_BYTES {
+                return Err(DaemonError::Core(CoreError::PayloadTooLarge {
+                    size: out.len().saturating_add(chunk.len()) as u64,
+                    max_allowed: MAX_DOWNLOAD_BLOB_BYTES as u64,
+                }));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
+    pub async fn push_mailbox(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        recipient: &RuneId,
+        msg_id: MessageId,
+        ciphertext: Vec<u8>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<u64, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/mailboxes/{}", recipient.to_hex());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "msg_id": msg_id,
+            "ciphertext": ciphertext,
+        }))
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let headers = Self::signed_headers(identity, "POST", &path, &body, ticket)?;
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        Ok(val["seq"].as_u64().unwrap_or(0))
+    }
+
+    pub async fn fetch_mailbox(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        recipient: &RuneId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<RemoteMailboxItem>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/mailboxes/{}", recipient.to_hex());
+        let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        let resp = self
+            .http
+            .get(format!("{base}{path}?after_seq={after_seq}&limit={limit}"))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn put_vault(
+        &self,
+        node: &NodeEndpoint,
+        blob: &ProfileVaultBlob,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let mut req = self.http.put(format!("{base}/v1/vaults")).json(blob);
+        if let Some(t) = ticket {
+            let raw = postcard::to_allocvec(t)
+                .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+            req = req.header(HEADER_ACCESS_TICKET, URL_SAFE_NO_PAD.encode(raw));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn get_vault(
+        &self,
+        node: &NodeEndpoint,
+        owner: &RuneId,
+        identity: Option<&IdentityKeyPair>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<Option<ProfileVaultBlob>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/vaults/{}", owner.to_hex());
+        let mut req = self.http.get(format!("{base}{path}"));
+        if let Some(id) = identity {
+            req = req.headers(Self::signed_headers(id, "GET", &path, &[], ticket)?);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = Self::check_status(resp).await?;
+        let blob: ProfileVaultBlob = resp
+            .json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        Ok(Some(blob))
+    }
+
+    pub async fn submit_tombstone(
+        &self,
+        node: &NodeEndpoint,
+        tombstone: &AccountTombstone,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let resp = self
+            .http
+            .post(format!("{base}/v1/tombstones"))
+            .json(tombstone)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Identity-bound adapter implementing `rune_core::traits::Transport` over `NodeHttpClient`.
+pub struct SignedNodeTransport {
+    client: NodeHttpClient,
+    identity: IdentityKeyPair,
+    default_blob_guild_id: GuildId,
+}
+
+impl SignedNodeTransport {
+    pub fn new(
+        client: NodeHttpClient,
+        identity: IdentityKeyPair,
+        default_blob_guild_id: GuildId,
+    ) -> Self {
+        Self {
+            client,
+            identity,
+            default_blob_guild_id,
+        }
+    }
+}
+
+#[async_trait]
+impl Transport for SignedNodeTransport {
+    async fn push_envelope(
+        &self,
+        node: &NodeEndpoint,
+        envelope: &Envelope,
+    ) -> Result<u64, CoreError> {
+        let saved = self
+            .client
+            .submit_envelope(node, &self.identity, envelope)
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))?;
+        Ok(saved.seq)
+    }
+
+    async fn fetch_envelopes(
+        &self,
+        node: &NodeEndpoint,
+        guild_id: &GuildId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<Envelope>, CoreError> {
+        self.client
+            .fetch_envelopes(node, &self.identity, guild_id, after_seq, limit)
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))
+    }
+
+    async fn upload_blob(
+        &self,
+        node: &NodeEndpoint,
+        blob_id: &BlobId,
+        ciphertext: &[u8],
+    ) -> Result<(), CoreError> {
+        self.client
+            .upload_blob(
+                node,
+                &self.identity,
+                &self.default_blob_guild_id,
+                blob_id,
+                ciphertext.to_vec(),
+                None,
+            )
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))
+    }
+
+    async fn download_blob(
+        &self,
+        node: &NodeEndpoint,
+        blob_id: &BlobId,
+    ) -> Result<Vec<u8>, CoreError> {
+        self.client
+            .download_blob(node, Some(&self.identity), blob_id, None)
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))
+    }
+
+    async fn upload_vault(
+        &self,
+        node: &NodeEndpoint,
+        blob: &ProfileVaultBlob,
+    ) -> Result<(), CoreError> {
+        self.client
+            .put_vault(node, blob, None)
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))
+    }
+
+    async fn fetch_vault(
+        &self,
+        node: &NodeEndpoint,
+        owner: &RuneId,
+    ) -> Result<Option<ProfileVaultBlob>, CoreError> {
+        self.client
+            .get_vault(node, owner, Some(&self.identity), None)
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))
+    }
+
+    async fn publish_account_tombstone(
+        &self,
+        node: &NodeEndpoint,
+        tombstone: &AccountTombstone,
+    ) -> Result<(), CoreError> {
+        self.client
+            .submit_tombstone(node, tombstone)
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))
+    }
+}

@@ -1,0 +1,13 @@
+//! Rune local user daemon library:
+//! multi-account profiles, local device lock (`Argon2id` -> `DEK`), SQLite `WAL + FULL`,
+//! 4-tier privacy storage, Forward-Encrypted Outbox, `iroh` P2P, OpenMLS engine, and `rune-node` client.
+
+pub mod engine;
+pub mod error;
+pub mod ipc;
+pub mod node_client;
+pub mod p2p;
+pub mod profile;
+pub mod storage;
+
+pub use error::DaemonError;

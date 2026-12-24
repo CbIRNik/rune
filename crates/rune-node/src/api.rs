@@ -1,0 +1,1041 @@
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit, Path as AxumPath, Query, State,
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post, put},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::{SinkExt, StreamExt};
+use rune_proto::{
+    AccountTombstone, BlobId, Envelope, EnvelopeDelete, GuildConfig, GuildId, Hash32, MessageId,
+    NodeAccessTicket, ProfileVaultBlob, PublicKeyBytes, RuneId, RuneLink, SignatureBytes,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, broadcast::error::RecvError};
+use tower_http::trace::TraceLayer;
+
+use crate::{
+    error::NodeError,
+    service::{NodeService, verify_signed_request},
+    ws::NodePushEvent,
+};
+
+const DEFAULT_JSON_BODY_LIMIT: usize = 2 * 1024 * 1024; // 2 MiB for control/envelope routes
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024; // 64 KiB max WS client frame
+const MAX_WS_SUBSCRIPTIONS_PER_CONN: usize = 100;
+const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub const HEADER_PUBKEY: &str = "x-rune-pubkey";
+pub const HEADER_TIMESTAMP: &str = "x-rune-timestamp";
+pub const HEADER_SIGNATURE: &str = "x-rune-signature";
+pub const HEADER_ACCESS_TICKET: &str = "x-rune-access-ticket";
+
+/// Builds the complete `axum::Router` for `rune-node`.
+pub fn build_router(service: NodeService) -> Router {
+    let cfg = service.config();
+    let max_ws_conns = (cfg.limits.max_connections as usize).max(1);
+    let ws_slots = Arc::new(Semaphore::new(max_ws_conns));
+    let max_blob_body_u64 = if cfg.node.owners.is_empty() {
+        cfg.storage
+            .max_stored_blob_bytes
+            .as_bytes()
+            .saturating_add(4096)
+    } else {
+        cfg.limits
+            .max_disk_bytes
+            .as_bytes()
+            .min(cfg.storage.max_stored_blob_bytes.as_bytes().max(256 * 1024 * 1024))
+    };
+    let max_blob_body = max_blob_body_u64.min(512 * 1024 * 1024) as usize;
+
+    let blob_upload_route = Router::new()
+        .route("/v1/guilds/{guild_id}/blobs/{blob_id}", put(upload_blob))
+        .layer(DefaultBodyLimit::max(max_blob_body));
+
+    let ws_route = Router::new()
+        .route("/v1/ws", get(ws_upgrade))
+        .with_state((service.clone(), ws_slots));
+
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/info", get(get_info))
+        .route("/join/{kind}/{payload}", get(web_invite_page))
+        // Guild configs
+        .route(
+            "/v1/guilds/{guild_id}/config",
+            put(submit_guild_config).get(get_guild_config),
+        )
+        // Blind envelopes & deletion
+        .route(
+            "/v1/guilds/{guild_id}/envelopes",
+            post(submit_envelope).get(fetch_envelopes),
+        )
+        .route("/v1/guilds/{guild_id}/envelopes/delete", post(delete_envelope))
+        // MLS GroupInfo & single-use KeyPackages
+        .route(
+            "/v1/guilds/{guild_id}/group-info",
+            put(put_mls_group_info).get(get_mls_group_info),
+        )
+        .route("/v1/key-packages", post(upload_key_package))
+        .route("/v1/key-packages/{rune_id}/claim", post(claim_key_package))
+        // Blob download
+        .route("/v1/blobs/{blob_id}", get(download_blob))
+        // Blind Mailboxes
+        .route(
+            "/v1/mailboxes/{recipient}",
+            post(push_mailbox).get(fetch_mailbox).delete(purge_mailbox),
+        )
+        // Blind Profile Vaults
+        .route("/v1/vaults", put(put_vault))
+        .route("/v1/vaults/{owner}", get(get_vault).delete(delete_vault))
+        // Global Account Tombstones
+        .route("/v1/tombstones", post(submit_tombstone))
+        .route("/v1/tombstones/{rune_id}", get(get_tombstone))
+        .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
+        .merge(blob_upload_route)
+        .with_state(service)
+        .merge(ws_route)
+        .layer(TraceLayer::new_for_http())
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tombstone: Option<AccountTombstone>,
+}
+
+struct ApiError {
+    err: Box<NodeError>,
+    tombstone: Option<Box<AccountTombstone>>,
+}
+
+impl From<NodeError> for ApiError {
+    fn from(err: NodeError) -> Self {
+        Self {
+            err: Box::new(err),
+            tombstone: None,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match self.err.as_ref() {
+            NodeError::BadRequest(_) | NodeError::Proto(_) | NodeError::BlobHashMismatch => {
+                StatusCode::BAD_REQUEST
+            }
+            NodeError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            NodeError::Forbidden(_) => StatusCode::FORBIDDEN,
+            NodeError::Core(e) => match e {
+                rune_core::CoreError::InvalidSignature => StatusCode::UNAUTHORIZED,
+                rune_core::CoreError::PermissionDenied(_) => StatusCode::FORBIDDEN,
+                rune_core::CoreError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+                _ => StatusCode::BAD_REQUEST,
+            },
+            NodeError::NotFound(_) => StatusCode::NOT_FOUND,
+            NodeError::Conflict(_) => StatusCode::CONFLICT,
+            NodeError::AccountDeleted => StatusCode::GONE,
+            NodeError::BlobTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            NodeError::QuotaExceeded(_) => StatusCode::INSUFFICIENT_STORAGE,
+            NodeError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            NodeError::Io(_) | NodeError::Db(_) | NodeError::Config(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+
+        let body = ErrorBody {
+            error: self.err.to_string(),
+            tombstone: self.tombstone.map(|b| *b),
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+/// Helper: when an endpoint fails with `AccountDeleted`, attaches the signed `AccountTombstone`
+/// so reconnecting offline devices can cryptographically verify and self-wipe immediately.
+async fn map_service_err(service: &NodeService, user: Option<&RuneId>, err: NodeError) -> ApiError {
+    if matches!(err, NodeError::AccountDeleted)
+        && let Some(u) = user
+    {
+        let ts = service.get_account_tombstone(u).await.ok().flatten();
+        return ApiError {
+            err: Box::new(err),
+            tombstone: ts.map(Box::new),
+        };
+    }
+    ApiError::from(err)
+}
+
+fn parse_access_ticket(headers: &HeaderMap) -> Result<Option<NodeAccessTicket>, NodeError> {
+    let Some(raw_val) = headers.get(HEADER_ACCESS_TICKET) else {
+        return Ok(None);
+    };
+    let s = raw_val
+        .to_str()
+        .map_err(|_| NodeError::BadRequest("invalid UTF-8 in access ticket header".into()))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(s.trim())
+        .map_err(|_| NodeError::BadRequest("invalid base64url in access ticket header".into()))?;
+    let ticket: NodeAccessTicket = postcard::from_bytes(&bytes)
+        .map_err(|_| NodeError::BadRequest("malformed NodeAccessTicket payload".into()))?;
+    Ok(Some(ticket))
+}
+
+fn extract_optional_auth(
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<Option<RuneId>, NodeError> {
+    let Some(pk_hdr) = headers.get(HEADER_PUBKEY) else {
+        return Ok(None);
+    };
+    let ts_hdr = headers
+        .get(HEADER_TIMESTAMP)
+        .ok_or_else(|| NodeError::Unauthorized("missing x-rune-timestamp header".into()))?;
+    let sig_hdr = headers
+        .get(HEADER_SIGNATURE)
+        .ok_or_else(|| NodeError::Unauthorized("missing x-rune-signature header".into()))?;
+
+    let pk_str = pk_hdr
+        .to_str()
+        .map_err(|_| NodeError::Unauthorized("invalid pubkey header".into()))?;
+    let ts_str = ts_hdr
+        .to_str()
+        .map_err(|_| NodeError::Unauthorized("invalid timestamp header".into()))?;
+    let sig_str = sig_hdr
+        .to_str()
+        .map_err(|_| NodeError::Unauthorized("invalid signature header".into()))?;
+
+    let pk = PublicKeyBytes::from_hex(pk_str)
+        .map_err(|_| NodeError::Unauthorized("invalid pubkey hex".into()))?;
+    let ts: i64 = ts_str
+        .parse()
+        .map_err(|_| NodeError::Unauthorized("invalid timestamp integer".into()))?;
+    let sig = SignatureBytes::from_hex(sig_str)
+        .map_err(|_| NodeError::Unauthorized("invalid signature hex".into()))?;
+
+    let rune_id = verify_signed_request(&pk, ts, &sig, method, path, body, now)?;
+    Ok(Some(rune_id))
+}
+
+fn extract_required_auth(
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<RuneId, NodeError> {
+    extract_optional_auth(headers, method, path, body, now)?.ok_or_else(|| {
+        NodeError::Unauthorized(
+            "missing signed authentication headers (x-rune-pubkey, x-rune-timestamp, x-rune-signature)"
+                .into(),
+        )
+    })
+}
+
+fn parse_guild_id(hex_str: &str) -> Result<GuildId, NodeError> {
+    Ok(GuildId(PublicKeyBytes::from_hex(hex_str)?))
+}
+
+fn parse_rune_id(hex_str: &str) -> Result<RuneId, NodeError> {
+    Ok(RuneId(PublicKeyBytes::from_hex(hex_str)?))
+}
+
+fn parse_blob_id(hex_str: &str) -> Result<BlobId, NodeError> {
+    Ok(BlobId(Hash32::from_hex(hex_str)?))
+}
+
+// -----------------------------------------------------------------------------
+// Handlers
+// -----------------------------------------------------------------------------
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn get_info(State(service): State<NodeService>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(service.info().await?))
+}
+
+/// Safe HTML invite landing page for `https://<node>/join/<kind>/<payload>` (strictly XSS-escaped + CSP).
+async fn web_invite_page(
+    AxumPath((kind, payload)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let raw_link = format!("rune://{kind}/{payload}");
+    let decoded = RuneLink::decode(&raw_link)
+        .map_err(|e| NodeError::BadRequest(format!("invalid rune link: {e}")))?;
+
+    let title = match &decoded {
+        RuneLink::Guild(g) => g
+            .guild_name_hint
+            .as_deref()
+            .unwrap_or("Private Rune Guild"),
+        RuneLink::User(u) => u.display_name.as_deref().unwrap_or("Rune Contact"),
+        RuneLink::Node(_) => "Rune Node",
+        RuneLink::Device(_) => "Rune Device Pairing",
+    };
+
+    let safe_title = html_escape(title);
+    let safe_link = html_escape(&raw_link);
+    let safe_kind = html_escape(decoded.kind_str());
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Rune — {safe_title}</title>
+</head>
+<body>
+  <main>
+    <h1>{safe_title}</h1>
+    <p>Type: <code>{safe_kind}</code></p>
+    <p><a href="{safe_link}">Open in Rune Desktop</a></p>
+    <p><code>{safe_link}</code></p>
+  </main>
+</body>
+</html>"#
+    );
+
+    let mut resp = Html(html).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+async fn submit_guild_config(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    headers: HeaderMap,
+    Json(config): Json<GuildConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    if config.guild_id != guild_id {
+        return Err(NodeError::BadRequest("path guild_id does not match config.guild_id".into()).into());
+    }
+    let ticket = parse_access_ticket(&headers)?;
+    let signer = config.signed_by;
+    let saved = service
+        .submit_guild_config(config, ticket.as_ref(), unix_now())
+        .await
+        .map_err(|e| map_service_err(&service, Some(&signer), e));
+    match saved {
+        Ok(cfg) => Ok((StatusCode::OK, Json(cfg))),
+        Err(fut) => Err(fut.await),
+    }
+}
+
+async fn get_guild_config(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/config");
+    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .get_latest_guild_config(&guild_id, requester.as_ref(), ticket.as_ref(), now)
+        .await
+    {
+        Ok(cfg) => Ok(Json(cfg)),
+        Err(e) => Err(map_service_err(&service, requester.as_ref(), e).await),
+    }
+}
+
+async fn submit_envelope(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/envelopes");
+    let requester = extract_required_auth(&headers, "POST", &path, &body, now)?;
+    let env: Envelope = serde_json::from_slice(&body)
+        .map_err(|e| NodeError::BadRequest(format!("invalid envelope JSON: {e}")))?;
+    if env.guild_id != guild_id {
+        return Err(NodeError::BadRequest("path guild_id does not match envelope.guild_id".into()).into());
+    }
+    match service.submit_envelope(&requester, env, now).await {
+        Ok(saved) => Ok((StatusCode::CREATED, Json(saved))),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct FetchQuery {
+    #[serde(default)]
+    after_seq: u64,
+    #[serde(default = "default_limit")]
+    limit: u32,
+}
+
+fn default_limit() -> u32 {
+    100
+}
+
+async fn fetch_envelopes(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    Query(q): Query<FetchQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/envelopes");
+    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    match service
+        .fetch_envelopes(&requester, &guild_id, q.after_seq, q.limit)
+        .await
+    {
+        Ok(list) => Ok(Json(list)),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn delete_envelope(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    Json(del): Json<EnvelopeDelete>,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    if del.guild_id != guild_id {
+        return Err(NodeError::BadRequest("path guild_id does not match delete guild_id".into()).into());
+    }
+    let requester = del.requested_by;
+    match service.delete_envelope(del).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GroupInfoBody {
+    epoch: u64,
+    raw_group_info: Vec<u8>,
+}
+
+async fn put_mls_group_info(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/group-info");
+    let requester = extract_required_auth(&headers, "PUT", &path, &body, now)?;
+    let payload: GroupInfoBody = serde_json::from_slice(&body)
+        .map_err(|e| NodeError::BadRequest(format!("invalid group-info JSON: {e}")))?;
+    match service
+        .put_mls_group_info(&requester, &guild_id, payload.epoch, &payload.raw_group_info, now)
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn get_mls_group_info(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/group-info");
+    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    match service.get_mls_group_info(&guild_id, requester.as_ref()).await {
+        Ok((epoch, raw_group_info)) => Ok(Json(GroupInfoBody {
+            epoch,
+            raw_group_info,
+        })),
+        Err(e) => Err(map_service_err(&service, requester.as_ref(), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct UploadKeyPackageBody {
+    device_id: PublicKeyBytes,
+    raw_key_package: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ClaimKeyPackageResp {
+    raw_key_package: Vec<u8>,
+}
+
+async fn upload_key_package(
+    State(service): State<NodeService>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = unix_now();
+    let requester = extract_required_auth(&headers, "POST", "/v1/key-packages", &body, now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    let payload: UploadKeyPackageBody = serde_json::from_slice(&body)
+        .map_err(|e| NodeError::BadRequest(format!("invalid key package JSON: {e}")))?;
+    match service
+        .add_key_package(
+            &requester,
+            payload.device_id.as_bytes(),
+            &payload.raw_key_package,
+            ticket.as_ref(),
+            now,
+        )
+        .await
+    {
+        Ok(()) => Ok(StatusCode::CREATED),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn claim_key_package(
+    State(service): State<NodeService>,
+    AxumPath(target_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let target = parse_rune_id(&target_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/key-packages/{target_hex}/claim");
+    let requester = extract_required_auth(&headers, "POST", &path, &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .claim_key_package(&requester, &target, ticket.as_ref(), now)
+        .await
+    {
+        Ok(raw_key_package) => Ok(Json(ClaimKeyPackageResp { raw_key_package })),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn upload_blob(
+    State(service): State<NodeService>,
+    AxumPath((guild_hex, blob_hex)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let blob_id = parse_blob_id(&blob_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/blobs/{blob_hex}");
+    let requester = extract_required_auth(&headers, "PUT", &path, &body, now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .upload_blob(&requester, &guild_id, &blob_id, &body, ticket.as_ref(), now)
+        .await
+    {
+        Ok(()) => Ok(StatusCode::CREATED),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn download_blob(
+    State(service): State<NodeService>,
+    AxumPath(blob_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let blob_id = parse_blob_id(&blob_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/blobs/{blob_hex}");
+    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .download_blob(requester.as_ref(), &blob_id, ticket.as_ref(), now)
+        .await
+    {
+        Ok(bytes) => Ok((StatusCode::OK, bytes)),
+        Err(e) => Err(map_service_err(&service, requester.as_ref(), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct PushMailboxBody {
+    msg_id: MessageId,
+    ciphertext: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MailboxItemDto {
+    seq: u64,
+    msg_id: MessageId,
+    sender_pubkey: RuneId,
+    ciphertext: Vec<u8>,
+    created_at: i64,
+}
+
+async fn push_mailbox(
+    State(service): State<NodeService>,
+    AxumPath(recipient_hex): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let recipient = parse_rune_id(&recipient_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/mailboxes/{recipient_hex}");
+    let sender = extract_required_auth(&headers, "POST", &path, &body, now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    let payload: PushMailboxBody = serde_json::from_slice(&body)
+        .map_err(|e| NodeError::BadRequest(format!("invalid mailbox JSON: {e}")))?;
+    match service
+        .push_mailbox(
+            &sender,
+            &recipient,
+            payload.msg_id,
+            payload.ciphertext,
+            ticket.as_ref(),
+            now,
+        )
+        .await
+    {
+        Ok(seq) => Ok((StatusCode::CREATED, Json(serde_json::json!({ "seq": seq })))),
+        Err(e) => Err(map_service_err(&service, Some(&sender), e).await),
+    }
+}
+
+async fn fetch_mailbox(
+    State(service): State<NodeService>,
+    AxumPath(recipient_hex): AxumPath<String>,
+    Query(q): Query<FetchQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let recipient = parse_rune_id(&recipient_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/mailboxes/{recipient_hex}");
+    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    match service
+        .fetch_mailbox(&requester, &recipient, q.after_seq, q.limit)
+        .await
+    {
+        Ok(entries) => {
+            let items: Vec<MailboxItemDto> = entries
+                .into_iter()
+                .map(|m| MailboxItemDto {
+                    seq: m.seq,
+                    msg_id: m.msg_id,
+                    sender_pubkey: m.sender_pubkey,
+                    ciphertext: m.ciphertext,
+                    created_at: m.created_at,
+                })
+                .collect();
+            Ok(Json(items))
+        }
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn purge_mailbox(
+    State(service): State<NodeService>,
+    AxumPath(recipient_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let recipient = parse_rune_id(&recipient_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/mailboxes/{recipient_hex}");
+    let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
+    match service.purge_mailbox(&requester, &recipient).await {
+        Ok(deleted) => Ok(Json(serde_json::json!({ "deleted": deleted }))),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn put_vault(
+    State(service): State<NodeService>,
+    headers: HeaderMap,
+    Json(blob): Json<ProfileVaultBlob>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ticket = parse_access_ticket(&headers)?;
+    let owner = blob.owner_pubkey;
+    match service.put_vault(blob, ticket.as_ref(), unix_now()).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&owner), e).await),
+    }
+}
+
+async fn get_vault(
+    State(service): State<NodeService>,
+    AxumPath(owner_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let owner = parse_rune_id(&owner_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/vaults/{owner_hex}");
+    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .get_vault(&owner, requester.as_ref(), ticket.as_ref(), now)
+        .await
+    {
+        Ok(blob) => Ok(Json(blob)),
+        Err(e) => Err(map_service_err(&service, Some(&owner), e).await),
+    }
+}
+
+async fn delete_vault(
+    State(service): State<NodeService>,
+    AxumPath(owner_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let owner = parse_rune_id(&owner_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/vaults/{owner_hex}");
+    let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
+    match service.delete_vault(&requester, &owner).await {
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn submit_tombstone(
+    State(service): State<NodeService>,
+    Json(tombstone): Json<AccountTombstone>,
+) -> Result<impl IntoResponse, ApiError> {
+    service.submit_account_tombstone(tombstone).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_tombstone(
+    State(service): State<NodeService>,
+    AxumPath(rune_hex): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let rune_id = parse_rune_id(&rune_hex)?;
+    match service.get_account_tombstone(&rune_id).await? {
+        Some(ts) => Ok(Json(ts)),
+        None => Err(NodeError::NotFound("no account tombstone".into()).into()),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// WebSocket Real-time Subscriptions
+// -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientMsg {
+    Auth {
+        pubkey: PublicKeyBytes,
+        timestamp: i64,
+        signature: SignatureBytes,
+    },
+    SubscribeGuild {
+        guild_id: GuildId,
+    },
+    SubscribeMailbox,
+}
+
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    State((service, ws_slots)): State<(NodeService, Arc<Semaphore>)>,
+) -> Response {
+    let Ok(permit) = ws_slots.try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.max_message_size(MAX_WS_FRAME_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _ws_permit = permit;
+            handle_ws_connection(socket, service).await;
+        })
+}
+
+async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<NodePushEvent>(128);
+
+    let writer = tokio::spawn(async move {
+        while let Some(ev) = out_rx.recv().await {
+            let Ok(text) = serde_json::to_string(&ev) else {
+                continue;
+            };
+            if ws_tx.send(WsMessage::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut authed_user: Option<RuneId> = None;
+    let mut subscribed_guilds: HashSet<GuildId> = HashSet::new();
+    let mut subscribed_mailbox = false;
+    let mut forward_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut tombstone_rx: Option<tokio::sync::broadcast::Receiver<NodePushEvent>> = None;
+
+    loop {
+        let next_frame = if authed_user.is_none() {
+            match tokio::time::timeout(WS_AUTH_TIMEOUT, ws_rx.next()).await {
+                Ok(frame) => frame,
+                Err(_) => {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "auth_timeout".into(),
+                            message: "authentication timed out".into(),
+                        })
+                        .await;
+                    break;
+                }
+            }
+        } else if let Some(ts_rx) = tombstone_rx.as_mut() {
+            tokio::select! {
+                ev = ts_rx.recv() => {
+                    if let Ok(ts @ NodePushEvent::AccountTombstone { .. }) = ev {
+                        let _ = out_tx.send(ts).await;
+                        break;
+                    }
+                    continue;
+                }
+                frame = ws_rx.next() => frame,
+            }
+        } else {
+            ws_rx.next().await
+        };
+
+        let Some(Ok(frame)) = next_frame else {
+            break;
+        };
+
+        let WsMessage::Text(text) = frame else {
+            if matches!(frame, WsMessage::Close(_)) {
+                break;
+            }
+            continue;
+        };
+
+        let msg: WsClientMsg = match serde_json::from_str(&text) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = out_tx
+                    .send(NodePushEvent::Error {
+                        code: "bad_request".into(),
+                        message: e.to_string(),
+                    })
+                    .await;
+                continue;
+            }
+        };
+
+        match msg {
+            WsClientMsg::Auth {
+                pubkey,
+                timestamp,
+                signature,
+            } => {
+                if authed_user.is_some() {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "already_authenticated".into(),
+                            message: "re-authentication on an active WebSocket is not allowed".into(),
+                        })
+                        .await;
+                    break;
+                }
+                let now = unix_now();
+                match verify_signed_request(&pubkey, timestamp, &signature, "WS", "/v1/ws", &[], now)
+                {
+                    Ok(rune_id) => {
+                        if let Ok(Some(ts)) = service.get_account_tombstone(&rune_id).await {
+                            let _ = out_tx
+                                .send(NodePushEvent::AccountTombstone { tombstone: ts })
+                                .await;
+                            break;
+                        }
+                        authed_user = Some(rune_id);
+                        tombstone_rx = Some(service.hub().subscribe_user(rune_id).await);
+                        let _ = out_tx.send(NodePushEvent::Authenticated { rune_id }).await;
+                    }
+                    Err(e) => {
+                        let _ = out_tx
+                            .send(NodePushEvent::Error {
+                                code: "unauthorized".into(),
+                                message: e.to_string(),
+                            })
+                            .await;
+                        break;
+                    }
+                }
+            }
+            WsClientMsg::SubscribeGuild { guild_id } => {
+                let Some(user) = authed_user else {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "unauthorized".into(),
+                            message: "authenticate first".into(),
+                        })
+                        .await;
+                    continue;
+                };
+                if subscribed_guilds.contains(&guild_id) {
+                    continue;
+                }
+                if subscribed_guilds.len() >= MAX_WS_SUBSCRIPTIONS_PER_CONN {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "limit_exceeded".into(),
+                            message: "too many active subscriptions".into(),
+                        })
+                        .await;
+                    continue;
+                }
+                if let Err(e) = service.authorize_guild_subscription(&user, &guild_id).await {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "forbidden".into(),
+                            message: e.to_string(),
+                        })
+                        .await;
+                    continue;
+                }
+                subscribed_guilds.insert(guild_id);
+                let mut rx = service.hub().subscribe_guild(guild_id).await;
+                let topic = format!("guild:{}", guild_id.0);
+                let _ = out_tx
+                    .send(NodePushEvent::Subscribed {
+                        topic: topic.clone(),
+                    })
+                    .await;
+                let tx_clone = out_tx.clone();
+                let svc_clone = service.clone();
+                forward_tasks.push(tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                // Re-verify guild access on config updates so newly banned users stop receiving events immediately!
+                                let is_cfg_update = matches!(
+                                    ev,
+                                    NodePushEvent::GuildConfigUpdated { .. }
+                                );
+                                if is_cfg_update
+                                    && svc_clone
+                                        .authorize_guild_subscription(&user, &guild_id)
+                                        .await
+                                        .is_err()
+                                {
+                                    let _ = tx_clone
+                                        .send(NodePushEvent::Error {
+                                            code: "access_revoked".into(),
+                                            message: format!("access revoked for {topic}"),
+                                        })
+                                        .await;
+                                    break;
+                                }
+                                if tx_clone.send(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {
+                                if tx_clone
+                                    .send(NodePushEvent::ResyncRequired {
+                                        topic: topic.clone(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }));
+            }
+            WsClientMsg::SubscribeMailbox => {
+                let Some(user) = authed_user else {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "unauthorized".into(),
+                            message: "authenticate first".into(),
+                        })
+                        .await;
+                    continue;
+                };
+                if subscribed_mailbox {
+                    continue;
+                }
+                subscribed_mailbox = true;
+                let mut rx = service.hub().subscribe_user(user).await;
+                let topic = format!("mailbox:{}", user.0);
+                let _ = out_tx
+                    .send(NodePushEvent::Subscribed {
+                        topic: topic.clone(),
+                    })
+                    .await;
+                let tx_clone = out_tx.clone();
+                forward_tasks.push(tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                let is_tombstone =
+                                    matches!(ev, NodePushEvent::AccountTombstone { .. });
+                                if tx_clone.send(ev).await.is_err() || is_tombstone {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {
+                                if tx_clone
+                                    .send(NodePushEvent::ResyncRequired {
+                                        topic: topic.clone(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }));
+            }
+        }
+    }
+
+    for task in forward_tasks {
+        task.abort();
+    }
+    drop(out_tx);
+    let _ = writer.await;
+}

@@ -48,11 +48,6 @@ impl PrivacyLevel {
     }
 }
 
-/// Computes the effective minimum privacy level agreed between two peers.
-pub fn effective_chat_level(my_min: PrivacyLevel, peer_min: PrivacyLevel) -> PrivacyLevel {
-    my_min.max(peer_min)
-}
-
 /// Enforces the monotonic privacy invariant: a message can never be weaker than its chat.
 pub fn validate_message_level(
     chat_level: PrivacyLevel,
@@ -62,6 +57,36 @@ pub fn validate_message_level(
         return Err(ProtoError::PrivacyLevelViolation {
             chat_level,
             msg_level,
+        });
+    }
+    Ok(())
+}
+
+/// Enforces the chat privacy transition rule:
+/// - **Lowering** persistent chat privacy is ALLOWED (`Secret -> Shadow -> Common`):
+///   older messages keep their stronger level and storage (`msg_level >= new_chat_level`).
+/// - **Raising** an existing chat's privacy level is FORBIDDEN (`Common -> Shadow/Secret`,
+///   `Shadow -> Secret`): past history already existed at a weaker tier and cannot be made
+///   retroactively private; open a new higher-privacy chat/tab instead.
+/// - **`SuperSecret` is strictly immutable**: ephemeral RAM sessions cannot be converted
+///   to or from any persistent tier.
+pub fn validate_chat_level_transition(
+    current: PrivacyLevel,
+    next: PrivacyLevel,
+) -> Result<(), ProtoError> {
+    if current == next {
+        return Ok(());
+    }
+    if matches!(current, PrivacyLevel::SuperSecret) || matches!(next, PrivacyLevel::SuperSecret) {
+        return Err(ProtoError::InvalidChatPrivacyTransition {
+            from: current,
+            to: next,
+        });
+    }
+    if next > current {
+        return Err(ProtoError::InvalidChatPrivacyTransition {
+            from: current,
+            to: next,
         });
     }
     Ok(())

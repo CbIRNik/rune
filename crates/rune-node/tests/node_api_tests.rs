@@ -1,0 +1,524 @@
+use std::{
+    collections::BTreeSet,
+    net::SocketAddr,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, StatusCode};
+use rune_core::{
+    blob::encrypt_blob,
+    guild::{
+        NewGuildParams, ROLE_ID_ADMIN, ROLE_ID_MEMBER, create_genesis_guild_config,
+        sign_envelope_delete, sign_guild_config_update,
+    },
+    identity::{encrypt_vault_blob, sign_account_tombstone, sign_node_access_ticket},
+    keys::{IdentityKeyPair, MasterSeed, SeedWordCount},
+};
+use rune_node::{
+    api::{
+        HEADER_ACCESS_TICKET, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, build_router,
+    },
+    config::{ByteSize, NodeConfig},
+    keys::NodeKeyPair,
+    service::{NodeInfoResponse, NodeService, canonical_auth_bytes},
+    storage::NodeStorage,
+    ws::NodePushEvent,
+};
+use rune_proto::{
+    AccountTombstone, Envelope, EnvelopeKind, GuildRuneLink, Hash32, HistoryVisibility, JoinPolicy,
+    MessageId, NodeAccessTicket, NodeEndpoint, ProfileVaultBlob, RuneLink, SocialGraph,
+};
+use tempfile::TempDir;
+use tokio_tungstenite::{connect_async, tungstenite::Message as TungMsg};
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+async fn spawn_test_node(cfg: NodeConfig) -> (SocketAddr, NodeKeyPair, tokio::task::JoinHandle<()>) {
+    let kp = NodeKeyPair::load_or_generate(&cfg.key_path()).unwrap();
+    let kp_clone = NodeKeyPair::from_secret_bytes(kp.to_secret_bytes());
+    let storage = NodeStorage::open(&cfg.db_path(), &cfg.blobs_dir())
+        .await
+        .unwrap();
+    let svc = NodeService::new(cfg, kp, storage);
+    let app = build_router(svc);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, kp_clone, handle)
+}
+
+fn signed_headers(
+    id: &IdentityKeyPair,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    ticket: Option<&NodeAccessTicket>,
+) -> reqwest::header::HeaderMap {
+    let ts = now_secs();
+    let msg = canonical_auth_bytes(method, path, ts, body);
+    let sig = id.sign(&msg);
+    let mut map = reqwest::header::HeaderMap::new();
+    map.insert(HEADER_PUBKEY, id.public_key().to_hex().parse().unwrap());
+    map.insert(HEADER_TIMESTAMP, ts.to_string().parse().unwrap());
+    map.insert(HEADER_SIGNATURE, sig.to_hex().parse().unwrap());
+    if let Some(t) = ticket {
+        let b64 = URL_SAFE_NO_PAD.encode(postcard::to_allocvec(t).unwrap());
+        map.insert(HEADER_ACCESS_TICKET, b64.parse().unwrap());
+    }
+    map
+}
+
+#[tokio::test]
+async fn public_node_full_http_ws_flow_and_security_checks() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = NodeConfig::public_preset(tmp.path().to_path_buf(), None);
+    cfg.storage.max_stored_blob_bytes = ByteSize(64 * 1024); // 64 KB cap
+    let (addr, node_kp, server_handle) = spawn_test_node(cfg).await;
+    let base = format!("http://{addr}");
+    let http = Client::new();
+
+    // 1. Health & /v1/info
+    assert_eq!(
+        http.get(format!("{base}/health")).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let info: NodeInfoResponse = http
+        .get(format!("{base}/v1/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info.node_id, node_kp.node_id());
+    assert!(info.accepting_new_guilds);
+    assert_eq!(info.max_stored_blob_bytes, 64 * 1024);
+
+    // 2. Create Alice (owner) and Bob (member) + Charlie (outsider).
+    let (s_a, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_b, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_c, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let alice = s_a.derive_identity_keypair().unwrap();
+    let bob = s_b.derive_identity_keypair().unwrap();
+    let charlie = s_c.derive_identity_keypair().unwrap();
+    let alice_vk = s_a.derive_vault_key().unwrap();
+
+    // 3. Alice creates a private guild genesis config and submits it.
+    let node_ep = NodeEndpoint {
+        node_id: node_kp.node_id(),
+        relay_url: None,
+        api_url: Some(base.clone()),
+        direct_addrs: vec![],
+    };
+    let (_gkp, v1) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "<script>alert(1)</script>".into(),
+            description: "Test".into(),
+            primary_node: node_ep.clone(),
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Private,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 64 * 1024,
+            now: now_secs(),
+        },
+    )
+    .unwrap();
+    let ghex = v1.guild_id.0.to_hex();
+    let res = http
+        .put(format!("{base}/v1/guilds/{ghex}/config"))
+        .json(&v1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 4. Web invite landing page MUST strictly HTML-escape XSS payloads & set CSP!
+    let guild_link = RuneLink::Guild(GuildRuneLink {
+        guild_id: v1.guild_id,
+        guild_name_hint: Some("<script>alert(1)</script>".into()),
+        primary_node: node_ep,
+        backup_nodes: vec![],
+        relays: vec![],
+        invite_ticket: None,
+    });
+    let join_url = guild_link.to_web_join_url(&base).unwrap();
+    let html_resp = http.get(&join_url).send().await.unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert!(html_resp.headers().get("content-security-policy").is_some());
+    let html = html_resp.text().await.unwrap();
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("&lt;script&gt;"));
+
+    // 5. Alice promotes Bob to Member (v2).
+    let mut v2_draft = v1.clone();
+    v2_draft
+        .member_roles
+        .insert(bob.rune_id(), BTreeSet::from([ROLE_ID_MEMBER]));
+    let v2 = sign_guild_config_update(&v1, v2_draft, &alice).unwrap();
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{ghex}/config"))
+            .json(&v2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 6. Security check: Bob tries to forge v3 making himself Admin -> 403 Forbidden!
+    let mut forged = v2.clone();
+    forged.version = 3;
+    forged.prev_hash = v2.config_hash().unwrap();
+    forged.signed_by = bob.rune_id();
+    forged
+        .member_roles
+        .insert(bob.rune_id(), BTreeSet::from([ROLE_ID_ADMIN]));
+    let forged_bytes = forged.canonical_signing_bytes().unwrap();
+    forged.signature = bob.sign(&forged_bytes);
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{ghex}/config"))
+            .json(&forged)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 7. WebSocket real-time subscription: Bob connects, authenticates, subscribes to guild.
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/ws")).await.unwrap();
+    let ws_ts = now_secs();
+    let ws_sig = bob.sign(&canonical_auth_bytes("WS", "/v1/ws", ws_ts, &[]));
+    ws.send(TungMsg::Text(
+        serde_json::json!({
+            "type": "auth",
+            "pubkey": bob.public_key(),
+            "timestamp": ws_ts,
+            "signature": ws_sig,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let auth_ack: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(matches!(auth_ack, NodePushEvent::Authenticated { .. }));
+
+    ws.send(TungMsg::Text(
+        serde_json::json!({ "type": "subscribe_guild", "guild_id": v1.guild_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let sub_ack: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(matches!(sub_ack, NodePushEvent::Subscribed { .. }));
+
+    // 8. Alice posts an encrypted envelope -> Bob receives it LIVE via WebSocket!
+    let env_path = format!("/v1/guilds/{ghex}/envelopes");
+    let msg_id = MessageId::new();
+    let env = Envelope {
+        guild_id: v1.guild_id,
+        seq: 0,
+        msg_id,
+        prev_hash: Hash32::ZERO,
+        sender_pubkey: alice.rune_id(),
+        mls_epoch: 1,
+        kind: EnvelopeKind::MlsApplication,
+        ciphertext: b"mls-ciphertext-hello".to_vec(),
+        created_at: now_secs(),
+    };
+    let env_body = serde_json::to_vec(&env).unwrap();
+    let post_res = http
+        .post(format!("{base}{env_path}"))
+        .headers(signed_headers(&alice, "POST", &env_path, &env_body, None))
+        .body(env_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), StatusCode::CREATED);
+
+    let ws_ev: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    match ws_ev {
+        NodePushEvent::Envelope { envelope } => {
+            assert_eq!(envelope.seq, 1);
+            assert_eq!(envelope.msg_id, msg_id);
+        }
+        other => panic!("expected live Envelope push, got {other:?}"),
+    }
+
+    // 9. Security check: Charlie (outsider) cannot read private guild envelopes -> 403!
+    let charlie_fetch = http
+        .get(format!("{base}{env_path}"))
+        .headers(signed_headers(&charlie, "GET", &env_path, &[], None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(charlie_fetch.status(), StatusCode::FORBIDDEN);
+
+    // 10. Security check: Bob (normal member) cannot delete Alice's message -> 403; Alice CAN -> 204!
+    let bad_del = sign_envelope_delete(&bob, v1.guild_id, msg_id, now_secs()).unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/guilds/{ghex}/envelopes/delete"))
+            .json(&bad_del)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let good_del = sign_envelope_delete(&alice, v1.guild_id, msg_id, now_secs()).unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/guilds/{ghex}/envelopes/delete"))
+            .json(&good_del)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let del_push: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(matches!(del_push, NodePushEvent::EnvelopeDeleted { msg_id: id, .. } if id == msg_id));
+
+    // 11. Blob upload: within limit succeeds & downloads; > max_stored_blob_bytes rejected (413)!
+    let small_blob = encrypt_blob(&vec![0x55; 1024]).unwrap();
+    let bpath = format!("/v1/guilds/{ghex}/blobs/{}", small_blob.blob_id.0.to_hex());
+    assert_eq!(
+        http.put(format!("{base}{bpath}"))
+            .headers(signed_headers(&alice, "PUT", &bpath, &small_blob.ciphertext, None))
+            .body(small_blob.ciphertext.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let downloaded = http
+        .get(format!("{base}/v1/blobs/{}", small_blob.blob_id.0.to_hex()))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(downloaded.as_ref(), small_blob.ciphertext.as_slice());
+
+    let huge_blob = encrypt_blob(&vec![0x66; 80 * 1024]).unwrap();
+    let huge_path = format!("/v1/guilds/{ghex}/blobs/{}", huge_blob.blob_id.0.to_hex());
+    let huge_res = http
+        .put(format!("{base}{huge_path}"))
+        .headers(signed_headers(&alice, "PUT", &huge_path, &huge_blob.ciphertext, None))
+        .body(huge_blob.ciphertext)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(huge_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 12. Security check: Alice bans Bob -> Bob's active WebSocket immediately receives access_revoked!
+    let mut v3_draft = v2.clone();
+    v3_draft.banned.insert(bob.rune_id());
+    let v3 = sign_guild_config_update(&v2, v3_draft, &alice).unwrap();
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{ghex}/config"))
+            .json(&v3)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let revoked_ev: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(matches!(
+        revoked_ev,
+        NodePushEvent::Error { ref code, .. } if code == "access_revoked"
+    ));
+
+    // 13. Mailbox isolation: Bob cannot read Alice's mailbox; Alice can!
+    let mb_path = format!("/v1/mailboxes/{}", alice.rune_id().to_hex());
+    let mb_body = serde_json::to_vec(&serde_json::json!({
+        "msg_id": MessageId::new(),
+        "ciphertext": [1, 2, 3, 4],
+    }))
+    .unwrap();
+    assert_eq!(
+        http.post(format!("{base}{mb_path}"))
+            .headers(signed_headers(&charlie, "POST", &mb_path, &mb_body, None))
+            .body(mb_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        http.get(format!("{base}{mb_path}"))
+            .headers(signed_headers(&charlie, "GET", &mb_path, &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.get(format!("{base}{mb_path}"))
+            .headers(signed_headers(&alice, "GET", &mb_path, &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 14. Vault upload + AccountTombstone -> 410 Gone carrying signed tombstone for offline devices!
+    let graph = SocialGraph::new("Alice", now_secs());
+    let vault = encrypt_vault_blob(&alice, &alice_vk, &graph).unwrap();
+    assert_eq!(
+        http.put(format!("{base}/v1/vaults"))
+            .json(&vault)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let vault_path = format!("/v1/vaults/{}", alice.rune_id().to_hex());
+    // Unauthenticated & non-owner vault scraping MUST be rejected even on a Public node!
+    assert_eq!(
+        http.get(format!("{base}{vault_path}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.get(format!("{base}{vault_path}"))
+            .headers(signed_headers(&bob, "GET", &vault_path, &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let fetched_vault: ProfileVaultBlob = http
+        .get(format!("{base}{vault_path}"))
+        .headers(signed_headers(&alice, "GET", &vault_path, &[], None))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched_vault, vault);
+
+    let tombstone = sign_account_tombstone(&alice, now_secs()).unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/tombstones"))
+            .json(&tombstone)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // Reconnecting offline device of Alice hits her mailbox -> gets 410 Gone WITH verified AccountTombstone!
+    let gone_resp = http
+        .get(format!("{base}{mb_path}"))
+        .headers(signed_headers(&alice, "GET", &mb_path, &[], None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone_resp.status(), StatusCode::GONE);
+    let gone_json: serde_json::Value = gone_resp.json().await.unwrap();
+    let returned_ts: AccountTombstone =
+        serde_json::from_value(gone_json["tombstone"].clone()).unwrap();
+    assert_eq!(returned_ts, tombstone);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn private_node_enforces_owner_and_access_ticket_admission() {
+    let tmp = TempDir::new().unwrap();
+    let (s_owner, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_friend, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_stranger, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let owner = s_owner.derive_identity_keypair().unwrap();
+    let friend = s_friend.derive_identity_keypair().unwrap();
+    let stranger = s_stranger.derive_identity_keypair().unwrap();
+
+    let cfg = NodeConfig::private_preset(tmp.path().to_path_buf(), Some(owner.rune_id()));
+    let (addr, node_kp, server_handle) = spawn_test_node(cfg).await;
+    let base = format!("http://{addr}");
+    let http = Client::new();
+
+    // Stranger without ticket cannot upload vault or push mailbox -> 403 Forbidden!
+    let stranger_vk = s_stranger.derive_vault_key().unwrap();
+    let stranger_vault =
+        encrypt_vault_blob(&stranger, &stranger_vk, &SocialGraph::new("Stranger", now_secs()))
+            .unwrap();
+    assert_eq!(
+        http.put(format!("{base}/v1/vaults"))
+            .json(&stranger_vault)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Owner issues a signed NodeAccessTicket specifically for Friend -> Friend succeeds!
+    let ticket = sign_node_access_ticket(
+        &owner,
+        node_kp.node_id(),
+        Some(friend.rune_id()),
+        Some(now_secs() + 3600),
+    )
+    .unwrap();
+    let friend_vk = s_friend.derive_vault_key().unwrap();
+    let friend_vault =
+        encrypt_vault_blob(&friend, &friend_vk, &SocialGraph::new("Friend", now_secs())).unwrap();
+    let ticket_b64 = URL_SAFE_NO_PAD.encode(postcard::to_allocvec(&ticket).unwrap());
+
+    assert_eq!(
+        http.put(format!("{base}/v1/vaults"))
+            .header(HEADER_ACCESS_TICKET, &ticket_b64)
+            .json(&friend_vault)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // Stranger trying to reuse Friend's ticket -> 403 Forbidden!
+    assert_eq!(
+        http.put(format!("{base}/v1/vaults"))
+            .header(HEADER_ACCESS_TICKET, &ticket_b64)
+            .json(&stranger_vault)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    server_handle.abort();
+}

@@ -1,0 +1,111 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rune_proto::{AccountTombstone, Envelope, GuildId, MessageId, RuneId};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{RwLock, broadcast};
+
+use crate::storage::MailboxEntry;
+
+const CHANNEL_CAPACITY: usize = 256;
+
+/// Real-time events pushed by `rune-node` over WebSocket to subscribed clients.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NodePushEvent {
+    Authenticated {
+        rune_id: RuneId,
+    },
+    Subscribed {
+        topic: String,
+    },
+    GuildConfigUpdated {
+        guild_id: GuildId,
+        version: u64,
+    },
+    Envelope {
+        envelope: Envelope,
+    },
+    EnvelopeDeleted {
+        guild_id: GuildId,
+        msg_id: MessageId,
+        deleted_by: RuneId,
+        deleted_at: i64,
+    },
+    MailboxMessage {
+        recipient: RuneId,
+        seq: u64,
+        msg_id: MessageId,
+        sender: RuneId,
+        ciphertext: Vec<u8>,
+        created_at: i64,
+    },
+    AccountTombstone {
+        tombstone: AccountTombstone,
+    },
+    ResyncRequired {
+        topic: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+impl From<MailboxEntry> for NodePushEvent {
+    fn from(m: MailboxEntry) -> Self {
+        Self::MailboxMessage {
+            recipient: m.recipient_pubkey,
+            seq: m.seq,
+            msg_id: m.msg_id,
+            sender: m.sender_pubkey,
+            ciphertext: m.ciphertext,
+            created_at: m.created_at,
+        }
+    }
+}
+
+/// Topic-scoped in-memory pub/sub hub for WebSocket push notifications.
+#[derive(Clone, Default)]
+pub struct EventHub {
+    guilds: Arc<RwLock<HashMap<GuildId, broadcast::Sender<NodePushEvent>>>>,
+    users: Arc<RwLock<HashMap<RuneId, broadcast::Sender<NodePushEvent>>>>,
+}
+
+impl EventHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn subscribe_guild(&self, guild_id: GuildId) -> broadcast::Receiver<NodePushEvent> {
+        let mut map = self.guilds.write().await;
+        map.retain(|_, tx| tx.receiver_count() > 0);
+        let tx = map
+            .entry(guild_id)
+            .or_insert_with(|| broadcast::channel(CHANNEL_CAPACITY).0);
+        tx.subscribe()
+    }
+
+    pub async fn subscribe_user(&self, user_id: RuneId) -> broadcast::Receiver<NodePushEvent> {
+        let mut map = self.users.write().await;
+        map.retain(|_, tx| tx.receiver_count() > 0);
+        let tx = map
+            .entry(user_id)
+            .or_insert_with(|| broadcast::channel(CHANNEL_CAPACITY).0);
+        tx.subscribe()
+    }
+
+    pub async fn publish_guild(&self, guild_id: &GuildId, event: NodePushEvent) {
+        let map = self.guilds.read().await;
+        if let Some(tx) = map.get(guild_id) {
+            let _ = tx.send(event);
+        }
+    }
+
+    pub async fn publish_user(&self, user_id: &RuneId, event: NodePushEvent) {
+        let map = self.users.read().await;
+        if let Some(tx) = map.get(user_id) {
+            let _ = tx.send(event);
+        }
+    }
+}

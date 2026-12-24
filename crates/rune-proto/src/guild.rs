@@ -212,6 +212,13 @@ impl GuildConfig {
             return RolePermissions::ADMIN;
         }
         let Some(role_ids) = self.member_roles.get(user) else {
+            if matches!(self.join_policy, JoinPolicy::Public) {
+                return self
+                    .roles
+                    .get(&self.default_role_id)
+                    .map(|r| r.permissions)
+                    .unwrap_or_else(RolePermissions::empty);
+            }
             return RolePermissions::empty();
         };
         let mut perms = self

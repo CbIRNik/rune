@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rune-proto",
+    "crates/rune-core",
+    "crates/rune-node",
+    "crates/rune-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rune-chat/rune"
+authors = ["Rune Contributors"]
+
+[workspace.dependencies]
+rune-proto = { path = "crates/rune-proto" }
+rune-core = { path = "crates/rune-core" }
+
+# Serialization & Encoding
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+postcard = { version = "1.1", features = ["alloc"] }
+base64 = "0.22"
+hex = "0.4"
+bitflags = { version = "2.9", features = ["serde"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+thiserror = "2.0"
+
+# Cryptography & E2EE
+bip39 = { version = "2.1", features = ["rand"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+argon2 = "0.5"
+hkdf = "0.12"
+sha2 = "0.10"
+blake3 = "1.8"
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# MLS (RFC 9420)
+openmls = "0.9"
+openmls_rust_crypto = "0.6"
+openmls_basic_credential = "0.6"
+
+# Async & Runtime
+async-trait = "0.1"
+futures-util = "0.3"
+tokio = { version = "1.44", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# P2P / QUIC
+iroh = "1"
+
+# HTTP / WS
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = "0.26"
+
+# Storage, Config & CLI
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+toml = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+tempfile = "3.19"

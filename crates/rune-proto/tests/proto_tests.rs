@@ -2,7 +2,7 @@ use rune_proto::{
     ChannelId, ClientCommand, DaemonEvent, DeviceRuneLink, FileKeyBytes, GuildId, GuildRuneLink,
     Hash32, IPC_PROTOCOL_VERSION, MessageId, NodeEndpoint, NodeId, NodeRuneLink, PrivacyLevel,
     ProtoError, PublicKeyBytes, RuneId, RuneLink, SignatureBytes, UserRuneLink,
-    X25519PublicKeyBytes, effective_chat_level, validate_message_level,
+    X25519PublicKeyBytes, validate_chat_level_transition, validate_message_level,
 };
 
 fn dummy_pubkey(seed: u8) -> PublicKeyBytes {
@@ -75,10 +75,6 @@ fn privacy_level_monotonic_invariant() {
         }
     }
 
-    assert_eq!(
-        effective_chat_level(PrivacyLevel::Common, PrivacyLevel::Secret),
-        PrivacyLevel::Secret
-    );
     assert!(PrivacyLevel::Common.allows_node_storage());
     assert!(!PrivacyLevel::Shadow.allows_node_storage());
     assert!(PrivacyLevel::Secret.allows_disk_storage());
@@ -88,6 +84,27 @@ fn privacy_level_monotonic_invariant() {
     assert!(!PrivacyLevel::SuperSecret.requires_secret_password());
     assert!(PrivacyLevel::Secret.uses_anti_spy_protection());
     assert!(PrivacyLevel::SuperSecret.uses_anti_spy_protection());
+
+    // Chat privacy transition matrix: lowering persistent tiers (Secret -> Shadow -> Common) is
+    // allowed; raising (Common -> Shadow/Secret, Shadow -> Secret) is forbidden; SuperSecret is immutable.
+    for from in levels {
+        for to in levels {
+            let res = validate_chat_level_transition(from, to);
+            let expected_ok = from == to
+                || (from != PrivacyLevel::SuperSecret
+                    && to != PrivacyLevel::SuperSecret
+                    && to < from);
+            if expected_ok {
+                assert!(res.is_ok(), "expected transition {from:?} -> {to:?} allowed");
+            } else {
+                assert_eq!(
+                    res,
+                    Err(ProtoError::InvalidChatPrivacyTransition { from, to }),
+                    "expected transition {from:?} -> {to:?} rejected"
+                );
+            }
+        }
+    }
 }
 
 #[test]
