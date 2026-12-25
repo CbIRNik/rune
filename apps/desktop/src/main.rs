@@ -1,0 +1,586 @@
+//! Rune Desktop — single multi-call binary (`ARCHITECTURE.md §11.1`):
+//! - `rune` (default): Native macOS/Linux/Windows desktop GUI hosting the production web UI
+//!   over an embedded loopback `rune-daemon` + embedded local `rune-node`.
+//! - `rune daemon ...`: Headless local `rune-daemon`.
+//! - `rune node ...`: Headless `rune-node` relay/storage server.
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+};
+
+use axum::{
+    Router,
+    extract::State,
+    http::{HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use clap::Parser;
+use muda::{Menu, PredefinedMenuItem, Submenu};
+use rune_core::lock::KdfParams;
+use rune_daemon::{
+    engine::DaemonEngine,
+    ipc::{
+        IpcConfig, IpcState, bind_loopback_tcp, build_ipc_router, generate_and_save_ipc_token,
+    },
+    storage::DaemonStorage,
+};
+use rune_node::{
+    api::build_router as build_node_router,
+    cli as node_cli,
+    config::{ByteSize, NodeConfig},
+    keys::NodeKeyPair,
+    service::NodeService,
+    storage::NodeStorage,
+};
+use rune_proto::{IPC_PROTOCOL_VERSION, NodeEndpoint};
+use serde::Serialize;
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoop},
+    window::{Theme, WindowBuilder},
+};
+use tokio::sync::{Mutex, oneshot};
+use tracing_subscriber::EnvFilter;
+use wry::WebViewBuilder;
+
+#[derive(Debug, Parser)]
+#[command(name = "rune daemon", version, about = "Run headless Rune local user daemon")]
+struct DaemonArgs {
+    #[arg(long, default_value = "./rune-daemon-data")]
+    data_dir: PathBuf,
+    #[arg(long, default_value_t = 17890)]
+    ipc_port: u16,
+    #[arg(long, default_value_t = 0)]
+    p2p_port: u16,
+    #[arg(long = "allow-origin")]
+    allow_origins: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopBootstrapPayload {
+    base_url: String,
+    token: String,
+    embedded_node: NodeEndpoint,
+    app_version: String,
+}
+
+struct BackendHandle {
+    ui_url: String,
+    bootstrap: DesktopBootstrapPayload,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackendHandle {
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn default_app_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("RUNE_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    if let Some(h) = home {
+        return h.join("Library").join("Application Support").join("Rune");
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(h) = home {
+        return h.join(".local").join("share").join("rune");
+    }
+    PathBuf::from("./rune-data")
+}
+
+fn resolve_web_dist_dir() -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(env_dir) = std::env::var("RUNE_WEB_DIST") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        // macOS app bundle: Rune.app/Contents/MacOS/rune -> ../Resources/web
+        candidates.push(exe_dir.join("../Resources/web"));
+        // Side-by-side distribution folder
+        candidates.push(exe_dir.join("web"));
+        // Cargo target/release or target/debug -> workspace/apps/web/dist
+        if let Some(ws) = exe_dir.parent().and_then(Path::parent) {
+            candidates.push(ws.join("apps/web/dist"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("apps/web/dist"));
+        candidates.push(cwd.join("dist"));
+    }
+
+    for candidate in &candidates {
+        if candidate.join("index.html").is_file() {
+            return candidate
+                .canonicalize()
+                .map_err(|e| format!("failed to canonicalize {}: {e}", candidate.display()));
+        }
+    }
+
+    let tried = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "could not locate built web UI (index.html). Checked: {tried}"
+    ))
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    let rel_path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    // Reject path traversal components before touching the filesystem.
+    if rel_path.split('/').any(|seg| seg == ".." || seg.contains('\\')) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let candidate = web_root.join(rel_path);
+    let target = match candidate.canonicalize() {
+        Ok(canon) if canon.starts_with(web_root.as_ref()) && canon.is_file() => canon,
+        _ => {
+            // SPA fallback only for non-asset navigation routes.
+            if Path::new(rel_path).extension().is_some() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            web_root.join("index.html")
+        }
+    };
+
+    match tokio::fs::read(&target).await {
+        Ok(bytes) => {
+            let mut resp = Response::new(axum::body::Body::from(bytes));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(mime_type_for_path(&target)),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            );
+            resp
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn spawn_embedded_backend(data_root: PathBuf, web_root: PathBuf) -> Result<BackendHandle, String> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, DesktopBootstrapPayload), String>>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let join_handle = std::thread::Builder::new()
+        .name("rune-backend".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("tokio runtime error: {err}")));
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                match start_services(data_root, web_root).await {
+                    Ok((ui_url, bootstrap, engine, token_path, tasks)) => {
+                        let _ = ready_tx.send(Ok((ui_url, bootstrap)));
+                        let _ = shutdown_rx.await;
+                        tracing::info!("shutting down embedded rune-daemon and local rune-node");
+                        for h in tasks {
+                            h.abort();
+                        }
+                        engine.lock().await.lock_profile().await;
+                        let _ = std::fs::remove_file(&token_path);
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                    }
+                }
+            });
+        })
+        .map_err(|e| format!("failed to spawn backend thread: {e}"))?;
+
+    let (ui_url, bootstrap) = ready_rx
+        .recv()
+        .map_err(|_| "embedded backend exited before startup completed".to_string())??;
+
+    Ok(BackendHandle {
+        ui_url,
+        bootstrap,
+        shutdown_tx: Some(shutdown_tx),
+        join_handle: Some(join_handle),
+    })
+}
+
+async fn start_services(
+    data_root: PathBuf,
+    web_root: PathBuf,
+) -> Result<
+    (
+        String,
+        DesktopBootstrapPayload,
+        Arc<Mutex<DaemonEngine>>,
+        PathBuf,
+        Vec<tokio::task::JoinHandle<()>>,
+    ),
+    String,
+> {
+    let daemon_dir = data_root.join("daemon");
+    let local_node_dir = data_root.join("local-node");
+    std::fs::create_dir_all(&daemon_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&local_node_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&data_root, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&daemon_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&local_node_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut tasks = Vec::new();
+
+    // 1. Start embedded local `rune-node` strictly on loopback (`127.0.0.1:0`)
+    //    so fresh installations can create guilds, channels, vaults, and E2EE history immediately.
+    let mut node_cfg = NodeConfig::public_preset(local_node_dir.clone(), None);
+    node_cfg.storage.max_stored_blob_bytes = ByteSize(100 * 1024 * 1024);
+    node_cfg.limits.max_disk_bytes = ByteSize(2 * 1024 * 1024 * 1024);
+    let node_kp = NodeKeyPair::load_or_generate(&node_cfg.key_path()).map_err(|e| e.to_string())?;
+    let node_id = node_kp.node_id();
+    let node_storage = NodeStorage::open(&node_cfg.db_path(), &node_cfg.blobs_dir())
+        .await
+        .map_err(|e| e.to_string())?;
+    let node_svc = NodeService::new(node_cfg, node_kp, node_storage);
+    let node_router = build_node_router(node_svc);
+
+    let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("failed to bind embedded local node: {e}"))?;
+    let node_addr = node_listener.local_addr().map_err(|e| e.to_string())?;
+    tasks.push(tokio::spawn(async move {
+        let _ = axum::serve(node_listener, node_router).await;
+    }));
+
+    let embedded_node = NodeEndpoint {
+        node_id,
+        relay_url: None,
+        api_url: Some(format!("http://{node_addr}")),
+        direct_addrs: vec![],
+    };
+
+    // 2. Start loopback static asset server serving production `apps/web/dist`.
+    let web_state = Arc::new(web_root);
+    let static_router = Router::new()
+        .route("/", get(serve_static_asset))
+        .fallback(get(serve_static_asset))
+        .with_state(web_state);
+    let ui_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("failed to bind local UI server: {e}"))?;
+    let ui_addr = ui_listener.local_addr().map_err(|e| e.to_string())?;
+    let ui_origin = format!("http://{ui_addr}");
+    tasks.push(tokio::spawn(async move {
+        let _ = axum::serve(ui_listener, static_router).await;
+    }));
+
+    // 3. Start embedded `rune-daemon` strictly on loopback with fresh 32-byte `0600` Bearer token
+    //    and strict Origin allowlist granting access ONLY to our embedded UI origin.
+    let db_path = daemon_dir.join("daemon.db");
+    let token_path = daemon_dir.join("ipc.token");
+    let storage = DaemonStorage::open(&db_path)
+        .await
+        .map_err(|e| format!("failed to open daemon database: {e}"))?;
+    let token = generate_and_save_ipc_token(&token_path)
+        .map_err(|e| format!("failed to generate ipc token: {e}"))?;
+    let p2p_bind = Some(SocketAddr::from(([0, 0, 0, 0], 0)));
+    let engine = Arc::new(Mutex::new(DaemonEngine::new(
+        storage,
+        KdfParams::production(),
+        p2p_bind,
+    )));
+
+    let (ipc_listener, ipc_addr) = bind_loopback_tcp(0)
+        .await
+        .map_err(|e| format!("failed to bind daemon IPC: {e}"))?;
+    let mut ipc_cfg = IpcConfig::default_for_port(ipc_addr.port(), vec![ui_origin.clone()]);
+    // Lock desktop IPC exclusively to the embedded loopback web origin (no stray dev origins).
+    ipc_cfg.allowed_origins.clear();
+    ipc_cfg.allowed_origins.push(ui_origin.to_ascii_lowercase());
+
+    let ipc_state = IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg);
+    let ipc_router = build_ipc_router(ipc_state);
+    tasks.push(tokio::spawn(async move {
+        let _ = axum::serve(ipc_listener, ipc_router).await;
+    }));
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        ipc_version = IPC_PROTOCOL_VERSION,
+        ui_url = %ui_origin,
+        daemon_addr = %ipc_addr,
+        local_node = %node_addr,
+        data_dir = %data_root.display(),
+        "Rune desktop embedded services started"
+    );
+
+    let bootstrap = DesktopBootstrapPayload {
+        base_url: format!("http://{ipc_addr}"),
+        token: token.to_string(),
+        embedded_node,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+
+    Ok((ui_origin, bootstrap, engine, token_path, tasks))
+}
+
+#[cfg(target_os = "macos")]
+fn init_macos_menu() -> Menu {
+    let menu = Menu::new();
+    let app_menu = Submenu::new("Rune", true);
+    let _ = app_menu.append_items(&[
+        &PredefinedMenuItem::about(Some("About Rune"), None),
+        &PredefinedMenuItem::separator(),
+        &PredefinedMenuItem::hide(Some("Hide Rune")),
+        &PredefinedMenuItem::hide_others(Some("Hide Others")),
+        &PredefinedMenuItem::show_all(Some("Show All")),
+        &PredefinedMenuItem::separator(),
+        &PredefinedMenuItem::quit(Some("Quit Rune")),
+    ]);
+
+    let edit_menu = Submenu::new("Edit", true);
+    let _ = edit_menu.append_items(&[
+        &PredefinedMenuItem::undo(None),
+        &PredefinedMenuItem::redo(None),
+        &PredefinedMenuItem::separator(),
+        &PredefinedMenuItem::cut(None),
+        &PredefinedMenuItem::copy(None),
+        &PredefinedMenuItem::paste(None),
+        &PredefinedMenuItem::select_all(None),
+    ]);
+
+    let window_menu = Submenu::new("Window", true);
+    let _ = window_menu.append_items(&[
+        &PredefinedMenuItem::minimize(None),
+        &PredefinedMenuItem::maximize(None),
+        &PredefinedMenuItem::close_window(None),
+    ]);
+
+    let _ = menu.append(&app_menu);
+    let _ = menu.append(&edit_menu);
+    let _ = menu.append(&window_menu);
+    menu.init_for_nsapp();
+    menu
+}
+
+fn run_headless_daemon(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let cli = DaemonArgs::parse_from(args);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        std::fs::create_dir_all(&cli.data_dir)?;
+        let db_path = cli.data_dir.join("daemon.db");
+        let token_path = cli.data_dir.join("ipc.token");
+        let storage = DaemonStorage::open(&db_path).await?;
+        let token = generate_and_save_ipc_token(&token_path)?;
+        let engine = Arc::new(Mutex::new(DaemonEngine::new(
+            storage,
+            KdfParams::production(),
+            Some(SocketAddr::from(([0, 0, 0, 0], cli.p2p_port))),
+        )));
+        let (listener, bound_addr) = bind_loopback_tcp(cli.ipc_port).await?;
+        let cfg = IpcConfig::default_for_port(bound_addr.port(), cli.allow_origins);
+        let router = build_ipc_router(IpcState::new(Arc::clone(&engine), token, cfg));
+        tracing::info!(
+            addr = %bound_addr,
+            token_file = %token_path.display(),
+            "rune daemon listening on loopback"
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        tokio::signal::ctrl_c().await?;
+        server.abort();
+        engine.lock().await.lock_profile().await;
+        let _ = std::fs::remove_file(&token_path);
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+fn run_headless_node(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let cli = node_cli::Cli::parse_from(args);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        node_cli::run_cli(cli).await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
+    let data_root = default_app_data_dir();
+    let web_root = resolve_web_dist_dir()?;
+    let backend = spawn_embedded_backend(data_root, web_root)?;
+
+    let bootstrap_json = serde_json::to_string(&backend.bootstrap)?;
+    let init_script = format!("window.__RUNE_DESKTOP_IPC__ = {bootstrap_json};");
+
+    let event_loop = EventLoop::new();
+    #[cfg(target_os = "macos")]
+    let _menu = init_macos_menu();
+
+    let window = WindowBuilder::new()
+        .with_title("Rune")
+        .with_inner_size(LogicalSize::new(1280.0, 820.0))
+        .with_min_inner_size(LogicalSize::new(960.0, 640.0))
+        .with_theme(Some(Theme::Dark))
+        .build(&event_loop)?;
+
+    let webview = WebViewBuilder::new()
+        .with_background_color((0, 0, 0, 255))
+        .with_clipboard(true)
+        .with_devtools(cfg!(debug_assertions))
+        .with_initialization_script(&init_script)
+        .with_new_window_req_handler(|url| {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                #[cfg(target_os = "macos")]
+                let _ = std::process::Command::new("/usr/bin/open").arg(&url).spawn();
+            }
+            false
+        })
+        .with_url(&backend.ui_url)
+        .build(&window)?;
+
+    let mut backend = Some(backend);
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        let _ = &webview;
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if let Some(mut b) = backend.take() {
+                    b.shutdown();
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::LoopDestroyed => {
+                if let Some(mut b) = backend.take() {
+                    b.shutdown();
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    // Filter macOS LaunchServices `-psn_*` argument when launched from Finder / .app bundle.
+    let raw_args: Vec<String> = std::env::args()
+        .enumerate()
+        .filter(|(idx, arg)| *idx == 0 || !arg.starts_with("-psn_"))
+        .map(|(_, arg)| arg)
+        .collect();
+
+    if let Some(sub) = raw_args.get(1).map(|s| s.as_str()) {
+        match sub {
+            "daemon" => {
+                let mut forwarded = vec!["rune-daemon".to_string()];
+                forwarded.extend_from_slice(&raw_args[2..]);
+                if let Err(err) = run_headless_daemon(forwarded) {
+                    eprintln!("rune daemon error: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "node" => {
+                let mut forwarded = vec!["rune-node".to_string()];
+                forwarded.extend_from_slice(&raw_args[2..]);
+                if let Err(err) = run_headless_node(forwarded) {
+                    eprintln!("rune node error: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--version" | "-V" => {
+                println!("rune {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Rune {} — decentralized E2EE messenger\n\nUSAGE:\n  rune                  Launch native desktop GUI\n  rune daemon [OPTIONS] Run local headless daemon\n  rune node <COMMAND>   Run headless relay/storage node",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if let Err(err) = run_desktop_gui() {
+        eprintln!("rune desktop error: {err}");
+        std::process::exit(1);
+    }
+}

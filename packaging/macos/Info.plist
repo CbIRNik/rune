@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Rune</string>
+  <key>CFBundleExecutable</key>
+  <string>rune</string>
+  <key>CFBundleIconFile</key>
+  <string>Rune</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.rune.app</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Rune</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.social-networking</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSRequiresAquaSystemAppearance</key>
+  <false/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Rune uses your microphone for end-to-end encrypted voice rooms and voice messages.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Rune can use your camera to scan Contact and Device Rune QR codes.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Rune captures your screen when you start a screen sharing stream in a voice room.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Rune discovers local peers and self-hosted Rune nodes on your local network.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>dev.rune.link</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>rune</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

@@ -5,6 +5,7 @@ members = [
     "crates/rune-core",
     "crates/rune-node",
     "crates/rune-daemon",
+    "apps/desktop",
 ]
 
 [workspace.package]
