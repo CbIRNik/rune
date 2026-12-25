@@ -166,6 +166,14 @@ pub enum QuicRequest {
         auth: QuicAuth,
         ticket: Option<NodeAccessTicket>,
     },
+    /// Fetches the node's cached Ed25519-signed `latest.json` release manifest over `iroh` QUIC.
+    GetReleaseManifest,
+    /// Fetches a verified byte chunk of a mirrored release artifact by its 64-hex BLAKE3 digest.
+    FetchReleaseChunk {
+        blake3: String,
+        offset: u64,
+        len: u32,
+    },
 }
 
 /// Serializable mailbox item returned over QUIC.
@@ -200,6 +208,12 @@ pub enum QuicResponse {
         raw_group_info: Vec<u8>,
     },
     KeyPackage(Vec<u8>),
+    ReleaseManifest(Option<Vec<u8>>),
+    ReleaseChunk {
+        total_size: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
     Ok,
     AccountDeleted {
         tombstone: Option<AccountTombstone>,
@@ -806,6 +820,25 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             {
                 Ok(kp) => QuicResponse::KeyPackage(kp),
                 Err(e) => map_quic_err(service, Some(&requester), e).await,
+            }
+        }
+        QuicRequest::GetReleaseManifest => match service.get_release_manifest_bytes() {
+            Ok(bytes) => QuicResponse::ReleaseManifest(bytes),
+            Err(e) => map_quic_err(service, None, e).await,
+        },
+        QuicRequest::FetchReleaseChunk {
+            blake3,
+            offset,
+            len,
+        } => {
+            let clamped = len.min(MAX_BLOB_CHUNK_BYTES as u32);
+            match service.get_release_chunk(&blake3, offset, clamped) {
+                Ok((total_size, data)) => QuicResponse::ReleaseChunk {
+                    total_size,
+                    offset,
+                    data,
+                },
+                Err(e) => map_quic_err(service, None, e).await,
             }
         }
     }

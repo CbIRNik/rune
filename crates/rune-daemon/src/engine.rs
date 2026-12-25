@@ -53,6 +53,7 @@ use crate::{
         ProfileUnlockResult,
     },
     storage::{DaemonStorage, StoredReceipt},
+    updater::DaemonUpdater,
 };
 
 const AAD_COMMON_MAILBOX_DM: &[u8] = b"rune:v1:common-mailbox-dm";
@@ -153,6 +154,7 @@ pub struct DaemonEngine {
     peer_addrs: HashMap<RuneId, EndpointAddr>,
     p2p_bind_addr: Option<SocketAddr>,
     events_tx: broadcast::Sender<DaemonEvent>,
+    updater: DaemonUpdater,
 }
 
 impl DaemonEngine {
@@ -161,6 +163,7 @@ impl DaemonEngine {
         kdf: KdfParams,
         p2p_bind_addr: Option<SocketAddr>,
     ) -> Self {
+        let updater = DaemonUpdater::open_for_db(storage.db_path());
         let (events_tx, _) = broadcast::channel(256);
         Self {
             profiles: ProfileManager::new(storage, kdf),
@@ -177,7 +180,85 @@ impl DaemonEngine {
             peer_addrs: HashMap::new(),
             p2p_bind_addr,
             events_tx,
+            updater,
         }
+    }
+
+    pub fn updater_mut(&mut self) -> &mut DaemonUpdater {
+        &mut self.updater
+    }
+
+    /// Re-syncs the P2P release seeder handle on the active `DaemonP2p` endpoint (if bound).
+    pub async fn sync_p2p_release_seeder(&self) {
+        if let Some(p2p) = &self.p2p {
+            p2p.configure_release_seeder(
+                self.updater.cache().clone(),
+                self.updater.trusted_keys().to_vec(),
+                self.updater.settings().seed_updates_p2p,
+            )
+            .await;
+        }
+    }
+
+    pub fn get_update_settings(&self) -> DaemonEvent {
+        self.updater.settings_event()
+    }
+
+    pub async fn update_update_settings(
+        &mut self,
+        mode: &str,
+        auto_check: bool,
+        seed_updates_p2p: bool,
+        custom_manifest_url: Option<String>,
+    ) -> Result<DaemonEvent, DaemonError> {
+        let ev = self.updater.update_settings(
+            mode,
+            auto_check,
+            seed_updates_p2p,
+            custom_manifest_url,
+        )?;
+        self.sync_p2p_release_seeder().await;
+        Ok(ev)
+    }
+
+    pub async fn check_for_updates(&mut self) -> DaemonEvent {
+        let known_nodes: Vec<NodeEndpoint> = self
+            .profiles
+            .active_session()
+            .map(|s| s.social_graph.known_nodes.clone())
+            .unwrap_or_default();
+        self.updater
+            .check_for_updates(
+                &known_nodes,
+                self.p2p.as_ref(),
+                &self.peer_addrs,
+                &self.node_client,
+            )
+            .await
+    }
+
+    pub async fn download_update(&mut self) -> Result<DaemonEvent, DaemonError> {
+        let known_nodes: Vec<NodeEndpoint> = self
+            .profiles
+            .active_session()
+            .map(|s| s.social_graph.known_nodes.clone())
+            .unwrap_or_default();
+        let ev = self
+            .updater
+            .download_update(
+                &known_nodes,
+                self.p2p.as_ref(),
+                &self.peer_addrs,
+                &self.node_client,
+                &self.events_tx,
+            )
+            .await?;
+        self.sync_p2p_release_seeder().await;
+        Ok(ev)
+    }
+
+    pub async fn apply_update(&self) -> Result<DaemonEvent, DaemonError> {
+        self.updater.apply_update(self.profiles.storage()).await
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
@@ -256,6 +337,12 @@ impl DaemonEngine {
             old_p2p.shutdown().await;
         }
         let (p2p, rx) = DaemonP2p::bind(rune_id, &dev_copy, self.p2p_bind_addr, vec![]).await?;
+        p2p.configure_release_seeder(
+            self.updater.cache().clone(),
+            self.updater.trusted_keys().to_vec(),
+            self.updater.settings().seed_updates_p2p,
+        )
+        .await;
         self.p2p = Some(p2p);
         self.p2p_rx = Some(rx);
         Ok(())

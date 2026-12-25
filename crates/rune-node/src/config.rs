@@ -317,6 +317,10 @@ impl NodeConfig {
         self.node.data_dir.join("blobs")
     }
 
+    pub fn releases_dir(&self) -> PathBuf {
+        self.node.data_dir.join("releases")
+    }
+
     pub fn is_owner(&self, user: &RuneId) -> bool {
         self.node.owners.contains(user)
     }

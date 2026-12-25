@@ -1,4 +1,7 @@
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use rune_core::{
@@ -80,6 +83,7 @@ pub struct StoredOutboxItem {
 #[derive(Clone)]
 pub struct DaemonStorage {
     pool: SqlitePool,
+    db_path: PathBuf,
 }
 
 impl DaemonStorage {
@@ -113,13 +117,28 @@ impl DaemonStorage {
             let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
         }
 
-        let storage = Self { pool };
+        let storage = Self {
+            pool,
+            db_path: db_path.to_path_buf(),
+        };
         storage.init_schema().await?;
         Ok(storage)
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Forces a full SQLite WAL checkpoint (`TRUNCATE`) before taking a pre-update DB snapshot.
+    pub async fn checkpoint_wal(&self) -> Result<(), DaemonError> {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn begin_immediate(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, DaemonError> {

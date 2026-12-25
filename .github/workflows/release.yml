@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.1)'
+        description: 'Release tag (e.g. v0.1.2)'
         required: true
-        default: 'v0.1.1'
+        default: 'v0.1.2'
 
 permissions:
   contents: write
@@ -210,6 +210,28 @@ jobs:
           shopt -s nullglob
           sha256sum -- *.dmg *.deb *.tar.gz *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Sign latest.json manifest (when RUNE_RELEASE_SIGNING_KEY secret is configured)
+        env:
+          RUNE_RELEASE_SIGNING_KEY: ${{ secrets.RUNE_RELEASE_SIGNING_KEY }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          if [ -z "$RUNE_RELEASE_SIGNING_KEY" ]; then
+            echo "RUNE_RELEASE_SIGNING_KEY secret not set — sign latest.json offline via 'rune sign-release' (ARCHITECTURE.md §11.2)."
+            exit 0
+          fi
+          mkdir -p /tmp/rune-signer
+          tar -xzf "release-assets/Rune-${VER}-linux-x86_64.tar.gz" -C /tmp/rune-signer
+          SIGNER_BIN="$(find /tmp/rune-signer -maxdepth 2 -type f -name rune | head -n 1)"
+          chmod +x "$SIGNER_BIN"
+          "$SIGNER_BIN" sign-release \
+            --version "$VER" \
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+            --artifacts-dir release-assets \
+            --changelog "Rune ${TAG} — hybrid GitHub + P2P auto-update release" \
+            --out release-assets/latest.json
+          cat release-assets/latest.json | head -n 30
 
       - name: Publish GitHub Release
         env:

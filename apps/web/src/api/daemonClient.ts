@@ -528,7 +528,18 @@ export type ClientCommand =
   | { type: 'remove_known_node'; node_id: string }
   | { type: 'check_node_info'; node: NodeEndpointWire }
   | { type: 'update_vault_config'; config: VaultConfigWire }
-  | { type: 'export_profile_backup'; backup_password: string };
+  | { type: 'export_profile_backup'; backup_password: string }
+  | { type: 'get_update_settings' }
+  | {
+      type: 'update_update_settings';
+      mode: string;
+      auto_check: boolean;
+      seed_updates_p2p: boolean;
+      custom_manifest_url: string | null;
+    }
+  | { type: 'check_for_updates' }
+  | { type: 'download_update' }
+  | { type: 'apply_update' };
 
 export type DaemonEvent =
   | {
@@ -642,6 +653,44 @@ export type DaemonEvent =
       current_guilds: number;
       max_guilds: number;
       rune_link: string;
+    }
+  | {
+      type: 'update_settings';
+      mode: string;
+      auto_check: boolean;
+      seed_updates_p2p: boolean;
+      custom_manifest_url: string | null;
+    }
+  | {
+      type: 'update_status';
+      current_version: string;
+      latest_version: string | null;
+      update_available: boolean;
+      changelog: string | null;
+      artifact_platform: string | null;
+      artifact_size_bytes: number | null;
+      artifact_blake3: string | null;
+      artifact_sha256: string | null;
+      signing_key_id: string | null;
+      source_channel: string | null;
+      downloaded: boolean;
+      staged_path: string | null;
+      checked_sources: string[];
+      error: string | null;
+    }
+  | {
+      type: 'update_progress';
+      downloaded_bytes: number;
+      total_bytes: number;
+      verified_chunks: number;
+      total_chunks: number;
+      source_channel: string;
+    }
+  | {
+      type: 'update_applying';
+      version: string;
+      mode: string;
+      detail: string;
     }
   | { type: 'error'; code: string; message: string };
 

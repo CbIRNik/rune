@@ -15,6 +15,10 @@ use rune_proto::{
     GuildConfig, GuildId, Hash32, JoinPolicy, KnockRequest, MessageId, NodeAccessTicket, NodeId,
     ProfileVaultBlob, PublicKeyBytes, RolePermissions, RuneId, SignatureBytes, UserProfileCard,
 };
+use rune_updater::{
+    cache::ReleaseCache,
+    manifest::{ReleaseManifest, TrustedReleaseKey, builtin_trusted_keys},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -51,6 +55,8 @@ pub struct NodeInfoResponse {
     pub blob_count: u64,
     pub total_blob_bytes: u64,
     pub vault_count: u64,
+    #[serde(default)]
+    pub mirror_releases: bool,
 }
 
 /// Builds canonical signing bytes for authenticating any HTTP or WebSocket request to `rune-node`.
@@ -103,16 +109,31 @@ pub struct NodeService {
     keys: Arc<NodeKeyPair>,
     storage: NodeStorage,
     hub: EventHub,
+    release_cache: Option<Arc<ReleaseCache>>,
+    trusted_release_keys: Arc<Vec<TrustedReleaseKey>>,
 }
 
 impl NodeService {
     pub fn new(config: NodeConfig, keys: NodeKeyPair, storage: NodeStorage) -> Self {
+        let release_cache = if config.node.mirror_releases {
+            ReleaseCache::open(config.releases_dir()).ok().map(Arc::new)
+        } else {
+            None
+        };
         Self {
             config: Arc::new(config),
             keys: Arc::new(keys),
             storage,
             hub: EventHub::new(),
+            release_cache,
+            trusted_release_keys: Arc::new(builtin_trusted_keys()),
         }
+    }
+
+    /// Overrides the trusted Ed25519 release signing keys (primarily for tests & private forks).
+    pub fn with_trusted_release_keys(mut self, keys: Vec<TrustedReleaseKey>) -> Self {
+        self.trusted_release_keys = Arc::new(keys);
+        self
     }
 
     pub fn config(&self) -> &NodeConfig {
@@ -203,6 +224,7 @@ impl NodeService {
             blob_count: stats.blob_count,
             total_blob_bytes: stats.total_blob_bytes,
             vault_count: stats.vault_count,
+            mirror_releases: self.config.node.mirror_releases,
         })
     }
 
@@ -1065,5 +1087,93 @@ impl NodeService {
             return Err(NodeError::Forbidden("not a member of private guild".into()));
         }
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Signed Release Mirroring (`mirror_releases = true`, `ARCHITECTURE.md §11.2`)
+    // -------------------------------------------------------------------------
+
+    pub fn get_release_manifest(&self) -> Result<Option<ReleaseManifest>, NodeError> {
+        let Some(cache) = &self.release_cache else {
+            return Ok(None);
+        };
+        cache
+            .load_manifest(&self.trusted_release_keys)
+            .map_err(|e| NodeError::BadRequest(e.to_string()))
+    }
+
+    pub fn get_release_manifest_bytes(&self) -> Result<Option<Vec<u8>>, NodeError> {
+        let Some(cache) = &self.release_cache else {
+            return Ok(None);
+        };
+        cache
+            .load_manifest_bytes(&self.trusted_release_keys)
+            .map_err(|e| NodeError::BadRequest(e.to_string()))
+    }
+
+    /// Accepts a signed `ReleaseManifest` (`latest.json`) for P2P/HTTP release mirroring.
+    /// Requires `mirror_releases = true` AND a valid Ed25519 signature under trusted release keys
+    /// AND no version downgrade.
+    pub fn put_release_manifest(&self, manifest: ReleaseManifest) -> Result<bool, NodeError> {
+        if !self.config.node.mirror_releases {
+            return Err(NodeError::Forbidden(
+                "release mirroring is disabled on this node".into(),
+            ));
+        }
+        let cache = self
+            .release_cache
+            .as_ref()
+            .ok_or_else(|| NodeError::ServiceUnavailable("release cache unavailable".into()))?;
+        cache
+            .save_verified_manifest(&manifest, &self.trusted_release_keys)
+            .map_err(|e| NodeError::BadRequest(e.to_string()))
+    }
+
+    /// Accepts a release artifact binary ONLY if its BLAKE3 hash appears in this node's currently
+    /// stored verified `latest.json` AND every chunk BLAKE3 + full BLAKE3 + SHA-256 verify!
+    pub fn put_release_artifact(&self, blake3_hex: &str, bytes: &[u8]) -> Result<(), NodeError> {
+        if !self.config.node.mirror_releases {
+            return Err(NodeError::Forbidden(
+                "release mirroring is disabled on this node".into(),
+            ));
+        }
+        let cache = self
+            .release_cache
+            .as_ref()
+            .ok_or_else(|| NodeError::ServiceUnavailable("release cache unavailable".into()))?;
+        let manifest = cache
+            .load_manifest(&self.trusted_release_keys)
+            .map_err(|e| NodeError::BadRequest(e.to_string()))?
+            .ok_or_else(|| {
+                NodeError::NotFound("no signed release manifest stored on this node".into())
+            })?;
+        let (_platform, artifact) = manifest
+            .find_artifact_by_blake3(blake3_hex)
+            .ok_or_else(|| {
+                NodeError::NotFound("artifact blake3 not listed in current signed manifest".into())
+            })?;
+        cache
+            .store_verified_bytes(&manifest.version, artifact, bytes)
+            .map_err(|e| NodeError::BadRequest(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Serves a bounded byte chunk `(total_size, bytes)` of a mirrored release artifact.
+    pub fn get_release_chunk(
+        &self,
+        blake3_hex: &str,
+        offset: u64,
+        len: u32,
+    ) -> Result<(u64, Vec<u8>), NodeError> {
+        let cache = self
+            .release_cache
+            .as_ref()
+            .ok_or_else(|| NodeError::NotFound("release mirroring not enabled".into()))?;
+        if !cache.has_artifact(blake3_hex) {
+            return Err(NodeError::NotFound("release artifact not cached on node".into()));
+        }
+        cache
+            .read_chunk(blake3_hex, offset, len)
+            .map_err(|e| NodeError::BadRequest(e.to_string()))
     }
 }

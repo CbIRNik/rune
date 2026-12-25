@@ -49,6 +49,7 @@ import {
   ChatMessage,
   Contact,
   DEFAULT_PRIVACY_SETTINGS,
+  DEFAULT_UPDATE_SETTINGS,
   DEFAULT_WIPE_POLICY,
   DirectChat,
   ExploreGuildItem,
@@ -64,6 +65,10 @@ import {
   PrivacyLevel,
   ScreenStreamConfig,
   StreamQualityPreset,
+  UpdateProgressState,
+  UpdateSettingsState,
+  UpdateSourceMode,
+  UpdateStatusState,
   UserPrivacySettingsConfig,
   VaultSyncMode,
   VoiceNote,
@@ -246,6 +251,15 @@ export const App: React.FC = () => {
   const [showProfilePage, setShowProfilePage] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showNodesModal, setShowNodesModal] = useState(false);
+  const [updateSettings, setUpdateSettings] = useState<UpdateSettingsState>(
+    DEFAULT_UPDATE_SETTINGS,
+  );
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusState | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressState | null>(null);
+  const [updateBusy, setUpdateBusy] = useState<'idle' | 'checking' | 'downloading' | 'applying'>(
+    'idle',
+  );
+  const autoCheckedUpdatesRef = useRef(false);
   const [showGuildManage, setShowGuildManage] = useState(false);
   const [createChannelKind, setCreateChannelKind] = useState<ChannelKind | null>(null);
   const [inspectedMember, setInspectedMember] = useState<GuildMember | null>(null);
@@ -560,6 +574,26 @@ export const App: React.FC = () => {
     };
   }, [locked, mode, activeGuild, activeChannel, activeDm, activeGroup, secretUnlocked, daemonStatus]);
 
+  // Load hybrid update settings & run one optional background check when unlocked
+  useEffect(() => {
+    if (locked || !daemonClient.isConnected() || autoCheckedUpdatesRef.current) return;
+    autoCheckedUpdatesRef.current = true;
+    void daemonClient
+      .sendCommand({ type: 'get_update_settings' })
+      .then((evs) => {
+        const cfg = evs.find((e) => e.type === 'update_settings');
+        if (
+          cfg &&
+          cfg.type === 'update_settings' &&
+          cfg.auto_check &&
+          cfg.mode !== 'disabled'
+        ) {
+          void daemonClient.sendCommand({ type: 'check_for_updates' }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }, [locked, daemonStatus]);
+
   // Periodic background P2P inbox, external node mailbox, and active guild sync
   useEffect(() => {
     if (locked || !daemonClient.isConnected()) return;
@@ -829,6 +863,59 @@ export const App: React.FC = () => {
                 uptime: ev.reachable ? '100%' : 'offline',
               };
             }),
+          );
+          break;
+        }
+        case 'update_settings': {
+          setUpdateSettings({
+            mode: ev.mode as UpdateSourceMode,
+            autoCheck: ev.auto_check,
+            seedUpdatesP2p: ev.seed_updates_p2p,
+            customManifestUrl: ev.custom_manifest_url,
+          });
+          break;
+        }
+        case 'update_status': {
+          setUpdateStatus({
+            currentVersion: ev.current_version,
+            latestVersion: ev.latest_version,
+            updateAvailable: ev.update_available,
+            changelog: ev.changelog,
+            artifactPlatform: ev.artifact_platform,
+            artifactSizeBytes: ev.artifact_size_bytes,
+            artifactBlake3: ev.artifact_blake3,
+            artifactSha256: ev.artifact_sha256,
+            signingKeyId: ev.signing_key_id,
+            sourceChannel: ev.source_channel,
+            downloaded: ev.downloaded,
+            stagedPath: ev.staged_path,
+            checkedSources: ev.checked_sources,
+            error: ev.error,
+          });
+          if (ev.downloaded) {
+            setUpdateProgress(null);
+          }
+          break;
+        }
+        case 'update_progress': {
+          setUpdateProgress({
+            downloadedBytes: ev.downloaded_bytes,
+            totalBytes: ev.total_bytes,
+            verifiedChunks: ev.verified_chunks,
+            totalChunks: ev.total_chunks,
+            sourceChannel: ev.source_channel,
+          });
+          break;
+        }
+        case 'update_applying': {
+          notify(
+            ev.mode === 'manual_finder'
+              ? locale === 'en'
+                ? `Verified v${ev.version} opened in Finder (DB backup saved)`
+                : `Проверенный образ v${ev.version} открыт в Finder (бэкап БД создан)`
+              : locale === 'en'
+                ? `Applying v${ev.version} — Rune will restart automatically…`
+                : `Установка v${ev.version} — Rune перезапустится автоматически…`,
           );
           break;
         }
@@ -2477,6 +2564,77 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSaveUpdateSettings = async (next: UpdateSettingsState) => {
+    setUpdateSettings(next);
+    if (!daemonClient.isConnected()) {
+      notify(locale === 'en' ? 'Update preferences saved' : 'Настройки обновлений сохранены');
+      return;
+    }
+    const evs = await daemonClient.sendCommand({
+      type: 'update_update_settings',
+      mode: next.mode,
+      auto_check: next.autoCheck,
+      seed_updates_p2p: next.seedUpdatesP2p,
+      custom_manifest_url: next.customManifestUrl,
+    });
+    if (!evs.some((e) => e.type === 'error')) {
+      notify(locale === 'en' ? 'Update preferences saved' : 'Настройки обновлений сохранены');
+    }
+  };
+
+  const handleCheckForUpdates = async () => {
+    if (!daemonClient.isConnected()) {
+      notify(locale === 'en' ? 'Connect local daemon to check updates' : 'Подключите демон для проверки обновлений');
+      return;
+    }
+    setUpdateBusy('checking');
+    try {
+      const evs = await daemonClient.sendCommand({ type: 'check_for_updates' });
+      const st = evs.find((e) => e.type === 'update_status');
+      if (st && st.type === 'update_status') {
+        if (st.update_available && st.latest_version) {
+          notify(
+            locale === 'en'
+              ? `Verified update v${st.latest_version} available`
+              : `Доступно проверенное обновление v${st.latest_version}`,
+          );
+        } else if (!st.error) {
+          notify(locale === 'en' ? 'Rune is up to date' : 'Установлена последняя версия Rune');
+        }
+      }
+    } finally {
+      setUpdateBusy('idle');
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (!daemonClient.isConnected()) return;
+    setUpdateBusy('downloading');
+    try {
+      const evs = await daemonClient.sendCommand({ type: 'download_update' });
+      const st = evs.find((e) => e.type === 'update_status');
+      if (st && st.type === 'update_status' && st.downloaded) {
+        notify(
+          locale === 'en'
+            ? `Update v${st.latest_version} verified (Ed25519 + BLAKE3 + SHA-256)`
+            : `Обновление v${st.latest_version} проверено (Ed25519 + BLAKE3 + SHA-256)`,
+        );
+      }
+    } finally {
+      setUpdateBusy('idle');
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    if (!daemonClient.isConnected()) return;
+    setUpdateBusy('applying');
+    try {
+      await daemonClient.sendCommand({ type: 'apply_update' });
+    } finally {
+      setUpdateBusy('idle');
+    }
+  };
+
   if (locked) {
     return (
       <LockScreen
@@ -3154,6 +3312,14 @@ export const App: React.FC = () => {
           onDisconnectDaemon={handleDisconnectDaemon}
           onAddNodeLink={handleAddNodeLink}
           onOpenNodes={() => setShowNodesModal(true)}
+          updateSettings={updateSettings}
+          updateStatus={updateStatus}
+          updateProgress={updateProgress}
+          updateBusy={updateBusy}
+          onSaveUpdateSettings={handleSaveUpdateSettings}
+          onCheckForUpdates={handleCheckForUpdates}
+          onDownloadUpdate={handleDownloadUpdate}
+          onApplyUpdate={handleApplyUpdate}
           onClose={() => setShowSettings(false)}
           onNotify={notify}
         />

@@ -465,6 +465,22 @@ pub enum ClientCommand {
     ExportProfileBackup {
         backup_password: String,
     },
+    /// Returns current hybrid auto-update preferences (`ARCHITECTURE.md §11.2`).
+    GetUpdateSettings,
+    /// Updates hybrid auto-update channel mode, auto-check, P2P seeding, and optional custom mirror URL.
+    UpdateUpdateSettings {
+        mode: String,
+        auto_check: bool,
+        seed_updates_p2p: bool,
+        #[serde(default)]
+        custom_manifest_url: Option<String>,
+    },
+    /// Checks GitHub Releases + connected `rune-node`s + online P2P peers for a signed newer release.
+    CheckForUpdates,
+    /// Downloads & cryptographically verifies (`Ed25519` + per-chunk `BLAKE3` + `SHA-256`) the update artifact.
+    DownloadUpdate,
+    /// Backs up SQLite DB (`daemon.db.pre-<ver>.bak`), checkpoints WAL, and launches atomic `rune apply-update`.
+    ApplyUpdate,
 }
 
 /// Real-time events pushed from `rune-daemon` to connected UI clients.
@@ -610,6 +626,40 @@ pub enum DaemonEvent {
         current_guilds: u32,
         max_guilds: u32,
         rune_link: String,
+    },
+    UpdateSettings {
+        mode: String,
+        auto_check: bool,
+        seed_updates_p2p: bool,
+        custom_manifest_url: Option<String>,
+    },
+    UpdateStatus {
+        current_version: String,
+        latest_version: Option<String>,
+        update_available: bool,
+        changelog: Option<String>,
+        artifact_platform: Option<String>,
+        artifact_size_bytes: Option<u64>,
+        artifact_blake3: Option<String>,
+        artifact_sha256: Option<String>,
+        signing_key_id: Option<String>,
+        source_channel: Option<String>,
+        downloaded: bool,
+        staged_path: Option<String>,
+        checked_sources: Vec<String>,
+        error: Option<String>,
+    },
+    UpdateProgress {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        verified_chunks: usize,
+        total_chunks: usize,
+        source_channel: String,
+    },
+    UpdateApplying {
+        version: String,
+        mode: String,
+        detail: String,
     },
     Error {
         code: String,

@@ -64,6 +64,10 @@ pub fn build_router(service: NodeService) -> Router {
         .route("/v1/guilds/{guild_id}/blobs/{blob_id}", put(upload_blob))
         .layer(DefaultBodyLimit::max(max_blob_body));
 
+    let release_upload_route = Router::new()
+        .route("/v1/updates/artifacts/{blake3}", put(put_release_artifact))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024));
+
     let ws_route = Router::new()
         .route("/v1/ws", get(ws_upgrade))
         .with_state((service.clone(), ws_slots));
@@ -115,8 +119,15 @@ pub fn build_router(service: NodeService) -> Router {
         // Global Account Tombstones
         .route("/v1/tombstones", post(submit_tombstone))
         .route("/v1/tombstones/{rune_id}", get(get_tombstone))
+        // Signed Release Mirroring (`mirror_releases = true`)
+        .route(
+            "/v1/updates/latest",
+            get(get_release_manifest).put(put_release_manifest),
+        )
+        .route("/v1/updates/artifacts/{blake3}", get(get_release_artifact_chunk))
         .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
         .merge(blob_upload_route)
+        .merge(release_upload_route)
         .with_state(service)
         .merge(ws_route)
         .layer(TraceLayer::new_for_http())
@@ -1178,4 +1189,63 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
     }
     drop(out_tx);
     let _ = writer.await;
+}
+
+// -----------------------------------------------------------------------------
+// Signed Release Mirroring HTTP Endpoints (`/v1/updates/...`)
+// -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ReleaseChunkQuery {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default = "default_release_chunk_len")]
+    len: u32,
+}
+
+fn default_release_chunk_len() -> u32 {
+    256 * 1024
+}
+
+async fn get_release_manifest(
+    State(service): State<NodeService>,
+) -> Result<Json<rune_updater::manifest::ReleaseManifest>, ApiError> {
+    let manifest = service
+        .get_release_manifest()?
+        .ok_or_else(|| NodeError::NotFound("no release manifest cached on this node".into()))?;
+    Ok(Json(manifest))
+}
+
+async fn put_release_manifest(
+    State(service): State<NodeService>,
+    Json(manifest): Json<rune_updater::manifest::ReleaseManifest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let updated = service.put_release_manifest(manifest)?;
+    Ok(Json(serde_json::json!({ "status": "ok", "updated": updated })))
+}
+
+async fn put_release_artifact(
+    State(service): State<NodeService>,
+    AxumPath(blake3_hex): AxumPath<String>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    service.put_release_artifact(&blake3_hex, &body)?;
+    Ok(Json(serde_json::json!({ "status": "ok", "size_bytes": body.len() })))
+}
+
+async fn get_release_artifact_chunk(
+    State(service): State<NodeService>,
+    AxumPath(blake3_hex): AxumPath<String>,
+    Query(q): Query<ReleaseChunkQuery>,
+) -> Result<Response, ApiError> {
+    let (total_size, data) = service.get_release_chunk(&blake3_hex, q.offset, q.len)?;
+    let mut resp = Response::new(axum::body::Body::from(data));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&total_size.to_string()) {
+        resp.headers_mut().insert("x-rune-total-size", val);
+    }
+    Ok(resp)
 }

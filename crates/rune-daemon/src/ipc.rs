@@ -1749,6 +1749,30 @@ async fn dispatch_command_inner(
                 bytes_b64: base64::engine::general_purpose::STANDARD.encode(raw),
             }])
         }
+        ClientCommand::GetUpdateSettings => Ok(vec![eng.get_update_settings()]),
+        ClientCommand::UpdateUpdateSettings {
+            mode,
+            auto_check,
+            seed_updates_p2p,
+            custom_manifest_url,
+        } => {
+            let ev = eng
+                .update_update_settings(&mode, auto_check, seed_updates_p2p, custom_manifest_url)
+                .await?;
+            Ok(vec![ev])
+        }
+        ClientCommand::CheckForUpdates => {
+            let ev = eng.check_for_updates().await;
+            Ok(vec![ev])
+        }
+        ClientCommand::DownloadUpdate => {
+            let ev = eng.download_update().await?;
+            Ok(vec![ev])
+        }
+        ClientCommand::ApplyUpdate => {
+            let ev = eng.apply_update().await?;
+            Ok(vec![ev])
+        }
     }
 }
 

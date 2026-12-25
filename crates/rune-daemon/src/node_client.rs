@@ -35,6 +35,8 @@ pub struct RemoteNodeInfo {
     pub current_guilds: u32,
     #[serde(default)]
     pub max_guilds: u32,
+    #[serde(default)]
+    pub mirror_releases: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -867,5 +869,124 @@ impl Transport for SignedNodeTransport {
             .submit_tombstone(node, tombstone)
             .await
             .map_err(|e| CoreError::Transport(e.to_string()))
+    }
+}
+
+impl NodeHttpClient {
+    /// Fetches a node's cached Ed25519-signed `latest.json` release manifest (`GET /v1/updates/latest`).
+    pub async fn fetch_release_manifest(
+        &self,
+        node: &NodeEndpoint,
+        trusted_keys: &[rune_updater::manifest::TrustedReleaseKey],
+    ) -> Result<rune_updater::manifest::ReleaseManifest, DaemonError> {
+        let base = Self::base_url(node)?;
+        let resp = self
+            .http
+            .get(format!("{base}/v1/updates/latest"))
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(DaemonError::Network(format!(
+                "node release manifest HTTP {}",
+                resp.status()
+            )));
+        }
+        let manifest: rune_updater::manifest::ReleaseManifest = resp
+            .json()
+            .await
+            .map_err(|e| DaemonError::Network(format!("invalid release manifest JSON: {e}")))?;
+        manifest
+            .verify_signature(trusted_keys)
+            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        Ok(manifest)
+    }
+
+    /// Pushes a verified signed `latest.json` release manifest to a `mirror_releases = true` node.
+    pub async fn push_release_manifest(
+        &self,
+        node: &NodeEndpoint,
+        manifest: &rune_updater::manifest::ReleaseManifest,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let resp = self
+            .http
+            .put(format!("{base}/v1/updates/latest"))
+            .timeout(std::time::Duration::from_secs(10))
+            .json(manifest)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(DaemonError::Network(format!(
+                "push_release_manifest HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Pushes a verified release artifact binary to a `mirror_releases = true` node for P2P mirroring.
+    pub async fn push_release_artifact(
+        &self,
+        node: &NodeEndpoint,
+        blake3_hex: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let resp = self
+            .http
+            .put(format!("{base}/v1/updates/artifacts/{blake3_hex}"))
+            .timeout(std::time::Duration::from_secs(180))
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(DaemonError::Network(format!(
+                "push_release_artifact HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Downloads a bounded chunk of a mirrored release artifact from a `rune-node`.
+    pub async fn fetch_release_chunk(
+        &self,
+        node: &NodeEndpoint,
+        blake3_hex: &str,
+        offset: u64,
+        len: u32,
+    ) -> Result<(u64, Vec<u8>), DaemonError> {
+        let base = Self::base_url(node)?;
+        let resp = self
+            .http
+            .get(format!(
+                "{base}/v1/updates/artifacts/{blake3_hex}?offset={offset}&len={len}"
+            ))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(DaemonError::Network(format!(
+                "fetch_release_chunk HTTP {}",
+                resp.status()
+            )));
+        }
+        let total = resp
+            .headers()
+            .get("x-rune-total-size")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let data = resp
+            .bytes()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?
+            .to_vec();
+        Ok((total, data))
     }
 }

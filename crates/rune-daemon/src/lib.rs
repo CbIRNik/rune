@@ -9,5 +9,6 @@ pub mod node_client;
 pub mod p2p;
 pub mod profile;
 pub mod storage;
+pub mod updater;
 
 pub use error::DaemonError;

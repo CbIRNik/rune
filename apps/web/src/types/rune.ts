@@ -504,3 +504,49 @@ export const DEFAULT_PRIVACY_SETTINGS: UserPrivacySettingsConfig = {
   auto_link_previews: false,
   peer_volumes: {},
 };
+
+export type UpdateSourceMode =
+  | 'hybrid_github_first'
+  | 'p2p_first'
+  | 'p2p_only'
+  | 'github_only'
+  | 'disabled';
+
+export interface UpdateSettingsState {
+  mode: UpdateSourceMode;
+  autoCheck: boolean;
+  seedUpdatesP2p: boolean;
+  customManifestUrl: string | null;
+}
+
+export interface UpdateStatusState {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  changelog: string | null;
+  artifactPlatform: string | null;
+  artifactSizeBytes: number | null;
+  artifactBlake3: string | null;
+  artifactSha256: string | null;
+  signingKeyId: string | null;
+  sourceChannel: string | null;
+  downloaded: boolean;
+  stagedPath: string | null;
+  checkedSources: string[];
+  error: string | null;
+}
+
+export interface UpdateProgressState {
+  downloadedBytes: number;
+  totalBytes: number;
+  verifiedChunks: number;
+  totalChunks: number;
+  sourceChannel: string;
+}
+
+export const DEFAULT_UPDATE_SETTINGS: UpdateSettingsState = {
+  mode: 'hybrid_github_first',
+  autoCheck: true,
+  seedUpdatesP2p: true,
+  customManifestUrl: null,
+};

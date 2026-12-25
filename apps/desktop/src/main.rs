@@ -42,11 +42,15 @@ use rune_node::{
     storage::NodeStorage,
 };
 use rune_proto::{IPC_PROTOCOL_VERSION, NodeEndpoint};
+use rune_updater::{
+    apply::{ApplyUpdateArgs, run_apply_update_helper},
+    manifest::{build_and_sign_manifest_for_dir, load_signing_key_file, parse_signing_key_hex},
+};
 use serde::Serialize;
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoop},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::{Theme, WindowBuilder},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -64,6 +68,52 @@ struct DaemonArgs {
     p2p_port: u16,
     #[arg(long = "allow-origin")]
     allow_origins: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "rune apply-update", version, about = "Internal atomic update applier")]
+struct ApplyUpdateCli {
+    #[arg(long)]
+    artifact: PathBuf,
+    #[arg(long)]
+    target: PathBuf,
+    #[arg(long)]
+    wait_pid: u32,
+    #[arg(long)]
+    blake3: String,
+    #[arg(long)]
+    sha256: String,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "rune sign-release",
+    version,
+    about = "Sign a Rune latest.json release manifest offline using Ed25519"
+)]
+struct SignReleaseCli {
+    /// Path to 64-hex Ed25519 private signing key file (or set RUNE_RELEASE_SIGNING_KEY env var).
+    #[arg(long)]
+    key: Option<PathBuf>,
+    #[arg(long, default_value = "rune-release-2026-01")]
+    key_id: String,
+    #[arg(long)]
+    version: String,
+    #[arg(long)]
+    base_url: String,
+    #[arg(long)]
+    artifacts_dir: PathBuf,
+    #[arg(long, default_value = "latest.json")]
+    out: PathBuf,
+    #[arg(long, default_value = "Rune release")]
+    changelog: String,
+    #[arg(long, default_value_t = 1)]
+    min_protocol_version: u32,
+}
+
+#[derive(Debug)]
+enum DesktopUserEvent {
+    ShutdownForUpdate(String),
 }
 
 #[derive(Debug, Serialize)]
@@ -243,7 +293,11 @@ async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> R
     }
 }
 
-fn spawn_embedded_backend(data_root: PathBuf, web_root: PathBuf) -> Result<BackendHandle, String> {
+fn spawn_embedded_backend(
+    data_root: PathBuf,
+    web_root: PathBuf,
+    event_proxy: EventLoopProxy<DesktopUserEvent>,
+) -> Result<BackendHandle, String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, DesktopBootstrapPayload), String>>();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
@@ -262,7 +316,7 @@ fn spawn_embedded_backend(data_root: PathBuf, web_root: PathBuf) -> Result<Backe
             };
 
             rt.block_on(async move {
-                match start_services(data_root, web_root).await {
+                match start_services(data_root, web_root, event_proxy).await {
                     Ok((ui_url, bootstrap, engine, token_path, tasks)) => {
                         let _ = ready_tx.send(Ok((ui_url, bootstrap)));
                         let _ = shutdown_rx.await;
@@ -296,6 +350,7 @@ fn spawn_embedded_backend(data_root: PathBuf, web_root: PathBuf) -> Result<Backe
 async fn start_services(
     data_root: PathBuf,
     web_root: PathBuf,
+    event_proxy: EventLoopProxy<DesktopUserEvent>,
 ) -> Result<
     (
         String,
@@ -373,11 +428,20 @@ async fn start_services(
     let token = generate_and_save_ipc_token(&token_path)
         .map_err(|e| format!("failed to generate ipc token: {e}"))?;
     let p2p_bind = Some(SocketAddr::from(([0, 0, 0, 0], 0)));
-    let engine = Arc::new(Mutex::new(DaemonEngine::new(
-        storage,
-        KdfParams::production(),
-        p2p_bind,
-    )));
+    let (apply_tx, mut apply_rx) = tokio::sync::mpsc::channel::<String>(2);
+    let mut raw_engine = DaemonEngine::new(storage, KdfParams::production(), p2p_bind);
+    raw_engine.updater_mut().set_apply_shutdown_tx(apply_tx);
+    let engine = Arc::new(Mutex::new(raw_engine));
+
+    // When `ApplyUpdate` spawns the detached `rune apply-update` helper, give the IPC response
+    // a brief window to flush to the WebView, then cleanly trigger desktop exit for bundle swap.
+    tasks.push(tokio::spawn(async move {
+        if let Some(version) = apply_rx.recv().await {
+            tracing::info!(version = %version, "update helper spawned; initiating clean exit");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = event_proxy.send_event(DesktopUserEvent::ShutdownForUpdate(version));
+        }
+    }));
 
     let (ipc_listener, ipc_addr) = bind_loopback_tcp(0)
         .await
@@ -498,15 +562,64 @@ fn run_headless_node(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>
     })
 }
 
+fn run_apply_update_cmd(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let cli = ApplyUpdateCli::parse_from(args);
+    run_apply_update_helper(ApplyUpdateArgs {
+        artifact: cli.artifact,
+        target: cli.target,
+        wait_pid: cli.wait_pid,
+        expected_blake3: cli.blake3,
+        expected_sha256: cli.sha256,
+    })?;
+    Ok(())
+}
+
+fn run_sign_release_cmd(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let cli = SignReleaseCli::parse_from(args);
+    let signing_key = if let Some(key_path) = &cli.key {
+        load_signing_key_file(key_path)?
+    } else if let Ok(env_hex) = std::env::var("RUNE_RELEASE_SIGNING_KEY") {
+        parse_signing_key_hex(&env_hex)?
+    } else {
+        return Err("provide --key <file> or set RUNE_RELEASE_SIGNING_KEY".into());
+    };
+
+    let published_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "0".into());
+
+    let manifest = build_and_sign_manifest_for_dir(
+        &signing_key,
+        Some(cli.key_id),
+        cli.version,
+        cli.min_protocol_version,
+        published_at,
+        cli.changelog,
+        &cli.base_url,
+        &cli.artifacts_dir,
+    )?;
+    let rendered = serde_json::to_string_pretty(&manifest)?;
+    std::fs::write(&cli.out, rendered)?;
+    println!(
+        "Signed release manifest v{} ({} artifacts) -> {}",
+        manifest.version,
+        manifest.artifacts.len(),
+        cli.out.display()
+    );
+    Ok(())
+}
+
 fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
     let data_root = default_app_data_dir();
     let web_root = resolve_web_dist_dir()?;
-    let backend = spawn_embedded_backend(data_root, web_root)?;
+
+    let event_loop = EventLoopBuilder::<DesktopUserEvent>::with_user_event().build();
+    let backend = spawn_embedded_backend(data_root, web_root, event_loop.create_proxy())?;
 
     let bootstrap_json = serde_json::to_string(&backend.bootstrap)?;
     let init_script = format!("window.__RUNE_DESKTOP_IPC__ = {bootstrap_json};");
 
-    let event_loop = EventLoop::new();
     #[cfg(target_os = "macos")]
     let _menu = init_macos_menu();
 
@@ -557,6 +670,13 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         let _ = &webview;
 
         match event {
+            Event::UserEvent(DesktopUserEvent::ShutdownForUpdate(ver)) => {
+                tracing::info!(version = %ver, "closing Rune desktop for atomic update apply");
+                if let Some(mut b) = backend.take() {
+                    b.shutdown();
+                }
+                *control_flow = ControlFlow::Exit;
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -610,13 +730,31 @@ fn main() {
                 }
                 return;
             }
+            "apply-update" => {
+                let mut forwarded = vec!["rune-apply-update".to_string()];
+                forwarded.extend_from_slice(&raw_args[2..]);
+                if let Err(err) = run_apply_update_cmd(forwarded) {
+                    eprintln!("rune apply-update error: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "sign-release" => {
+                let mut forwarded = vec!["rune-sign-release".to_string()];
+                forwarded.extend_from_slice(&raw_args[2..]);
+                if let Err(err) = run_sign_release_cmd(forwarded) {
+                    eprintln!("rune sign-release error: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--version" | "-V" => {
                 println!("rune {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--help" | "-h" => {
                 println!(
-                    "Rune {} — decentralized E2EE messenger\n\nUSAGE:\n  rune                  Launch native desktop GUI\n  rune daemon [OPTIONS] Run local headless daemon\n  rune node <COMMAND>   Run headless relay/storage node",
+                    "Rune {} — decentralized E2EE messenger\n\nUSAGE:\n  rune                       Launch native desktop GUI\n  rune daemon [OPTIONS]      Run local headless daemon\n  rune node <COMMAND>        Run headless relay/storage node\n  rune sign-release [OPTS]   Sign latest.json release manifest offline\n  rune apply-update [OPTS]   Internal atomic update helper",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;

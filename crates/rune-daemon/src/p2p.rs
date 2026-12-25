@@ -17,6 +17,7 @@ use rune_proto::{
     BlobId, ChatId, DeviceId, GroupConfig, GroupId, Hash32, MessageId, PrivacyLevel, ReceiptStatus,
     RuneId, SignatureBytes, UserProfileCard, VoiceState,
 };
+use rune_updater::{cache::ReleaseCache, manifest::TrustedReleaseKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 
@@ -108,12 +109,26 @@ pub enum PeerWireRequest {
     FetchP2pBlob {
         blob_id: BlobId,
     },
+    /// Queries a peer for its cached Ed25519-signed `latest.json` release manifest.
+    GetReleaseManifest,
+    /// Downloads a bounded chunk of a signature-verified release artifact directly over `iroh` P2P.
+    FetchReleaseChunk {
+        blake3: String,
+        offset: u64,
+        len: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PeerWireResponse {
     Ack,
     BlobData(Vec<u8>),
+    ReleaseManifest(Option<Vec<u8>>),
+    ReleaseChunk {
+        total_size: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
     Error(String),
 }
 
@@ -313,11 +328,20 @@ impl HostedBlobStore {
     }
 }
 
-/// Device-level `iroh` QUIC P2P endpoint for direct DMs (`Shadow`/`Secret`/`SuperSecret`)
-/// and direct P2P blob seeding (zero hardcoded n0 relays!).
+/// Shared P2P release seeder state exposed over `DaemonP2p`.
+#[derive(Clone)]
+struct PeerReleaseSeeder {
+    cache: ReleaseCache,
+    trusted_keys: Vec<TrustedReleaseKey>,
+    enabled: bool,
+}
+
+/// Device-level `iroh` QUIC P2P endpoint for direct DMs (`Shadow`/`Secret`/`SuperSecret`),
+/// direct P2P blob seeding, and voluntary P2P update chunk seeding (zero hardcoded n0 relays!).
 pub struct DaemonP2p {
     endpoint: Endpoint,
     hosted_blobs: Arc<RwLock<HostedBlobStore>>,
+    release_seeder: Arc<RwLock<Option<PeerReleaseSeeder>>>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -351,6 +375,7 @@ impl DaemonP2p {
             .map_err(|e| DaemonError::Network(format!("failed to bind daemon iroh: {e}")))?;
 
         let hosted_blobs = Arc::new(RwLock::new(HostedBlobStore::default()));
+        let release_seeder: Arc<RwLock<Option<PeerReleaseSeeder>>> = Arc::new(RwLock::new(None));
         let replay_cache: Arc<Mutex<HashMap<Hash32, i64>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let tracker = PeerConnTracker::new(MAX_DAEMON_CONNS_TOTAL, MAX_DAEMON_CONNS_PER_PEER);
@@ -358,10 +383,12 @@ impl DaemonP2p {
 
         let ep_clone = endpoint.clone();
         let blobs_clone = Arc::clone(&hosted_blobs);
+        let seeder_clone = Arc::clone(&release_seeder);
         let accept_task = tokio::spawn(async move {
             while let Some(incoming) = ep_clone.accept().await {
                 let tx_i = tx.clone();
                 let blobs_i = Arc::clone(&blobs_clone);
+                let seeder_i = Arc::clone(&seeder_clone);
                 let replay_i = Arc::clone(&replay_cache);
                 let tracker_i = tracker.clone();
                 tokio::spawn(async move {
@@ -382,6 +409,7 @@ impl DaemonP2p {
                         };
                         let tx_s = tx_i.clone();
                         let blobs_s = Arc::clone(&blobs_i);
+                        let seeder_s = Arc::clone(&seeder_i);
                         let replay_s = Arc::clone(&replay_i);
                         tokio::spawn(async move {
                             let _guard = stream_permit;
@@ -410,6 +438,7 @@ impl DaemonP2p {
                                 req,
                                 &tx_s,
                                 &blobs_s,
+                                &seeder_s,
                                 &replay_s,
                             )
                             .await;
@@ -428,6 +457,7 @@ impl DaemonP2p {
             Self {
                 endpoint,
                 hosted_blobs,
+                release_seeder,
                 accept_task,
             },
             rx,
@@ -436,6 +466,24 @@ impl DaemonP2p {
 
     pub fn endpoint_addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Configures voluntary P2P seeding of locally cached, Ed25519-verified Rune updates.
+    pub async fn configure_release_seeder(
+        &self,
+        cache: ReleaseCache,
+        trusted_keys: Vec<TrustedReleaseKey>,
+        enabled: bool,
+    ) {
+        *self.release_seeder.write().await = Some(PeerReleaseSeeder {
+            cache,
+            trusted_keys,
+            enabled,
+        });
     }
 
     /// Registers an encrypted blob locally for direct P2P serving (files exceeding node limits).
@@ -503,6 +551,7 @@ async fn handle_peer_request(
     req: PeerWireRequest,
     tx: &mpsc::Sender<IncomingP2pEvent>,
     hosted_blobs: &RwLock<HostedBlobStore>,
+    release_seeder: &RwLock<Option<PeerReleaseSeeder>>,
     replay_cache: &Mutex<HashMap<Hash32, i64>>,
 ) -> PeerWireResponse {
     let now = unix_now();
@@ -638,6 +687,37 @@ async fn handle_peer_request(
             Some(bytes) => PeerWireResponse::BlobData(bytes.clone()),
             None => PeerWireResponse::Error("blob not hosted on this peer".into()),
         },
+        PeerWireRequest::GetReleaseManifest => {
+            let guard = release_seeder.read().await;
+            let Some(seeder) = guard.as_ref().filter(|s| s.enabled) else {
+                return PeerWireResponse::ReleaseManifest(None);
+            };
+            match seeder.cache.load_manifest_bytes(&seeder.trusted_keys) {
+                Ok(bytes) => PeerWireResponse::ReleaseManifest(bytes),
+                Err(_) => PeerWireResponse::ReleaseManifest(None),
+            }
+        }
+        PeerWireRequest::FetchReleaseChunk {
+            blake3,
+            offset,
+            len,
+        } => {
+            let guard = release_seeder.read().await;
+            let Some(seeder) = guard.as_ref().filter(|s| s.enabled) else {
+                return PeerWireResponse::Error("P2P update seeding disabled on peer".into());
+            };
+            if !seeder.cache.has_artifact(&blake3) {
+                return PeerWireResponse::Error("release artifact not cached on peer".into());
+            }
+            match seeder.cache.read_chunk(&blake3, offset, len) {
+                Ok((total_size, data)) => PeerWireResponse::ReleaseChunk {
+                    total_size,
+                    offset,
+                    data,
+                },
+                Err(e) => PeerWireResponse::Error(e.to_string()),
+            }
+        }
     }
 }
 

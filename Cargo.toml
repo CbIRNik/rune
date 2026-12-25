@@ -3,13 +3,14 @@ resolver = "3"
 members = [
     "crates/rune-proto",
     "crates/rune-core",
+    "crates/rune-updater",
     "crates/rune-node",
     "crates/rune-daemon",
     "apps/desktop",
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/CbIRNik/rune"
@@ -18,6 +19,7 @@ authors = ["Rune Contributors"]
 [workspace.dependencies]
 rune-proto = { path = "crates/rune-proto" }
 rune-core = { path = "crates/rune-core" }
+rune-updater = { path = "crates/rune-updater" }
 
 # Serialization & Encoding
 serde = { version = "1.0", features = ["derive"] }

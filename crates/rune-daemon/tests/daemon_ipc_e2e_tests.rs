@@ -1220,3 +1220,301 @@ async fn private_node_dm_group_and_node_management_over_ipc() {
     bob_ipc.handle.abort();
     node_task.abort();
 }
+
+#[tokio::test]
+async fn hybrid_auto_update_node_mirror_fallback_and_direct_p2p_peer_seeding() {
+    use rune_updater::manifest::{
+        DEFAULT_CHUNK_SIZE, ReleaseManifest, TrustedReleaseKey, compute_artifact_metadata,
+        current_platform_artifact_keys, parse_signing_key_hex,
+    };
+
+    // 1. Ephemeral offline Ed25519 release signing keypair
+    let sk_hex = "77".repeat(32);
+    let sk = parse_signing_key_hex(&sk_hex).unwrap();
+    let vk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let trusted_key = TrustedReleaseKey::from_hex("test-release-key", &vk_hex).unwrap();
+
+    // 2. Create a 600 KiB multi-chunk (3 x 256 KiB) release artifact for the current OS/arch
+    let work_dir = TempDir::new().unwrap();
+    let payload: Vec<u8> = (0usize..(600 * 1024))
+        .map(|i: usize| ((i.wrapping_mul(31).wrapping_add(17)) % 251) as u8)
+        .collect();
+    let artifact_file = work_dir.path().join("Rune-9.9.0-test.bin");
+    std::fs::write(&artifact_file, &payload).unwrap();
+
+    let platform_key = current_platform_artifact_keys()[0].to_string();
+    // Point the HTTPS URL to an unreachable local port so hybrid mode MUST fall back to P2P!
+    let art_meta = compute_artifact_metadata(
+        &artifact_file,
+        "http://127.0.0.1:1/unreachable-github-cdn/Rune-9.9.0-test.bin".into(),
+        DEFAULT_CHUNK_SIZE,
+    )
+    .unwrap();
+    assert_eq!(art_meta.chunk_hashes.len(), 3);
+
+    let mut artifacts = std::collections::BTreeMap::new();
+    artifacts.insert(platform_key.clone(), art_meta.clone());
+    let mut manifest = ReleaseManifest {
+        version: "9.9.0".into(),
+        min_protocol_version: 1,
+        published_at: "2026-12-25T21:00:00Z".into(),
+        changelog: "Hybrid GitHub + P2P auto-update E2E verification".into(),
+        artifacts,
+        signing_key_id: None,
+        signature_ed25519: String::new(),
+    };
+    manifest
+        .sign(&sk, Some(trusted_key.key_id.clone()))
+        .unwrap();
+
+    // 3. Start a `rune-node` with `mirror_releases = true` and seed the signed manifest + artifact!
+    let node_dir = TempDir::new().unwrap();
+    let mut node_cfg = NodeConfig::public_preset(node_dir.path().to_path_buf(), None);
+    node_cfg.node.mirror_releases = true;
+    let node_kp = NodeKeyPair::load_or_generate(&node_cfg.key_path()).unwrap();
+    let node_id = node_kp.node_id();
+    let node_storage = NodeStorage::open(&node_cfg.db_path(), &node_cfg.blobs_dir())
+        .await
+        .unwrap();
+    let node_svc = NodeService::new(node_cfg, node_kp, node_storage)
+        .with_trusted_release_keys(vec![trusted_key.clone()]);
+    node_svc.put_release_manifest(manifest.clone()).unwrap();
+    node_svc
+        .put_release_artifact(&art_meta.blake3, &payload)
+        .unwrap();
+    let node_app = build_node_router(node_svc);
+    let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_addr = node_listener.local_addr().unwrap();
+    let node_task = tokio::spawn(async move {
+        let _ = axum::serve(node_listener, node_app).await;
+    });
+    let node_ep = NodeEndpoint {
+        node_id,
+        relay_url: None,
+        api_url: Some(format!("http://{node_addr}")),
+        direct_addrs: vec![],
+    };
+
+    // 4. Spawn Alice & Bob daemons with isolated update caches + trusted test key
+    let spawn_custom_ipc = |dir: &TempDir, name: &str, trusted: TrustedReleaseKey| {
+        let sub = dir.path().join(name);
+        let cache_dir = sub.join("updates-cache");
+        async move {
+            std::fs::create_dir_all(&sub).unwrap();
+            let db_path = sub.join("daemon.db");
+            let token_path = sub.join("ipc.token");
+            let storage = DaemonStorage::open(&db_path).await.unwrap();
+            let token = generate_and_save_ipc_token(&token_path).unwrap();
+            let mut raw_engine = DaemonEngine::new(
+                storage,
+                KdfParams::fast_for_tests(),
+                Some("127.0.0.1:0".parse().unwrap()),
+            );
+            raw_engine.updater_mut().set_cache_dir(cache_dir).unwrap();
+            raw_engine.updater_mut().set_trusted_keys(vec![trusted]);
+            raw_engine
+                .updater_mut()
+                .set_current_version("0.1.1".into());
+            let engine = Arc::new(Mutex::new(raw_engine));
+            let (listener, addr) = bind_loopback_tcp(0).await.unwrap();
+            let cfg = IpcConfig::default_for_port(addr.port(), vec![]);
+            let app = build_ipc_router(IpcState::new(engine, token.clone(), cfg));
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            LiveIpcDaemon {
+                addr,
+                token: token.to_string(),
+                token_path,
+                handle,
+            }
+        }
+    };
+
+    let daemons_dir = TempDir::new().unwrap();
+    let alice_ipc = spawn_custom_ipc(&daemons_dir, "alice-upd", trusted_key.clone()).await;
+    let bob_ipc = spawn_custom_ipc(&daemons_dir, "bob-upd", trusted_key.clone()).await;
+
+    let mut alice_ws =
+        connect_ws(alice_ipc.addr, &alice_ipc.token, Some("http://localhost:5173")).await;
+    let mut bob_ws =
+        connect_ws(bob_ipc.addr, &bob_ipc.token, Some("http://127.0.0.1:5173")).await;
+
+    for (ws, name) in [(&mut alice_ws, "alice-upd"), (&mut bob_ws, "bob-upd")] {
+        send_cmd(
+            ws,
+            &ClientCommand::Handshake {
+                client_name: name.into(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| {
+            matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+        })
+        .await;
+    }
+
+    // Create accounts so both bind live `iroh` P2P endpoints
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Alice Seeder".into(),
+            local_password: "alice-upd-pass".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let alice_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Bob P2P".into(),
+            local_password: "bob-upd-pass".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let _bob_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    // 5. Alice connects to the `mirror_releases = true` rune-node and uses `hybrid_github_first`
+    //    with an unreachable custom GitHub URL -> must discover & download via `node_mirror_p2p` fallback!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::UpdateUpdateSettings {
+            mode: "hybrid_github_first".into(),
+            auto_check: true,
+            seed_updates_p2p: true,
+            custom_manifest_url: Some("http://127.0.0.1:1/unreachable/latest.json".into()),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::UpdateSettings { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(&mut alice_ws, &ClientCommand::CheckForUpdates).await;
+    let (a_ver, a_avail, a_ch) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::UpdateStatus {
+            latest_version,
+            update_available,
+            source_channel,
+            ..
+        } => Some((latest_version, update_available, source_channel)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(a_ver.as_deref(), Some("9.9.0"));
+    assert!(a_avail);
+    assert_eq!(a_ch.as_deref(), Some("node_mirror_p2p"));
+
+    send_cmd(&mut alice_ws, &ClientCommand::DownloadUpdate).await;
+    let (a_dl, a_dl_ch, a_staged) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::UpdateStatus {
+            downloaded,
+            source_channel,
+            staged_path,
+            ..
+        } if downloaded => Some((downloaded, source_channel, staged_path)),
+        _ => None,
+    })
+    .await;
+    assert!(a_dl);
+    assert_eq!(a_dl_ch.as_deref(), Some("node_mirror_p2p"));
+    assert_eq!(std::fs::read(a_staged.unwrap()).unwrap(), payload);
+
+    // 6. Now Bob has ZERO nodes connected and sets `p2p_only` mode!
+    //    Bob registers ONLY Alice's direct `iroh` P2P address and downloads v9.9.0 directly from Alice!
+    send_cmd(&mut alice_ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let alice_p2p_json = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => s.p2p_addr_json,
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::RegisterPeerAddr {
+            peer: alice_id,
+            endpoint_addr_json: alice_p2p_json,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::UpdateUpdateSettings {
+            mode: "p2p_only".into(),
+            auto_check: true,
+            seed_updates_p2p: true,
+            custom_manifest_url: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::UpdateSettings { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(&mut bob_ws, &ClientCommand::CheckForUpdates).await;
+    let (b_ver, b_avail, b_ch) = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::UpdateStatus {
+            latest_version,
+            update_available,
+            source_channel,
+            ..
+        } => Some((latest_version, update_available, source_channel)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(b_ver.as_deref(), Some("9.9.0"));
+    assert!(b_avail);
+    assert_eq!(b_ch.as_deref(), Some("peer_p2p"));
+
+    send_cmd(&mut bob_ws, &ClientCommand::DownloadUpdate).await;
+    let (b_dl, b_dl_ch, b_staged) = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::UpdateStatus {
+            downloaded,
+            source_channel,
+            staged_path,
+            ..
+        } if downloaded => Some((downloaded, source_channel, staged_path)),
+        _ => None,
+    })
+    .await;
+    assert!(b_dl);
+    assert_eq!(b_dl_ch.as_deref(), Some("peer_p2p"));
+    assert_eq!(std::fs::read(b_staged.unwrap()).unwrap(), payload);
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    node_task.abort();
+}

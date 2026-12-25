@@ -5216,7 +5216,7 @@ dependencies = [
 
 [[package]]
 name = "rune-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "async-trait",
@@ -5240,7 +5240,7 @@ dependencies = [
 
 [[package]]
 name = "rune-daemon"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -5256,6 +5256,7 @@ dependencies = [
  "rune-core",
  "rune-node",
  "rune-proto",
+ "rune-updater",
  "serde",
  "serde_json",
  "sqlx",
@@ -5272,7 +5273,7 @@ dependencies = [
 
 [[package]]
 name = "rune-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "clap",
@@ -5281,6 +5282,7 @@ dependencies = [
  "rune-daemon",
  "rune-node",
  "rune-proto",
+ "rune-updater",
  "serde",
  "serde_json",
  "tao",
@@ -5292,7 +5294,7 @@ dependencies = [
 
 [[package]]
 name = "rune-node"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5306,6 +5308,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rune-core",
  "rune-proto",
+ "rune-updater",
  "serde",
  "serde_json",
  "sqlx",
@@ -5323,7 +5326,7 @@ dependencies = [
 
 [[package]]
 name = "rune-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -5335,6 +5338,24 @@ dependencies = [
  "thiserror 2.0.24",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "rune-updater"
+version = "0.1.2"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
