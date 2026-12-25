@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { PairedDevice, PresenceStatus, STATUS_LABEL } from '../types/rune';
-import { CarvedRuneSlot, getRuneById } from './CarvedRunes';
+import { useI18n } from '../i18n';
+import { PairedDevice, PresenceStatus } from '../types/rune';
+import { CarvedRuneSlot } from './CarvedRunes';
 import { AvatarMark } from './RuneEmblem';
 
 const MAX_DEVICE_SLOTS = 5;
@@ -10,7 +11,6 @@ interface ProfileCardProps {
   title: string;
   bio: string;
   status: PresenceStatus;
-  /** Paired devices of this identity — each device occupies a carved stone rune socket. */
   devices: PairedDevice[];
   selectedSlotIndex?: number | null;
   forgedSlotIndex?: number | null;
@@ -19,10 +19,6 @@ interface ProfileCardProps {
   footerAction?: React.ReactNode;
 }
 
-/**
- * Obsidian Profile Card featuring 5 recessed basalt sockets displaying
- * the user's paired Device Runes (DeviceCertificates).
- */
 export const ProfileCard: React.FC<ProfileCardProps> = ({
   displayName,
   title,
@@ -35,6 +31,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
   onSelectSlot,
   footerAction,
 }) => {
+  const { t, statusLabel, runeName } = useI18n();
   const [hoveredSlot, setHoveredSlot] = useState<number | null>(null);
 
   const slots: Array<PairedDevice | null> = Array.from(
@@ -44,12 +41,10 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
 
   const inspectedIndex = hoveredSlot ?? selectedSlotIndex ?? 0;
   const inspectedDevice = slots[inspectedIndex] ?? null;
-  const inspectedRune = inspectedDevice ? getRuneById(inspectedDevice.runeId) : null;
   const primaryRuneId = devices[0]?.runeId;
 
   return (
     <div className="rune-profile-card">
-      {/* Subtle carved obsidian & glacial-gold banner */}
       <div className="profile-card-banner">
         <svg
           className="profile-card-filigree"
@@ -96,7 +91,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
           <div className="profile-card-meta">
             <span className="profile-card-title">{title}</span>
             <span className="profile-card-dot">·</span>
-            <span className="profile-card-status-text">{STATUS_LABEL[status]}</span>
+            <span className="profile-card-status-text">{statusLabel[status]}</span>
           </div>
         </div>
 
@@ -105,7 +100,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
         {/* Recessed Obsidian Altar — 5 Paired Device Rune Sockets */}
         <div className="rune-altar">
           <div className="rune-altar-head">
-            <span>Руны устройств</span>
+            <span>{t('deviceRunesTitle')}</span>
             <span className="rune-altar-count">
               {Math.min(devices.length, MAX_DEVICE_SLOTS)} / {MAX_DEVICE_SLOTS}
             </span>
@@ -128,18 +123,21 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
                   onClick={() => onSelectSlot?.(idx)}
                 />
                 <span className="rune-slot-tag">
-                  {idx === 0 ? 'Основное' : dev ? `Устр. ${idx + 1}` : 'Свободно'}
+                  {idx === 0
+                    ? t('slotPrimary')
+                    : dev
+                      ? `${t('slotDevicePrefix')} ${idx + 1}`
+                      : t('slotFree')}
                 </span>
               </div>
             ))}
           </div>
 
-          {/* Live Paired Device Info Strip */}
           <div className="rune-altar-lore">
-            {inspectedDevice && inspectedRune ? (
+            {inspectedDevice ? (
               <>
                 <span className="rune-lore-name">
-                  {inspectedDevice.label} · {inspectedRune.name}
+                  {inspectedDevice.label} · {runeName(inspectedDevice.runeId)}
                 </span>
                 <span className="rune-lore-desc">
                   {inspectedDevice.lastSeen}
@@ -148,11 +146,9 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
               </>
             ) : (
               <>
-                <span className="rune-lore-name">Свободный слот устройства</span>
+                <span className="rune-lore-name">{t('freeDeviceSlotTitle')}</span>
                 <span className="rune-lore-desc">
-                  {interactiveSlots
-                    ? 'Подключите новое устройство в разделе «Устройства» — его руна появится здесь'
-                    : 'Устройство не привязано'}
+                  {interactiveSlots ? t('freeDeviceSlotHintOwn') : t('freeDeviceSlotHintPeer')}
                 </span>
               </>
             )}

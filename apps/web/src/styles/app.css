@@ -3278,3 +3278,44 @@
   border-left: 2px solid var(--gold-border);
   background: rgba(255, 255, 255, 0.015);
 }
+
+/* RU / EN Language Switcher Pills (LockScreen & Settings) */
+.lock-lang-switch {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.lang-segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.lang-pill-btn {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 9999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.lang-pill-btn:hover {
+  color: var(--text-strong);
+}
+
+.lang-pill-btn.active {
+  background: var(--gold-soft);
+  color: var(--gold-hover);
+}

@@ -14,21 +14,17 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import {
   ChannelKind,
   Contact,
   Guild,
   LargeFileStrategyChoice,
   NodeDescriptor,
-  PRIVACY_META,
   PrivacyLevel,
 } from '../types/rune';
 import { PrivacyIcon } from './PrivacyIcon';
 import { AvatarMark, RunicQrSvg } from './RuneEmblem';
-
-/* ==========================================================================
-   1. Create Channel Modal
-   ========================================================================== */
 
 interface CreateChannelModalProps {
   guildName: string;
@@ -45,6 +41,7 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
   onClose,
   onCreateChannel,
 }) => {
+  const { t, privacyMeta } = useI18n();
   const [name, setName] = useState('');
   const [kind, setKind] = useState<ChannelKind>(initialKind);
   const [privacyType, setPrivacyType] = useState<PrivacyLevel>('common');
@@ -66,12 +63,12 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h2 className="modal-title">Новый канал</h2>
+            <h2 className="modal-title">{t('newChannelTitle')}</h2>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-              Гильдия «{guildName}»
+              {t('guildPrefix')} «{guildName}»
             </div>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
             <X size={16} />
           </button>
         </div>
@@ -79,7 +76,7 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div>
             <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-              Тип канала
+              {t('channelKindLabel')}
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
               <button
@@ -94,9 +91,9 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
                 <Hash size={15} color={kind === 'text' ? 'var(--gold-hover)' : 'var(--text-muted)'} />
                 <div>
                   <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
-                    Текстовый
+                    {t('kindText')}
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Сообщения и файлы</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{t('kindTextDesc')}</div>
                 </div>
               </button>
 
@@ -115,9 +112,9 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
                 />
                 <div>
                   <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
-                    Голосовой
+                    {t('kindVoice')}
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Шифрованный звук</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{t('kindVoiceDesc')}</div>
                 </div>
               </button>
             </div>
@@ -125,13 +122,13 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
 
           <div>
             <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
-              Название
+              {t('nameLabel')}
             </div>
             <input
               className="field-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder={kind === 'text' ? 'например, релизы' : 'например, Созвон команды'}
+              placeholder={kind === 'text' ? t('channelTextPlaceholder') : t('channelVoicePlaceholder')}
               autoFocus
             />
           </div>
@@ -139,11 +136,11 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
           {kind === 'text' && (
             <div>
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-                Уровень приватности канала
+                {t('channelPrivacyLabel')}
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 7 }}>
                 {CHANNEL_PRIVACY_LEVELS.map((lvl) => {
-                  const meta = PRIVACY_META[lvl];
+                  const meta = privacyMeta[lvl];
                   const active = privacyType === lvl;
                   return (
                     <button
@@ -170,10 +167,10 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
             <button type="button" className="btn-ghost" onClick={onClose}>
-              Отмена
+              {t('cancel')}
             </button>
             <button type="submit" className="btn-primary" disabled={!name.trim()}>
-              Создать канал
+              {t('createChannelBtn')}
             </button>
           </div>
         </form>
@@ -181,10 +178,6 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
     </div>
   );
 };
-
-/* ==========================================================================
-   2. Guild Management Modal (Invite Crystal QR + Knock Requests + Node Failover)
-   ========================================================================== */
 
 interface GuildInviteModalProps {
   guild: Guild;
@@ -211,6 +204,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
   onMigrateGuildNode,
   onNotify,
 }) => {
+  const { t, policyLabel } = useI18n();
   const [tab, setTab] = useState<'invite' | 'knocks' | 'nodes'>('invite');
   const [copied, setCopied] = useState(false);
   const [invitedIds, setInvitedIds] = useState<string[]>([]);
@@ -223,7 +217,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
   const handleCopy = () => {
     navigator.clipboard?.writeText(inviteLink).catch(() => {});
     setCopied(true);
-    onNotify('Руна приглашения в гильдию скопирована');
+    onNotify(t('toastGuildInviteCopied'));
     window.setTimeout(() => setCopied(false), 1600);
   };
 
@@ -232,12 +226,15 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
       <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h2 className="modal-title">Гильдия «{guild.name}»</h2>
+            <h2 className="modal-title">
+              {t('guildPrefix')} «{guild.name}»
+            </h2>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-              Доступ: {guild.joinPolicy} · Узел: {guild.primaryNode}
+              {t('accessPrefix')} {policyLabel(guild.joinPolicy)} · {t('nodePrefix')}{' '}
+              {guild.primaryNode}
             </div>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
             <X size={16} />
           </button>
         </div>
@@ -248,21 +245,22 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
             className={`modal-tab ${tab === 'invite' ? 'active' : ''}`}
             onClick={() => setTab('invite')}
           >
-            Приглашение
+            {t('tabInvite')}
           </button>
           <button
             type="button"
             className={`modal-tab ${tab === 'knocks' ? 'active' : ''}`}
             onClick={() => setTab('knocks')}
           >
-            Заявки{knocks.length > 0 ? ` (${knocks.length})` : ''}
+            {t('tabKnocks')}
+            {knocks.length > 0 ? ` (${knocks.length})` : ''}
           </button>
           <button
             type="button"
             className={`modal-tab ${tab === 'nodes' ? 'active' : ''}`}
             onClick={() => setTab('nodes')}
           >
-            Узлы и переезд
+            {t('tabNodesMigration')}
           </button>
         </div>
 
@@ -279,7 +277,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                   onClick={handleCopy}
                 >
                   {copied ? <Check size={13} /> : <Copy size={13} />}
-                  <span>{copied ? 'Скопировано' : 'Копировать'}</span>
+                  <span>{copied ? t('copied') : t('copy')}</span>
                 </button>
               </div>
             </div>
@@ -287,7 +285,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
             {invitableContacts.length > 0 && (
               <div style={{ marginTop: 14 }}>
                 <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-                  Пригласить друзей напрямую
+                  {t('inviteFriendsDirect')}
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {invitableContacts.map((contact) => {
@@ -321,12 +319,12 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                           {sent ? (
                             <>
                               <Check size={12.5} />
-                              <span>Отправлено</span>
+                              <span>{t('sentBtn')}</span>
                             </>
                           ) : (
                             <>
                               <UserPlus size={12.5} />
-                              <span>Пригласить</span>
+                              <span>{t('inviteBtn')}</span>
                             </>
                           )}
                         </button>
@@ -343,7 +341,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
           <div className="modal-tab-body" key="knocks">
             {knocks.length === 0 ? (
               <div style={{ padding: '32px 0', textAlign: 'center', fontSize: 13, color: 'var(--text-muted)' }}>
-                Входящих заявок на вступление сейчас нет
+                {t('noKnocks')}
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -364,7 +362,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                             {k.applicantName}
                           </div>
                           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                            Подана в {k.createdAt}
+                            {t('submittedAt')} {k.createdAt}
                           </div>
                         </div>
                       </div>
@@ -377,7 +375,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                           onClick={() => onRejectKnock(k.id)}
                         >
                           <UserX size={13} />
-                          <span>Отклонить</span>
+                          <span>{t('rejectBtn')}</span>
                         </button>
                         <button
                           type="button"
@@ -386,7 +384,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                           onClick={() => onApproveKnock(k.id)}
                         >
                           <UserCheck size={13} />
-                          <span>Принять</span>
+                          <span>{t('approveBtn')}</span>
                         </button>
                       </div>
                     </div>
@@ -405,11 +403,10 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
             <div className="setting-row" style={{ paddingTop: 0 }}>
               <div>
                 <div style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
-                  Автоматический переезд при падении узла
+                  {t('autoFailoverTitle')}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  Если основной узел недоступен, гильдия переключится на резервное зеркало и
-                  восстановит ленту из локальных кэшей участников
+                  {t('autoFailoverDesc')}
                 </div>
               </div>
               <button
@@ -418,13 +415,13 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                 style={{ height: 30, fontSize: 12 }}
                 onClick={onToggleAutoFailover}
               >
-                {guild.autoFailover ? 'Включено' : 'Выключено'}
+                {guild.autoFailover ? t('enabled') : t('disabled')}
               </button>
             </div>
 
             <div style={{ marginTop: 12 }}>
               <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
-                Перенести гильдию на другой узел вручную
+                {t('migrateManualHeading')}
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                 {nodes.map((node) => {
@@ -448,12 +445,15 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                           </span>
                         </div>
                         <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                          {node.pingMs} мс · до {node.maxBlobMb} МБ · доступность {node.uptime}
+                          {node.pingMs} {t('msUnit')} · {t('upToWord')} {node.maxBlobMb}{' '}
+                          {t('mbUnit')} · {t('uptimeWord')} {node.uptime}
                         </div>
                       </div>
 
                       {isCurrent ? (
-                        <span style={{ fontSize: 12, color: 'var(--gold-hover)' }}>Основной</span>
+                        <span style={{ fontSize: 12, color: 'var(--gold-hover)' }}>
+                          {t('primaryNodeBadge')}
+                        </span>
                       ) : (
                         <button
                           type="button"
@@ -462,7 +462,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                           onClick={() => onMigrateGuildNode(host)}
                         >
                           <ArrowRightLeft size={12} />
-                          <span>Переехать сюда</span>
+                          <span>{t('migrateHereBtn')}</span>
                         </button>
                       )}
                     </div>
@@ -476,10 +476,6 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
     </div>
   );
 };
-
-/* ==========================================================================
-   3. Large File Strategy Modal
-   ========================================================================== */
 
 interface LargeFileModalProps {
   filename: string;
@@ -500,6 +496,7 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
   onClose,
   onConfirm,
 }) => {
+  const { t } = useI18n();
   const eligibleNodes = nodes.filter((n) => n.maxBlobMb >= sizeMb);
   const [strategy, setStrategy] = useState<LargeFileStrategyChoice>('p2p_only');
   const [manualNodeId, setManualNodeId] = useState<string>(eligibleNodes[0]?.id ?? '');
@@ -510,8 +507,8 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h2 className="modal-title">Тяжёлый файл</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
+          <h2 className="modal-title">{t('largeFileTitle')}</h2>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
             <X size={16} />
           </button>
         </div>
@@ -523,13 +520,13 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
           <div style={{ minWidth: 0, flex: 1 }}>
             <div className="file-name">{filename}</div>
             <div className="file-size">
-              {sizeLabel} · лимит текущего узла {nodeLimitMb} МБ
+              {sizeLabel} · {t('nodeLimitText')} {nodeLimitMb} {t('mbUnit')}
             </div>
           </div>
         </div>
 
         <p style={{ margin: '12px 0 14px', fontSize: 12.5, color: 'var(--text-muted)' }}>
-          Файл превышает порог хранения текущего узла. Выберите способ зашифрованной доставки:
+          {t('largeFileLead')}
         </p>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -547,10 +544,10 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
             </span>
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                Напрямую между устройствами (без узла)
+                {t('stratP2pTitle')}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
-                0 байт на сервере · прямая передача с докачкой
+                {t('stratP2pDesc')}
               </div>
             </div>
           </button>
@@ -569,10 +566,10 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
             </span>
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                Автовыбор узла с запасом места
+                {t('stratAutoTitle')}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
-                В истории сохранится зашифрованная ссылка на файл
+                {t('stratAutoDesc')}
               </div>
             </div>
           </button>
@@ -593,12 +590,12 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
             </span>
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                Выбрать доверенный узел вручную
+                {t('stratManualTitle')}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
                 {eligibleNodes.length > 0
-                  ? `Подходит узлов: ${eligibleNodes.length}`
-                  : 'Нет известных узлов с достаточным лимитом'}
+                  ? `${t('stratManualCount')} ${eligibleNodes.length}`
+                  : t('stratManualNone')}
               </div>
             </div>
           </button>
@@ -627,7 +624,7 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
                     </span>
                   </span>
                   <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--gold-hover)' }}>
-                    до {node.maxBlobMb} МБ
+                    {t('upToWord')} {node.maxBlobMb} {t('mbUnit')}
                   </span>
                 </button>
               );
@@ -637,7 +634,7 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
 
         <div style={{ marginTop: 20, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
           <button type="button" className="btn-ghost" onClick={onClose}>
-            Отмена
+            {t('cancel')}
           </button>
           <button
             type="button"
@@ -645,7 +642,7 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
             disabled={strategy === 'manual_node' && !selectedNode}
             onClick={() => onConfirm(strategy, selectedNode)}
           >
-            Отправить файл
+            {t('sendFileBtn')}
           </button>
         </div>
       </div>

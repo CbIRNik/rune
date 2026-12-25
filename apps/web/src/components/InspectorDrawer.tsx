@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Crown, LogOut, Shield, UserMinus, UserPlus } from 'lucide-react';
+import { useI18n } from '../i18n';
 import {
   Contact,
   GROUP_PERM,
@@ -23,19 +24,6 @@ interface InspectorDrawerProps {
   onLeaveGroup: (groupId: string) => void;
 }
 
-const GROUP_PERM_ITEMS = [
-  { bit: GROUP_PERM.INVITE, label: 'Приглашать' },
-  { bit: GROUP_PERM.KICK, label: 'Исключать' },
-  { bit: GROUP_PERM.EDIT_META, label: 'Менять название' },
-  { bit: GROUP_PERM.DELETE_ANY, label: 'Удалять любые' },
-  { bit: GROUP_PERM.DOWNGRADE_PRIVACY, label: 'Понижать приватность' },
-];
-
-/**
- * Smoothly collapsible Right Drawer:
- * - In Guild mode: members grouped by role (clicking opens paired-device ProfileCard).
- * - In Group DM mode: members + 1-click GroupPermissions controls + invite / kick / leave.
- */
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   mode,
   guild,
@@ -49,8 +37,17 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onKickFromGroup,
   onLeaveGroup,
 }) => {
+  const { t } = useI18n();
   const [expandedMemberId, setExpandedMemberId] = useState<string | null>(null);
   const [showInvitePicker, setShowInvitePicker] = useState(false);
+
+  const groupPermItems = [
+    { bit: GROUP_PERM.INVITE, label: t('permInvite') },
+    { bit: GROUP_PERM.KICK, label: t('permKick') },
+    { bit: GROUP_PERM.EDIT_META, label: t('permEditMeta') },
+    { bit: GROUP_PERM.DELETE_ANY, label: t('permDeleteAny') },
+    { bit: GROUP_PERM.DOWNGRADE_PRIVACY, label: t('permDowngrade') },
+  ];
 
   if (mode === 'group' && groupChat) {
     const isOwner = groupChat.ownerId === 'me';
@@ -65,7 +62,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         <div className="members-drawer-inner">
           <div className="members-head" style={{ justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span>Участники</span>
+              <span>{t('membersHeading')}</span>
               <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-faint)' }}>
                 {groupChat.members.length}
               </span>
@@ -76,7 +73,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 className="icon-btn"
                 style={{ width: 24, height: 24 }}
                 onClick={() => setShowInvitePicker((v) => !v)}
-                title="Добавить участника в группу"
+                title={t('addGroupMemberTitle')}
               >
                 <UserPlus size={13.5} />
               </button>
@@ -87,7 +84,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             {showInvitePicker && invitable.length > 0 && (
               <div className="group-invite-box">
                 <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
-                  Добавить в 1 клик
+                  {t('addOneClick')}
                 </div>
                 {invitable.map((c) => (
                   <button
@@ -121,11 +118,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         setExpandedMemberId((curr) => (curr === member.id ? null : member.id));
                       }
                     }}
-                    title={
-                      isOwner && !member.isOwner
-                        ? 'Нажмите, чтобы настроить права участника'
-                        : member.displayName
-                    }
+                    title={isOwner && !member.isOwner ? t('memberPermsTitle') : member.displayName}
                   >
                     {isSelf ? (
                       <span style={{ width: 7, flexShrink: 0 }} />
@@ -148,10 +141,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   {isExpanded && (
                     <div className="group-perms-box">
                       <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 6 }}>
-                        Права участника
+                        {t('memberPermsHeading')}
                       </div>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        {GROUP_PERM_ITEMS.map((item) => {
+                        {groupPermItems.map((item) => {
                           const has = Boolean(member.permissions & item.bit);
                           return (
                             <label key={item.bit} className="checkbox-row" style={{ fontSize: 11.5 }}>
@@ -178,7 +171,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                           }}
                         >
                           <UserMinus size={12} />
-                          <span>Исключить из группы</span>
+                          <span>{t('kickFromGroup')}</span>
                         </button>
                       )}
                     </div>
@@ -196,7 +189,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               onClick={() => onLeaveGroup(groupChat.id)}
             >
               <LogOut size={12.5} />
-              <span>Покинуть группу</span>
+              <span>{t('leaveGroup')}</span>
             </button>
           </div>
         </div>
@@ -208,7 +201,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     <aside className={`members-drawer-shell ${open ? '' : 'collapsed'}`} aria-hidden={!open}>
       <div className="members-drawer-inner">
         <div className="members-head">
-          <span>Участники</span>
+          <span>{t('membersHeading')}</span>
           <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-faint)' }}>
             {guild.members.length}
           </span>
@@ -231,7 +224,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       className={`member-row ${member.status === 'offline' ? 'offline' : ''}`}
                       key={member.id}
                       onClick={() => onSelectMember(member)}
-                      title={`Карточка профиля: ${member.displayName}`}
+                      title={`${t('profileCardTitlePrefix')} ${member.displayName}`}
                     >
                       {isSelf ? (
                         <span style={{ width: 7, flexShrink: 0 }} />
@@ -244,7 +237,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         size={26}
                       />
                       <span className="member-name">{member.displayName}</span>
-                      {isSelf && <span className="member-you-tag">ВЫ</span>}
+                      {isSelf && <span className="member-you-tag">{t('you')}</span>}
                     </button>
                   );
                 })}

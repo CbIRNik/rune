@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Link2, Plus, Search, X } from 'lucide-react';
-import { Contact, PRIVACY_META, PrivacyLevel, STATUS_LABEL } from '../types/rune';
+import { useI18n } from '../i18n';
+import { Contact, PrivacyLevel } from '../types/rune';
 import { PrivacyIcon } from './PrivacyIcon';
 import { AvatarMark } from './RuneEmblem';
 
@@ -21,6 +22,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   onCreateChat,
   onImportContactRune,
 }) => {
+  const { t, privacyMeta, statusLabel } = useI18n();
   const availableContacts = useMemo(() => contacts.filter((c) => !c.blocked), [contacts]);
   const [selectedContactId, setSelectedContactId] = useState(
     initialPeerId ?? availableContacts[0]?.id ?? '',
@@ -64,8 +66,8 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h2 className="modal-title">Новый личный чат</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
+          <h2 className="modal-title">{t('newDmModalTitle')}</h2>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
             <X size={16} />
           </button>
         </div>
@@ -79,7 +81,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
           }}
         >
           <div className="nav-section-title" style={{ paddingLeft: 2, paddingBottom: 0 }}>
-            Собеседник
+            {t('peerHeading')}
           </div>
           <button
             type="button"
@@ -87,7 +89,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             onClick={() => setShowImportRune((v) => !v)}
           >
             <Link2 size={12} />
-            <span>{showImportRune ? 'Скрыть' : 'Добавить по руне'}</span>
+            <span>{showImportRune ? t('hideBtn') : t('addByRuneBtn')}</span>
           </button>
         </div>
 
@@ -101,7 +103,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
               style={{ height: 34, fontSize: 12.5 }}
               value={runeLinkInput}
               onChange={(e) => setRuneLinkInput(e.target.value)}
-              placeholder="rune://user/... или имя#тег"
+              placeholder={t('addByRunePlaceholder')}
               autoFocus
             />
             <button
@@ -111,24 +113,23 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
               disabled={!runeLinkInput.trim()}
             >
               <Plus size={13} />
-              <span>Добавить</span>
+              <span>{t('add')}</span>
             </button>
           </form>
         )}
 
-        {/* Vertical scrollable list of contacts (per comment #7: "списком надо") */}
         {availableContacts.length > 4 && (
           <div className="sidebar-search" style={{ marginBottom: 8 }}>
             <Search size={13} />
             <input
               value={contactSearch}
               onChange={(e) => setContactSearch(e.target.value)}
-              placeholder="Найти друга..."
+              placeholder={t('findFriendPlaceholder')}
             />
           </div>
         )}
 
-        <div className="contact-vertical-list" role="listbox" aria-label="Список собеседников">
+        <div className="contact-vertical-list" role="listbox" aria-label={t('peerHeading')}>
           {filteredContacts.map((contact) => {
             const active = contact.id === selectedContact?.id;
             const display = contact.petname || contact.displayName;
@@ -151,7 +152,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="contact-list-name">{display}</div>
-                  <div className="contact-list-sub">{STATUS_LABEL[contact.status]}</div>
+                  <div className="contact-list-sub">{statusLabel[contact.status]}</div>
                 </div>
                 {active && <Check size={14} color="var(--gold-hover)" />}
               </button>
@@ -159,31 +160,31 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
           })}
           {filteredContacts.length === 0 && (
             <div style={{ padding: '14px', textAlign: 'center', fontSize: 12, color: 'var(--text-faint)' }}>
-              Никого не найдено
+              {t('nobodyFound')}
             </div>
           )}
         </div>
 
         <div style={{ marginTop: 14 }}>
           <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
-            Название ветки чата (необязательно)
+            {t('chatBranchLabel')}
           </div>
           <input
             className="field-input"
             style={{ height: 34, fontSize: 13 }}
             value={chatTitle}
             onChange={(e) => setChatTitle(e.target.value)}
-            placeholder="Например, Рабочие ключи"
+            placeholder={t('chatBranchPlaceholder')}
           />
         </div>
 
         <div className="nav-section-title" style={{ paddingLeft: 2, marginTop: 14, marginBottom: 8 }}>
-          Уровень приватности чата
+          {t('chatPrivacyHeading')}
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
           {LEVELS.map((level) => {
-            const meta = PRIVACY_META[level];
+            const meta = privacyMeta[level];
             const selected = chatType === level;
             const disabledOfflineSuper =
               level === 'super_secret' && selectedContact?.status === 'offline';
@@ -219,9 +220,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                     {meta.title}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
-                    {disabledOfflineSuper
-                      ? 'Собеседник не в сети — эфемерный чат заработает при выходе в сеть'
-                      : meta.shortDesc}
+                    {disabledOfflineSuper ? t('offlineSuperDesc') : meta.shortDesc}
                   </div>
                 </div>
               </button>
@@ -230,13 +229,12 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
         </div>
 
         <p style={{ margin: '10px 0 0', fontSize: 11.5, color: 'var(--text-muted)' }}>
-          Чат создаётся сразу в один клик в подсписке друга. Понизить уровень можно позже прямо из
-          поля ввода.
+          {t('newDmFooterHint')}
         </p>
 
         <div style={{ marginTop: 16, display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
           <button type="button" className="btn-ghost" onClick={onClose}>
-            Отмена
+            {t('cancel')}
           </button>
           <button
             type="button"
@@ -244,7 +242,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             disabled={!selectedContact}
             onClick={handleCreate}
           >
-            Создать чат
+            {t('createChatBtn')}
           </button>
         </div>
       </div>

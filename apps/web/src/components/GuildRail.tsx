@@ -1,5 +1,6 @@
 import React from 'react';
 import { Lock, Plus } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { Guild } from '../types/rune';
 import { GuildMark, RuneBrandMark } from './RuneEmblem';
 
@@ -14,10 +15,6 @@ interface GuildRailProps {
   onLockApp: () => void;
 }
 
-/**
- * Left Server Rail — circular servers & home rune, single Lock action at bottom
- * (Settings lives once in the user bar footer so there is zero duplication).
- */
 export const GuildRail: React.FC<GuildRailProps> = ({
   mode,
   guilds,
@@ -28,8 +25,10 @@ export const GuildRail: React.FC<GuildRailProps> = ({
   onOpenAddServer,
   onLockApp,
 }) => {
+  const { t } = useI18n();
+
   return (
-    <nav className="guild-rail" aria-label="Серверы">
+    <nav className="guild-rail" aria-label={t('serversAria')}>
       <div className="rail-slot">
         {mode !== 'guild' && <span className="rail-bar" />}
         {mode === 'guild' && dmUnreadTotal > 0 && <span className="rail-dot" />}
@@ -37,7 +36,7 @@ export const GuildRail: React.FC<GuildRailProps> = ({
           type="button"
           className={`rail-circle-btn ${mode !== 'guild' ? 'active' : ''}`}
           onClick={onSelectDmMode}
-          title="Личные сообщения и группы"
+          title={t('dmAndGroupsTitle')}
         >
           <RuneBrandMark size={22} />
           {dmUnreadTotal > 0 && (
@@ -75,7 +74,7 @@ export const GuildRail: React.FC<GuildRailProps> = ({
             type="button"
             className="rail-circle-btn dashed"
             onClick={onOpenAddServer}
-            title="Создать или войти на сервер"
+            title={t('addServerTitle')}
           >
             <Plus size={17} />
           </button>
@@ -87,7 +86,7 @@ export const GuildRail: React.FC<GuildRailProps> = ({
           type="button"
           className="icon-btn"
           onClick={onLockApp}
-          title="Заблокировать экран"
+          title={t('lockAppTitle')}
         >
           <Lock size={15} />
         </button>

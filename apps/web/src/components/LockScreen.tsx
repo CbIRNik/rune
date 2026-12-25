@@ -17,6 +17,7 @@ import {
   DaemonConnectionStatus,
   DEFAULT_DAEMON_URL,
 } from '../api/daemonClient';
+import { useI18n } from '../i18n';
 import { LocalProfile } from '../types/rune';
 import { AvatarMark, RuneBrandMark } from './RuneEmblem';
 
@@ -60,9 +61,9 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   onConnectDaemon,
   onDisconnectDaemon,
 }) => {
+  const { locale, setLocale, t } = useI18n();
   const [view, setView] = useState<AuthView>('login');
 
-  // Login state
   const visibleProfiles = profiles.filter((p) => !p.isHidden);
   const [selectedId, setSelectedId] = useState<string>(
     visibleProfiles.find((p) => p.id === activeProfileId)?.id ?? visibleProfiles[0]?.id ?? '',
@@ -72,7 +73,6 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Create Account state
   const [newName, setNewName] = useState('');
   const [newPass, setNewPass] = useState('');
   const [newHidden, setNewHidden] = useState(false);
@@ -85,7 +85,6 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [seedSavedConfirmed, setSeedSavedConfirmed] = useState(false);
   const [copiedSeed, setCopiedSeed] = useState(false);
 
-  // Recover state
   const [recoverTab, setRecoverTab] = useState<'seed' | 'file' | 'qr'>('seed');
   const [recoverSeed, setRecoverSeed] = useState('');
   const [recoverVault, setRecoverVault] = useState('');
@@ -95,7 +94,6 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [recoverPass, setRecoverPass] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Daemon IPC connect state
   const [ipcUrl, setIpcUrl] = useState(daemonConfig.baseUrl || DEFAULT_DAEMON_URL);
   const [ipcToken, setIpcToken] = useState(daemonConfig.token);
   const [ipcError, setIpcError] = useState<string | null>(null);
@@ -110,7 +108,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       const targetId = hiddenMode ? null : (selected?.id ?? null);
       const res = await onUnlock(targetId, password);
       if (!res.ok) {
-        setAuthError(res.error ?? 'Неверный пароль устройства');
+        setAuthError(res.error ?? t('wrongPasswordErr'));
       } else {
         setPassword('');
       }
@@ -133,7 +131,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       });
       setCreatedSeed(created);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Не удалось создать аккаунт');
+      setAuthError(err instanceof Error ? err.message : t('createFailedErr'));
     } finally {
       setBusy(false);
     }
@@ -146,7 +144,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     try {
       const res = await onRecoverAccount({
         mode: recoverTab,
-        displayName: recoverName.trim() || 'Восстановленный профиль',
+        displayName: recoverName.trim() || (locale === 'en' ? 'Recovered Profile' : 'Восстановленный профиль'),
         password: recoverPass || 'local-device-pass',
         mnemonic: recoverSeed.trim(),
         vaultNode: recoverVault.trim() || undefined,
@@ -154,7 +152,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         hidden: false,
       });
       if (!res.ok) {
-        setAuthError(res.error ?? 'Не удалось восстановить профиль');
+        setAuthError(res.error ?? t('recoverFailedErr'));
       }
     } finally {
       setBusy(false);
@@ -169,7 +167,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       await onConnectDaemon({ baseUrl: ipcUrl.trim(), token: ipcToken.trim() });
       setView('login');
     } catch (err) {
-      setIpcError(err instanceof Error ? err.message : 'Нет ответа от rune-daemon');
+      setIpcError(err instanceof Error ? err.message : t('daemonNoReplyErr'));
     } finally {
       setBusy(false);
     }
@@ -180,7 +178,24 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   return (
     <div className="lock-screen">
       <div className={`lock-card ${view === 'create' || view === 'recover' ? 'wide-auth' : ''}`}>
-        {/* Compact top header for sub-views */}
+        {/* Discreet RU / EN language switcher top-right of LockScreen */}
+        <div className="lock-lang-switch" role="group" aria-label={t('language')}>
+          <button
+            type="button"
+            className={`lang-pill-btn ${locale === 'ru' ? 'active' : ''}`}
+            onClick={() => setLocale('ru')}
+          >
+            RU
+          </button>
+          <button
+            type="button"
+            className={`lang-pill-btn ${locale === 'en' ? 'active' : ''}`}
+            onClick={() => setLocale('en')}
+          >
+            EN
+          </button>
+        </div>
+
         {view !== 'login' && !createdSeed && (
           <button
             type="button"
@@ -192,7 +207,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             }}
           >
             <ArrowLeft size={14} />
-            <span>Назад</span>
+            <span>{t('back')}</span>
           </button>
         )}
 
@@ -245,10 +260,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             {hiddenMode && (
               <div className="auth-hint-banner">
                 <EyeOff size={13.5} color="var(--gold-hover)" />
-                <span>
-                  Вход в скрытый профиль: введите локальный пароль — демон подберёт профиль
-                  автоматически.
-                </span>
+                <span>{t('hiddenProfileHint')}</span>
               </div>
             )}
 
@@ -260,11 +272,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 setPassword(e.target.value);
                 setAuthError(null);
               }}
-              placeholder={
-                hiddenMode
-                  ? 'Пароль скрытого профиля'
-                  : 'Пароль устройства'
-              }
+              placeholder={hiddenMode ? t('hiddenPassPlaceholder') : t('devicePassPlaceholder')}
               autoFocus
             />
 
@@ -277,7 +285,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
             <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
               <button type="submit" className="btn-primary" style={{ flex: 1 }} disabled={busy}>
-                {busy ? 'Проверка…' : 'Войти'}
+                {busy ? t('checkingBtn') : t('loginBtn')}
               </button>
               {!hiddenMode && selected?.biometricEnabled && daemonStatus !== 'connected' && (
                 <button
@@ -286,7 +294,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   onClick={() => {
                     void onUnlock(selected.id, '');
                   }}
-                  title="Touch ID / Биометрия"
+                  title={t('biometricTitle')}
                 >
                   <Fingerprint size={16} color="var(--gold)" />
                 </button>
@@ -303,47 +311,46 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 }}
               >
                 <EyeOff size={12} />
-                <span>{hiddenMode ? 'Показать профили устройства' : 'Скрытый профиль'}</span>
+                <span>{hiddenMode ? t('showVisibleProfiles') : t('hiddenProfileBtn')}</span>
               </button>
             </div>
 
             <div className="lock-footer-links">
               <button type="button" className="lock-link-btn" onClick={() => setView('create')}>
-                Создать аккаунт
+                {t('createAccountBtn')}
               </button>
               <button type="button" className="lock-link-btn" onClick={() => setView('recover')}>
-                Восстановить
+                {t('recoverBtn')}
               </button>
             </div>
 
-            {/* Subtle daemon status pill */}
             <button
               type="button"
               className="daemon-status-pill"
               onClick={() => setView('daemon')}
-              title="Настроить подключение к локальному rune-daemon"
+              title={t('daemonConnectHeading')}
             >
               <span
                 className={`daemon-dot ${daemonStatus === 'connected' ? 'live' : daemonStatus === 'error' ? 'err' : ''}`}
               />
               <span>
                 {daemonStatus === 'connected'
-                  ? `rune-daemon подключён ${daemonDetail ? `· ${daemonDetail}` : ''}`
-                  : 'Автономное превью · Подключить демон'}
+                  ? `${t('daemonPillConnected')} ${daemonDetail ? `· ${daemonDetail}` : ''}`
+                  : t('daemonPillPreview')}
               </span>
             </button>
           </form>
         )}
 
-        {/* ==================== 2. CREATE ACCOUNT (ПЕРВОРУНА) ==================== */}
+        {/* ==================== 2. CREATE ACCOUNT ==================== */}
         {view === 'create' && !createdSeed && (
           <form onSubmit={handleCreateSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ textAlign: 'center', marginBottom: 4 }}>
               <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-strong)' }}>
-                Новая личность
+                {t('newIdentityHeading')}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                Без почты и телефона — только локальный пароль и секретная фраза Перворуны.
+                {t('newIdentityDesc')}
               </div>
             </div>
 
@@ -351,7 +358,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               className="field-input"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder="Локальный ник (например, Иван)"
+              placeholder={t('localNickPlaceholder')}
               autoFocus
             />
 
@@ -360,11 +367,13 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               className="field-input"
               value={newPass}
               onChange={(e) => setNewPass(e.target.value)}
-              placeholder="Локальный пароль этого устройства"
+              placeholder={t('deviceLocalPassPlaceholder')}
             />
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Длина Перворуны</span>
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                {t('seedLengthLabel')}
+              </span>
               <div style={{ display: 'flex', gap: 6 }}>
                 {([12, 24] as const).map((cnt) => (
                   <button
@@ -374,7 +383,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                     style={{ height: 28, padding: '0 11px', fontSize: 12 }}
                     onClick={() => setWordCount(cnt)}
                   >
-                    {cnt} слов
+                    {cnt} {t('wordsUnit')}
                   </button>
                 ))}
               </div>
@@ -386,7 +395,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 checked={newHidden}
                 onChange={(e) => setNewHidden(e.target.checked)}
               />
-              <span>Скрыть профиль со стартового экрана входа</span>
+              <span>{t('hideOnLoginCheck')}</span>
             </label>
 
             {authError && (
@@ -403,7 +412,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               disabled={!newName.trim() || !newPass.trim() || busy}
             >
               <Sparkles size={14} />
-              <span>{busy ? 'Генерация ключей…' : 'Высечь Перворуну'}</span>
+              <span>{busy ? t('generatingKeysBtn') : t('carveMasterSeedBtn')}</span>
             </button>
           </form>
         )}
@@ -412,11 +421,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
             <div style={{ textAlign: 'center' }}>
               <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--gold-hover)' }}>
-                Ваша Перворуна
+                {t('yourMasterSeedHeading')}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                Запишите эти слова и храните офлайн. Потеря Перворуны необратима — восстановить её
-                не сможет никто.
+                {t('yourMasterSeedDesc')}
               </div>
             </div>
 
@@ -431,7 +439,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
-                Идентификатор: {createdSeed.runeId.length > 18 ? `${createdSeed.runeId.slice(0, 16)}…` : createdSeed.runeId}
+                {t('idPrefix')}{' '}
+                {createdSeed.runeId.length > 18
+                  ? `${createdSeed.runeId.slice(0, 16)}…`
+                  : createdSeed.runeId}
               </span>
               <button
                 type="button"
@@ -444,7 +455,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 }}
               >
                 {copiedSeed ? <Check size={12.5} /> : <Copy size={12.5} />}
-                <span>{copiedSeed ? 'Скопировано' : 'Копировать'}</span>
+                <span>{copiedSeed ? t('copied') : t('copy')}</span>
               </button>
             </div>
 
@@ -454,7 +465,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 checked={seedSavedConfirmed}
                 onChange={(e) => setSeedSavedConfirmed(e.target.checked)}
               />
-              <span>Я надёжно сохранил(а) Перворуну и понимаю, что она не восстанавливается</span>
+              <span>{t('seedSavedConfirmCheck')}</span>
             </label>
 
             <button
@@ -469,7 +480,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 void onUnlock(pid, newPass);
               }}
             >
-              Войти в Rune
+              {t('enterRuneBtn')}
             </button>
           </div>
         )}
@@ -484,21 +495,21 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   className={`modal-tab ${recoverTab === 'seed' ? 'active' : ''}`}
                   onClick={() => setRecoverTab('seed')}
                 >
-                  Перворуна
+                  {t('recoverTabSeed')}
                 </button>
                 <button
                   type="button"
                   className={`modal-tab ${recoverTab === 'file' ? 'active' : ''}`}
                   onClick={() => setRecoverTab('file')}
                 >
-                  .rune-profile
+                  {t('recoverTabFile')}
                 </button>
                 <button
                   type="button"
                   className={`modal-tab ${recoverTab === 'qr' ? 'active' : ''}`}
                   onClick={() => setRecoverTab('qr')}
                 >
-                  QR устройства
+                  {t('recoverTabQr')}
                 </button>
               </div>
             </div>
@@ -510,14 +521,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   rows={3}
                   value={recoverSeed}
                   onChange={(e) => setRecoverSeed(e.target.value)}
-                  placeholder="Введите 12 или 24 слова Перворуны через пробел…"
+                  placeholder={t('recoverSeedPlaceholder')}
                   autoFocus
                 />
                 <input
                   className="field-input"
                   value={recoverVault}
                   onChange={(e) => setRecoverVault(e.target.value)}
-                  placeholder="Нода сейфа Vault (необязательно, например frost.rune.local)"
+                  placeholder={t('recoverVaultPlaceholder')}
                 />
               </>
             )}
@@ -542,7 +553,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 >
                   <FileUp size={16} color="var(--gold-hover)" />
                   <span style={{ fontSize: 13, color: 'var(--text-strong)' }}>
-                    {recoverFileName ?? 'Выбрать зашифрованный файл .rune-profile'}
+                    {recoverFileName ?? t('pickProfileFileBtn')}
                   </span>
                 </button>
               </div>
@@ -552,10 +563,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               <>
                 <div className="auth-hint-banner">
                   <QrCode size={14} color="var(--gold-hover)" />
-                  <span>
-                    Откройте «Профиль → Устройства → Высечь руну нового устройства» на другом
-                    устройстве и вставьте код сопряжения.
-                  </span>
+                  <span>{t('recoverQrHint')}</span>
                 </div>
                 <input
                   className="field-input"
@@ -572,14 +580,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 className="field-input"
                 value={recoverName}
                 onChange={(e) => setRecoverName(e.target.value)}
-                placeholder="Локальный ник"
+                placeholder={t('localNickShortPlaceholder')}
               />
               <input
                 type="password"
                 className="field-input"
                 value={recoverPass}
                 onChange={(e) => setRecoverPass(e.target.value)}
-                placeholder="Новый локальный пароль"
+                placeholder={t('newLocalPassPlaceholder')}
               />
             </div>
 
@@ -602,7 +610,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               }
             >
               <KeyRound size={14} />
-              <span>{busy ? 'Восстановление…' : 'Восстановить доступ'}</span>
+              <span>{busy ? t('recoveringBtn') : t('recoverSubmitBtn')}</span>
             </button>
           </form>
         )}
@@ -612,10 +620,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           <form onSubmit={handleConnectSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ textAlign: 'center', marginBottom: 2 }}>
               <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-strong)' }}>
-                Подключение к локальному демону
+                {t('daemonConnectHeading')}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                Локальный мост (127.0.0.1). Токен хранится только в оперативной сессии вкладки.
+                {t('daemonConnectDesc')}
               </div>
             </div>
 
@@ -630,7 +638,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               className="field-input"
               value={ipcToken}
               onChange={(e) => setIpcToken(e.target.value)}
-              placeholder="Bearer-токен из файла ipc.token (0600)"
+              placeholder={t('daemonTokenPlaceholder')}
             />
 
             {ipcError && (
@@ -650,7 +658,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                     setView('login');
                   }}
                 >
-                  Отключить
+                  {t('disconnectBtn')}
                 </button>
               )}
               <button
@@ -660,7 +668,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 disabled={busy || !ipcUrl.trim() || !ipcToken.trim()}
               >
                 <Plug size={14} />
-                <span>{busy ? 'Подключение…' : 'Подключить'}</span>
+                <span>{busy ? t('connectingBtn') : t('connectBtn')}</span>
               </button>
             </div>
           </form>

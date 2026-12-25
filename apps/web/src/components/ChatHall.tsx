@@ -30,6 +30,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import {
   canDowngradeChatLevel,
   canForwardMessage,
@@ -37,11 +38,8 @@ import {
   DirectChat,
   GroupChat,
   GuildChannel,
-  PRIVACY_META,
   PRIVACY_RANK,
   PrivacyLevel,
-  STATUS_LABEL,
-  TTL_OPTIONS,
   VoiceNote,
 } from '../types/rune';
 import { PrivacyIcon } from './PrivacyIcon';
@@ -98,41 +96,23 @@ function formatDuration(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} ГБ`;
-  }
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
-  }
-  return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
-}
-
-function formatRemainingTtl(expiresAtMs: number, nowMs: number): string {
-  const rem = Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
-  if (rem >= 3600) return `${Math.ceil(rem / 3600)}ч`;
-  if (rem >= 60) return `${Math.ceil(rem / 60)}м`;
-  return `${rem}с`;
-}
-
 const ALL_LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 'super_secret'];
 
-/** Interactive click-to-reveal Spoiler span (`||text||`) */
 const SpoilerChip: React.FC<{ text: string }> = ({ text }) => {
+  const { t } = useI18n();
   const [revealed, setRevealed] = useState(false);
   return (
     <button
       type="button"
       className={`msg-spoiler ${revealed ? 'revealed' : ''}`}
       onClick={() => setRevealed((v) => !v)}
-      title={revealed ? 'Скрыть спойлер' : 'Показать скрытый текст'}
+      title={revealed ? t('spoilerHide') : t('spoilerShow')}
     >
       {text}
     </button>
   );
 };
 
-/** Renders inline code, fenced code blocks, spoilers ||...||, bold, and @mentions */
 function renderFormattedBody(text: string): React.ReactNode {
   const blockParts = text.split(/(```[\s\S]*?```)/g);
   return blockParts.map((block, bIdx) => {
@@ -158,7 +138,11 @@ function renderFormattedBody(text: string): React.ReactNode {
             return <SpoilerChip key={idx} text={tok.slice(2, -2)} />;
           }
           if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-            return <strong key={idx} style={{ color: 'var(--text-strong)' }}>{tok.slice(2, -2)}</strong>;
+            return (
+              <strong key={idx} style={{ color: 'var(--text-strong)' }}>
+                {tok.slice(2, -2)}
+              </strong>
+            );
           }
           if (tok.startsWith('@') && tok.length > 1) {
             return (
@@ -174,11 +158,8 @@ function renderFormattedBody(text: string): React.ReactNode {
   });
 }
 
-/**
- * Realistic Voice Message Player with pointer-drag scrubbing/seeking,
- * reactive live equalizer dynamics while playing, hover seek time, and speed toggle.
- */
 const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
+  const { t } = useI18n();
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
   const [speed, setSpeed] = useState<1 | 1.5 | 2>(1);
@@ -193,7 +174,6 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
     return Array.from({ length: target }, (_, i) => {
       const srcIdx = Math.floor((i / target) * note.bars.length);
       const base = note.bars[srcIdx] ?? 42;
-      // Add natural micro-dynamics between neighboring bars
       const waveMod = Math.sin(i * 0.85) * 8;
       return Math.max(14, Math.min(96, Math.round(base + waveMod)));
     });
@@ -204,7 +184,7 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
     const totalMs = Math.max(note.durationSec, 1) * 1000;
     const stepMs = 60;
     const timer = window.setInterval(() => {
-      setEqTick((t) => t + 1);
+      setEqTick((tick) => tick + 1);
       setProgress((prev) => {
         const next = prev + (stepMs * speed) / totalMs;
         if (next >= 1) {
@@ -247,16 +227,11 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
     }
   };
 
-  const displayRatio = isScrubbing ? progress : progress;
-  const currentSec = Math.round(displayRatio * note.durationSec);
+  const currentSec = Math.round(progress * note.durationSec);
   const timeDisplay =
     playing || progress > 0
       ? `${formatDuration(currentSec)} / ${formatDuration(note.durationSec)}`
       : formatDuration(note.durationSec);
-
-  const cycleSpeed = () => {
-    setSpeed((s) => (s === 1 ? 1.5 : s === 1.5 ? 2 : 1));
-  };
 
   return (
     <div className={`voice-note-card ${playing ? 'playing' : ''}`}>
@@ -264,7 +239,7 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
         type="button"
         className="voice-play-btn"
         onClick={() => setPlaying((p) => !p)}
-        aria-label={playing ? 'Пауза' : 'Воспроизвести'}
+        aria-label={playing ? t('voicePause') : t('voicePlay')}
       >
         {playing ? <Pause size={13} /> : <Play size={13} style={{ marginLeft: 1 }} />}
       </button>
@@ -273,7 +248,7 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
         ref={waveRef}
         className="voice-waveform scrubbable"
         role="slider"
-        aria-label="Перемотка голосового сообщения"
+        aria-label={t('voiceSeekAria')}
         aria-valuemin={0}
         aria-valuemax={note.durationSec}
         aria-valuenow={currentSec}
@@ -294,11 +269,10 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
       >
         {normalizedBars.map((baseHeight, idx) => {
           const barRatio = (idx + 0.5) / normalizedBars.length;
-          const isPlayed = barRatio <= displayRatio && (playing || displayRatio > 0);
+          const isPlayed = barRatio <= progress && (playing || progress > 0);
           const isHovered = hoverRatio !== null && barRatio <= hoverRatio && !isPlayed;
-          const distFromHead = Math.abs(barRatio - displayRatio);
+          const distFromHead = Math.abs(barRatio - progress);
 
-          // Live organic equalizer bounce near the active playhead when playing
           let dynamicHeight = baseHeight;
           if (playing && distFromHead < 0.22) {
             const energy = Math.max(0, 1 - distFromHead / 0.22);
@@ -317,15 +291,13 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
           );
         })}
 
-        {/* Gold seek playhead needle */}
-        {(playing || displayRatio > 0 || isScrubbing) && (
+        {(playing || progress > 0 || isScrubbing) && (
           <span
             className="voice-playhead"
-            style={{ left: `${Math.min(100, Math.max(0, displayRatio * 100))}%` }}
+            style={{ left: `${Math.min(100, Math.max(0, progress * 100))}%` }}
           />
         )}
 
-        {/* Hover seek timestamp pill */}
         {hoverRatio !== null && (
           <span
             className="voice-hover-tip"
@@ -341,8 +313,8 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
       <button
         type="button"
         className="voice-speed-btn"
-        onClick={cycleSpeed}
-        title="Скорость воспроизведения"
+        onClick={() => setSpeed((s) => (s === 1 ? 1.5 : s === 1.5 ? 2 : 1))}
+        title={t('voiceSpeedTitle')}
       >
         {speed}×
       </button>
@@ -379,6 +351,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onDeleteMessage,
   onToggleMembers,
 }) => {
+  const { locale, t, privacyMeta, statusLabel, ttlOptions, formatBytes, formatRemainingTtl } =
+    useI18n();
+
   const [draft, setDraft] = useState('');
   const [replyTo, setReplyTo] = useState<{ senderName: string; excerpt: string } | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -393,7 +368,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showTtlMenu, setShowTtlMenu] = useState(false);
 
-  // Voice recording state with realistic multi-band live equalizer
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [liveEqBars, setLiveEqBars] = useState<number[]>([]);
@@ -432,15 +406,13 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     setRecordSeconds(0);
   }, [chatFloor, scopeKey]);
 
-  // Refresh TTL countdown badges every second when active TTL messages exist
   const hasTtlMessages = messages.some((m) => typeof m.expiresAtMs === 'number');
   useEffect(() => {
     if (!hasTtlMessages) return;
-    const t = window.setInterval(() => setNowTick(Date.now()), 1000);
-    return () => window.clearInterval(t);
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
   }, [hasTtlMessages]);
 
-  // Automatic anti-spy re-blur when window loses focus or tab becomes hidden
   useEffect(() => {
     if (chatFloor !== 'secret' && chatFloor !== 'super_secret') return;
     const handleBlur = () => onForceEnableAntiSpyBlur();
@@ -455,7 +427,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     };
   }, [chatFloor, onForceEnableAntiSpyBlur]);
 
-  // Close popovers on outside click
   useEffect(() => {
     if (!showTypeMenu && !showBurnMenu && !showAttachMenu && !showTtlMenu) return;
     const handleOutside = (e: MouseEvent) => {
@@ -469,7 +440,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     return () => window.removeEventListener('mousedown', handleOutside);
   }, [showTypeMenu, showBurnMenu, showAttachMenu, showTtlMenu]);
 
-  // Live reactive 28-band equalizer during recording (updates smoothly every 120ms)
   useEffect(() => {
     if (!isRecording) return;
     const secTimer = window.setInterval(() => {
@@ -501,15 +471,14 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     }
   }, [messages.length, scopeKey]);
 
-  // @mention autocomplete helper
   const mentionMatch = draft.match(/(?:^|\s)@([A-Za-zА-Яа-яЁё0-9_-]*)$/);
   const matchingMentions = useMemo(() => {
     if (!mentionMatch) return [];
     const q = mentionMatch[1].toLowerCase();
-    return ['всем', ...mentionCandidates]
+    return [t('everyoneMention'), ...mentionCandidates]
       .filter((name) => name.toLowerCase().startsWith(q))
       .slice(0, 5);
-  }, [mentionMatch, mentionCandidates]);
+  }, [mentionMatch, mentionCandidates, t]);
 
   const insertMention = (name: string) => {
     setDraft((prev) => prev.replace(/@([A-Za-zА-Яа-яЁё0-9_-]*)$/, `@${name} `));
@@ -543,15 +512,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       }
       return Math.max(16, Math.min(92, Math.round(28 + Math.sin(i * 0.55) * 34 + ((i * 17) % 24))));
     });
-    onSendVoiceNote(
-      {
-        id: `vn-${Date.now()}`,
-        durationSec: duration,
-        bars,
-      },
-      selectedMsgType,
-      ttlSecs,
-    );
+    onSendVoiceNote({ id: `vn-${Date.now()}`, durationSec: duration, bars }, selectedMsgType, ttlSecs);
     setIsRecording(false);
     setRecordSeconds(0);
     setLiveEqBars([]);
@@ -588,19 +549,28 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const isBlurredRoom =
     (chatFloor === 'secret' || chatFloor === 'super_secret') && antiSpyBlur;
 
-  const activeColor = PRIVACY_META[chatFloor].colorVar;
+  const activeColor = privacyMeta[chatFloor].colorVar;
   const canShowChatDowngrade =
     mode === 'dm' || (mode === 'group' && Boolean(groupChat) && canDowngradeActiveGroup);
   const downgradeTargets = ALL_LEVELS.filter((lvl) => canDowngradeChatLevel(chatFloor, lvl));
-  const activeTtlMeta = TTL_OPTIONS.find((t) => t.secs === ttlSecs) ?? TTL_OPTIONS[0];
+  const activeTtlMeta = ttlOptions.find((opt) => opt.secs === ttlSecs) ?? ttlOptions[0];
 
   const groupOnlineCount = groupChat
     ? groupChat.members.filter((m) => m.status !== 'offline').length
     : 0;
 
+  const showCustomDmTopic =
+    Boolean(dmChat.localAlias) ||
+    (Boolean(dmChat.title) &&
+      dmChat.title !== privacyMeta[dmChat.chatType].title &&
+      dmChat.title !== 'Секретный' &&
+      dmChat.title !== 'Обычный' &&
+      dmChat.title !== 'Основной' &&
+      dmChat.title !== 'Common' &&
+      dmChat.title !== 'Secret');
+
   return (
     <main className="chat-main">
-      {/* Hidden native file input */}
       <input
         ref={fileInputRef}
         type="file"
@@ -621,7 +591,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         }}
       />
 
-      {/* Clean Top Bar: Guild channel / DM Peer + Presence Status / Group Chat + Online Count */}
       <header
         className="chat-topbar"
         style={
@@ -654,7 +623,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               <span className="topbar-presence-status">
                 <span className="inline-status-dot online" />
                 <span>
-                  {groupChat.members.length} участн. · {groupOnlineCount} в сети
+                  {groupChat.members.length} {t('membersShort')} · {groupOnlineCount}{' '}
+                  {t('onlineShort')}
                 </span>
               </span>
             </>
@@ -662,15 +632,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             <>
               <h1 className="chat-topbar-title">{dmChat.peerName}</h1>
               <span className="chat-topbar-sep" />
-              {/* Replaced privacy pill with Peer Presence Status per review comment! */}
               <span className="topbar-presence-status">
                 <span className={`inline-status-dot ${dmChat.peerStatus}`} />
-                <span>{STATUS_LABEL[dmChat.peerStatus]}</span>
+                <span>{statusLabel[dmChat.peerStatus]}</span>
               </span>
-              {(dmChat.localAlias ||
-                (dmChat.title &&
-                  dmChat.title !== PRIVACY_META[dmChat.chatType].title &&
-                  dmChat.title !== 'Основной')) && (
+              {showCustomDmTopic && (
                 <>
                   <span className="chat-topbar-sep" />
                   <span className="chat-topbar-topic">{dmChat.localAlias || dmChat.title}</span>
@@ -685,7 +651,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             type="button"
             className="icon-btn"
             onClick={onOpenSearch}
-            title="Поиск по сообщениям (⌘K)"
+            title={t('searchShortcutTitle')}
           >
             <Search size={14.5} />
           </button>
@@ -695,7 +661,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               type="button"
               className="icon-btn"
               onClick={onToggleAntiSpyBlur}
-              title={antiSpyBlur ? 'Показать текст' : 'Скрыть текст (антишпион)'}
+              title={antiSpyBlur ? t('showTextTitle') : t('hideTextTitle')}
             >
               {antiSpyBlur ? <EyeOff size={15} /> : <Eye size={15} />}
             </button>
@@ -706,7 +672,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               type="button"
               className="icon-btn"
               onClick={onLockSecretLayer}
-              title="Запереть секретный слой"
+              title={t('lockSecretTitle')}
             >
               <Lock size={14} />
             </button>
@@ -719,7 +685,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 className="icon-btn"
                 onClick={() => setShowBurnMenu((v) => !v)}
                 disabled={messages.length === 0}
-                title="Сжечь эфемерную сессию"
+                title={t('burnSessionTitle')}
                 style={{ color: messages.length > 0 ? 'var(--priv-super)' : undefined }}
               >
                 <Flame size={15} />
@@ -728,11 +694,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               {showBurnMenu && (
                 <div className="topbar-popover align-right" role="menu">
                   <div className="topbar-popover-head">
-                    <span>Сжечь эфемерную сессию</span>
+                    <span>{t('burnSessionTitle')}</span>
                   </div>
-                  <p className="topbar-popover-desc">
-                    Ключи сессии и переписка в оперативной памяти будут обнулены безвозвратно.
-                  </p>
+                  <p className="topbar-popover-desc">{t('burnSessionDesc')}</p>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <button
                       type="button"
@@ -741,7 +705,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       onClick={() => handleBurn(false)}
                     >
                       <Flame size={13} color="var(--priv-super)" />
-                      <span>Сжечь только у себя</span>
+                      <span>{t('burnLocalOnly')}</span>
                     </button>
                     <button
                       type="button"
@@ -750,7 +714,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       onClick={() => handleBurn(true)}
                     >
                       <Flame size={13} />
-                      <span>Сжечь у обоих</span>
+                      <span>{t('burnForBoth')}</span>
                     </button>
                   </div>
                 </div>
@@ -763,7 +727,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               type="button"
               className={`icon-btn ${showMembers ? 'active' : ''}`}
               onClick={onToggleMembers}
-              title={showMembers ? 'Скрыть участников' : 'Показать участников'}
+              title={showMembers ? t('hideMembers') : t('showMembers')}
             >
               <PanelRight size={15} />
             </button>
@@ -771,7 +735,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         </div>
       </header>
 
-      {/* Secret Gate OR Messages */}
       {isSecretLocked ? (
         <div className="secret-gate">
           <form
@@ -785,32 +748,25 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             <div style={{ display: 'flex', justifyContent: 'center' }}>
               <RuneBrandMark size={30} />
             </div>
-            <h3>Секретный чат</h3>
-            <p>Введите локальный пароль секретного слоя устройства, чтобы расшифровать переписку.</p>
+            <h3>{t('secretChatHeading')}</h3>
+            <p>{t('secretChatPrompt')}</p>
             <input
               type="password"
               className="field-input"
               value={secretPassword}
               onChange={(e) => setSecretPassword(e.target.value)}
-              placeholder="Пароль секретного слоя"
+              placeholder={t('secretLayerPlaceholder')}
               autoFocus
             />
-            <button
-              type="submit"
-              className="btn-primary"
-              style={{ width: '100%', marginTop: 12 }}
-            >
+            <button type="submit" className="btn-primary" style={{ width: '100%', marginTop: 12 }}>
               <KeyRound size={14} />
-              <span>Открыть</span>
+              <span>{t('openBtn')}</span>
             </button>
           </form>
         </div>
       ) : (
         <>
-          <div
-            ref={scrollRef}
-            className={`messages-scroll ${isBurning ? 'burning' : ''}`}
-          >
+          <div ref={scrollRef} className={`messages-scroll ${isBurning ? 'burning' : ''}`}>
             <div className="messages-inner" key={scopeKey}>
               {messages.length === 0 && (
                 <div
@@ -821,9 +777,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     color: 'var(--text-faint)',
                   }}
                 >
-                  {chatFloor === 'super_secret'
-                    ? 'Эфемерная сессия пуста — история не записывается на диск'
-                    : 'Сообщений пока нет'}
+                  {chatFloor === 'super_secret' ? t('emptySuperSecret') : t('emptyMessages')}
                 </div>
               )}
 
@@ -859,10 +813,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                         <div className="msg-forwarded-tag">
                           <CornerUpRight size={11} />
                           <span>
-                            Переслано
                             {msg.forwardedFrom.senderName
-                              ? ` от ${msg.forwardedFrom.senderName}`
-                              : ' (автор скрыт)'}
+                              ? `${t('forwardedFrom')} ${msg.forwardedFrom.senderName}`
+                              : t('forwardedHidden')}
                           </span>
                         </div>
                       )}
@@ -879,26 +832,26 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                         <span className="msg-time">{msg.createdAt}</span>
                         <span
                           className="msg-type-icon"
-                          title={PRIVACY_META[msg.privacyLevel].title}
+                          title={privacyMeta[msg.privacyLevel].title}
                         >
                           <PrivacyIcon level={msg.privacyLevel} size={11.5} />
                         </span>
                         {msg.expiresAtMs && (
-                          <span className="msg-ttl-pill" title="Самоуничтожение по таймеру">
+                          <span className="msg-ttl-pill" title={t('ttlBadgeTitle')}>
                             <Clock size={10} />
                             <span>{formatRemainingTtl(msg.expiresAtMs, nowTick)}</span>
                           </span>
                         )}
-                        {msg.edited && <span className="msg-time">изменено</span>}
+                        {msg.edited && <span className="msg-time">{t('edited')}</span>}
                         {isOwn && msg.receiptStatus && (
                           <span
                             className={`msg-receipt ${msg.receiptStatus === 'read' ? 'read' : ''}`}
                             title={
                               msg.receiptStatus === 'read'
-                                ? 'Прочитано'
+                                ? t('receiptRead')
                                 : msg.receiptStatus === 'delivered'
-                                  ? 'Доставлено'
-                                  : 'Отправлено'
+                                  ? t('receiptDelivered')
+                                  : t('receiptSent')
                             }
                           >
                             {msg.receiptStatus === 'sent' ? (
@@ -937,7 +890,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                               style={{ height: 28, padding: '0 11px', fontSize: 12 }}
                               onClick={() => setEditingId(null)}
                             >
-                              Отмена
+                              {t('cancel')}
                             </button>
                             <button
                               type="button"
@@ -952,7 +905,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                               }}
                             >
                               <Check size={13} />
-                              <span>Сохранить</span>
+                              <span>{t('save')}</span>
                             </button>
                           </div>
                         </div>
@@ -972,7 +925,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                           className="link-preview-card"
                         >
                           <div className="link-preview-site">
-                            <span>{msg.linkPreview.siteName ?? 'Зашифрованное превью'}</span>
+                            <span>{msg.linkPreview.siteName ?? t('encryptedPreviewFallback')}</span>
                             <ExternalLink size={11} />
                           </div>
                           <div className="link-preview-title">{msg.linkPreview.title}</div>
@@ -996,7 +949,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                             <div className="file-size">
                               {msg.attachment.sizeLabel}
                               {msg.attachment.deliveryMode === 'p2p'
-                                ? ' · Напрямую без узла'
+                                ? ` · ${t('directNoNode')}`
                                 : msg.attachment.storageNode
                                   ? ` · ${msg.attachment.storageNode}`
                                   : ''}
@@ -1006,18 +959,17 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       )}
                     </div>
 
-                    {/* Clean Hover Toolbar: Reply, Forward (blocked on Secret/SuperSecret), Edit, Delete */}
                     {!isEditing && (
                       <div className="msg-actions">
                         <button
                           type="button"
                           className="msg-action-btn"
-                          title="Ответить"
+                          title={t('replyTitle')}
                           onClick={() =>
                             setReplyTo({
                               senderName: msg.senderName,
                               excerpt: msg.voiceNote
-                                ? `Голосовое сообщение (${formatDuration(msg.voiceNote.durationSec)})`
+                                ? `${t('voiceMessageLabel')} (${formatDuration(msg.voiceNote.durationSec)})`
                                 : msg.body.length > 56
                                   ? `${msg.body.slice(0, 56)}…`
                                   : msg.body,
@@ -1031,12 +983,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                           type="button"
                           className="msg-action-btn"
                           disabled={!forwardAllowed}
-                          style={{ opacity: forwardAllowed ? 1 : 0.3, cursor: forwardAllowed ? 'pointer' : 'not-allowed' }}
-                          title={
-                            forwardAllowed
-                              ? 'Переслать'
-                              : 'Пересылка запрещена для Секретных и Эфемерных сообщений'
-                          }
+                          style={{
+                            opacity: forwardAllowed ? 1 : 0.3,
+                            cursor: forwardAllowed ? 'pointer' : 'not-allowed',
+                          }}
+                          title={forwardAllowed ? t('forwardTitle') : t('forwardForbiddenTitle')}
                           onClick={() => {
                             if (forwardAllowed) onForwardMessage(msg);
                           }}
@@ -1048,7 +999,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                           <button
                             type="button"
                             className="msg-action-btn"
-                            title="Изменить"
+                            title={t('editTitle')}
                             onClick={() => {
                               setEditingId(msg.id);
                               setEditDraft(msg.body);
@@ -1061,7 +1012,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                         <button
                           type="button"
                           className="msg-action-btn danger"
-                          title="Удалить"
+                          title={t('deleteTitle')}
                           onClick={() => onDeleteMessage(msg.id)}
                         >
                           <Trash2 size={13.5} strokeWidth={1.7} />
@@ -1074,7 +1025,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </div>
           </div>
 
-          {/* Composer: File Picker + Privacy Switcher (Message Tier + 1-Click Chat Downgrade) + TTL + @Mentions + Voice Equalizer */}
           <form className="composer-wrap" onSubmit={handleSubmit}>
             <div className="composer-inner">
               {matchingMentions.length > 0 && !isRecording && (
@@ -1096,8 +1046,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 <div className="composer-warn-strip">
                   <ShieldAlert size={13.5} color="var(--priv-super)" />
                   <span>
-                    {dmChat.peerName} не в сети — эфемерные сообщения передаются только напрямую
-                    онлайн и не сохраняются в очередь.
+                    {dmChat.peerName} {t('superSecretOfflineWarn')}
                   </span>
                 </div>
               )}
@@ -1105,7 +1054,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               {replyTo && (
                 <div className="composer-reply-strip">
                   <span>
-                    Ответ <strong style={{ color: 'var(--text-strong)' }}>{replyTo.senderName}</strong>:{' '}
+                    {t('replyPrefix')}{' '}
+                    <strong style={{ color: 'var(--text-strong)' }}>{replyTo.senderName}</strong>:{' '}
                     {replyTo.excerpt}
                   </span>
                   <button
@@ -1127,7 +1077,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       className="icon-btn muted-danger"
                       style={{ width: 34, height: 34 }}
                       onClick={handleCancelRecording}
-                      title="Отменить запись"
+                      title={t('cancelRecording')}
                     >
                       <Trash2 size={15} />
                     </button>
@@ -1137,41 +1087,32 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       <span className="rec-timer">{formatDuration(recordSeconds)}</span>
                       <div className="rec-waves live-eq">
                         {liveEqBars.map((h, i) => (
-                          <span
-                            key={i}
-                            className="rec-wave-bar"
-                            style={{ height: `${h}%` }}
-                          />
+                          <span key={i} className="rec-wave-bar" style={{ height: `${h}%` }} />
                         ))}
                       </div>
                     </div>
 
-                    <button
-                      type="submit"
-                      className="send-circle-btn"
-                      title="Отправить голосовое"
-                    >
+                    <button type="submit" className="send-circle-btn" title={t('sendVoiceTitle')}>
                       <ArrowUp size={16} strokeWidth={1.85} />
                     </button>
                   </>
                 ) : (
                   <>
-                    {/* Attachment picker */}
                     <div className="msg-type-picker" ref={attachMenuRef}>
                       <button
                         type="button"
                         className={`icon-btn ${showAttachMenu ? 'active' : ''}`}
                         style={{ width: 34, height: 34 }}
                         onClick={() => setShowAttachMenu((v) => !v)}
-                        title="Прикрепить файл"
+                        title={t('attachFileTitle')}
                       >
                         <Paperclip size={15} />
                       </button>
 
                       {showAttachMenu && (
-                        <div className="msg-type-popup" style={{ minWidth: 248 }} role="menu">
+                        <div className="msg-type-popup" style={{ minWidth: 256 }} role="menu">
                           <div className="msg-type-popup-title">
-                            Прикрепить файл (лимит узла {nodeLimitMb} МБ)
+                            {t('attachPopupTitle')} {nodeLimitMb} {t('mbUnit')})
                           </div>
                           <button
                             type="button"
@@ -1184,7 +1125,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                             <span className="msg-type-item-icon">
                               <FileUp size={13.5} color="var(--gold-hover)" />
                             </span>
-                            <span className="msg-type-item-label">Выбрать файл с диска…</span>
+                            <span className="msg-type-item-label">{t('pickFromDisk')}</span>
                           </button>
                           <button
                             type="button"
@@ -1195,7 +1136,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                                 {
                                   filename: 'rune-release-v2.bundle',
                                   sizeBytes: 84 * 1024 * 1024,
-                                  sizeLabel: '84.0 МБ',
+                                  sizeLabel: `84.0 ${t('mbUnit')}`,
                                 },
                                 selectedMsgType,
                               );
@@ -1204,32 +1145,29 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                             <span className="msg-type-item-icon">
                               <HardDriveUpload size={13.5} color="var(--priv-shadow)" />
                             </span>
-                            <span className="msg-type-item-label">
-                              Тест тяжёлого файла (84 МБ)
-                            </span>
+                            <span className="msg-type-item-label">{t('testLargeFile')}</span>
                           </button>
                         </div>
                       )}
                     </div>
 
-                    {/* UNIFIED Privacy Switcher in Composer (Message Tier + 1-Click Chat Downgrade per comment #3!) */}
                     <div className="msg-type-picker" ref={pickerRef}>
                       <button
                         type="button"
                         className={`msg-type-trigger ${showTypeMenu ? 'open' : ''}`}
                         onClick={() => setShowTypeMenu((v) => !v)}
-                        title={`Уровень приватности: ${PRIVACY_META[selectedMsgType].title}`}
+                        title={`${t('msgLevelHeading')}: ${privacyMeta[selectedMsgType].title}`}
                       >
                         <PrivacyIcon level={selectedMsgType} size={14} />
                       </button>
 
                       {showTypeMenu && (
                         <div className="msg-type-popup" style={{ minWidth: 274 }} role="menu">
-                          <div className="msg-type-popup-title">Уровень сообщения</div>
+                          <div className="msg-type-popup-title">{t('msgLevelHeading')}</div>
                           {ALL_LEVELS.map((lvl) => {
                             const lockedTier = PRIVACY_RANK[lvl] < PRIVACY_RANK[chatFloor];
                             const selected = selectedMsgType === lvl;
-                            const meta = PRIVACY_META[lvl];
+                            const meta = privacyMeta[lvl];
                             return (
                               <button
                                 type="button"
@@ -1241,11 +1179,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                                   setSelectedMsgType(lvl);
                                   setShowTypeMenu(false);
                                 }}
-                                title={
-                                  lockedTier
-                                    ? 'Недоступно: уровень приватности чата выше'
-                                    : meta.shortDesc
-                                }
+                                title={lockedTier ? t('msgLevelLockedTitle') : meta.shortDesc}
                               >
                                 <span className="msg-type-item-icon">
                                   <PrivacyIcon level={lvl} size={13.5} />
@@ -1260,18 +1194,15 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                             );
                           })}
 
-                          {/* 1-click Chat Privacy Downgrade right here in the composer menu */}
                           {canShowChatDowngrade && (
                             <>
                               <div className="popup-divider" />
                               <div className="msg-type-popup-title">
-                                Уровень чата · {PRIVACY_META[chatFloor].title}
+                                {t('chatLevelHeading')} · {privacyMeta[chatFloor].title}
                               </div>
 
                               {chatFloor === 'super_secret' ? (
-                                <div className="popup-caption">
-                                  Эфемерная сессия неизменяема и не переводится в другой уровень.
-                                </div>
+                                <div className="popup-caption">{t('ephemeralImmutableNote')}</div>
                               ) : downgradeTargets.length > 0 ? (
                                 <>
                                   {downgradeTargets.map((lvl) => (
@@ -1288,19 +1219,18 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                                         <PrivacyIcon level={lvl} size={13.5} />
                                       </span>
                                       <span className="msg-type-item-label">
-                                        Понизить чат до «{PRIVACY_META[lvl].title}»
+                                        {t('downgradeChatTo')}{' '}
+                                        {locale === 'ru'
+                                          ? `«${privacyMeta[lvl].title}»`
+                                          : privacyMeta[lvl].title}
                                       </span>
                                       <ArrowDownRight size={12.5} color="var(--gold-hover)" />
                                     </button>
                                   ))}
-                                  <div className="popup-caption">
-                                    Понижение срабатывает сразу. Старые сообщения сохраняют прежнюю защиту.
-                                  </div>
+                                  <div className="popup-caption">{t('downgradeImmediateNote')}</div>
                                 </>
                               ) : (
-                                <div className="popup-caption">
-                                  Повысить существующий чат нельзя — откройте новый чат нужного уровня.
-                                </div>
+                                <div className="popup-caption">{t('raiseForbiddenNote')}</div>
                               )}
                             </>
                           )}
@@ -1315,16 +1245,15 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       onChange={(e) => setDraft(e.target.value)}
                       placeholder={
                         superSecretBlockedOffline
-                          ? 'Ожидание выхода собеседника в сеть…'
+                          ? t('waitingPeerOnline')
                           : mode === 'guild'
-                            ? `Написать в #${channel.name}`
+                            ? `${t('writeInChannel')} #${channel.name}`
                             : mode === 'group' && groupChat
-                              ? `Написать в «${groupChat.localAlias || groupChat.name}»`
-                              : `Написать ${dmChat.peerName}`
+                              ? `${t('writeInGroup')} ${groupChat.localAlias || groupChat.name}`
+                              : `${t('writeToPeer')} ${dmChat.peerName}`
                       }
                     />
 
-                    {/* Self-Destruct TTL Picker */}
                     <div className="msg-type-picker" ref={ttlMenuRef}>
                       <button
                         type="button"
@@ -1338,7 +1267,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                           fontFamily: 'var(--font-mono)',
                         }}
                         onClick={() => setShowTtlMenu((v) => !v)}
-                        title="Таймер самоуничтожения сообщения"
+                        title={t('ttlBtnTitle')}
                       >
                         <Clock size={14} />
                         {ttlSecs && <span>{activeTtlMeta.shortLabel}</span>}
@@ -1346,8 +1275,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
 
                       {showTtlMenu && (
                         <div className="msg-type-popup align-right-popup" style={{ minWidth: 204 }} role="menu">
-                          <div className="msg-type-popup-title">Самоуничтожение</div>
-                          {TTL_OPTIONS.map((opt) => {
+                          <div className="msg-type-popup-title">{t('ttlMenuTitle')}</div>
+                          {ttlOptions.map((opt) => {
                             const active = opt.secs === ttlSecs;
                             return (
                               <button
@@ -1368,14 +1297,13 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       )}
                     </div>
 
-                    {/* Voice Message Recording Button */}
                     <button
                       type="button"
                       className="icon-btn"
                       style={{ width: 34, height: 34 }}
                       disabled={superSecretBlockedOffline}
                       onClick={handleStartRecording}
-                      title="Записать голосовое сообщение"
+                      title={t('recordVoiceTitle')}
                     >
                       <Mic size={15} />
                     </button>
@@ -1384,7 +1312,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       type="submit"
                       className="send-circle-btn"
                       disabled={!draft.trim() || superSecretBlockedOffline}
-                      title="Отправить"
+                      title={t('sendTitle')}
                     >
                       <ArrowUp size={16} strokeWidth={1.85} />
                     </button>

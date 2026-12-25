@@ -11,6 +11,7 @@ import {
   User,
   X,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { LocalProfile, PresenceStatus } from '../types/rune';
 import { CARVED_RUNES, CarvedRuneGlyph } from './CarvedRunes';
 import { ProfileCard } from './ProfileCard';
@@ -26,19 +27,8 @@ interface ProfilePageProps {
   onNotify: (msg: string) => void;
 }
 
-const STATUSES: Array<{ key: PresenceStatus; label: string }> = [
-  { key: 'online', label: 'В сети' },
-  { key: 'idle', label: 'Нет на месте' },
-  { key: 'dnd', label: 'Не беспокоить' },
-  { key: 'offline', label: 'Невидимый' },
-];
-
 type ProfileSection = 'card' | 'rune_qr' | 'devices';
 
-/**
- * Full-screen Discord-style Profile Page with left navigation, ESC close button,
- * ProfileCard showing real paired Device Runes, Crystal Personal Rune QR, and Device Manager.
- */
 export const ProfilePage: React.FC<ProfilePageProps> = ({
   profile,
   onClose,
@@ -48,12 +38,20 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onRevokeDevice,
   onNotify,
 }) => {
+  const { locale, t, statusLabel, runeName } = useI18n();
   const [section, setSection] = useState<ProfileSection>('card');
   const [selectedSlot, setSelectedSlot] = useState<number>(0);
   const [forgedSlot, setForgedSlot] = useState<number | null>(null);
   const [copiedKey, setCopiedKey] = useState<'personal' | 'device' | null>(null);
   const [showPairQr, setShowPairQr] = useState(false);
   const [newDeviceLabel, setNewDeviceLabel] = useState('');
+
+  const statuses: Array<{ key: PresenceStatus; label: string }> = [
+    { key: 'online', label: statusLabel.online },
+    { key: 'idle', label: statusLabel.idle },
+    { key: 'dnd', label: statusLabel.dnd },
+    { key: 'offline', label: t('statusInvisible') },
+  ];
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -78,22 +76,22 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const handleCopy = (kind: 'personal' | 'device', value: string) => {
     navigator.clipboard?.writeText(value).catch(() => {});
     setCopiedKey(kind);
-    onNotify(
-      kind === 'personal'
-        ? 'Личная руна скопирована'
-        : 'Одноразовый код сопряжения скопирован',
-    );
+    onNotify(kind === 'personal' ? t('toastProfileCopied') : t('toastPairingCopied'));
     window.setTimeout(() => setCopiedKey(null), 1600);
   };
 
   const handlePairDemoDevice = () => {
     if (profile.devices.length >= 5) {
-      onNotify('Все 5 слотов устройств заняты — отзовите неиспользуемое устройство');
+      onNotify(t('toastMaxDevices'));
       return;
     }
     const usedRunes = new Set(profile.devices.map((d) => d.runeId));
     const nextRune = CARVED_RUNES.find((r) => !usedRunes.has(r.id)) ?? CARVED_RUNES[0];
-    const label = newDeviceLabel.trim() || `Новое устройство #${profile.devices.length + 1}`;
+    const label =
+      newDeviceLabel.trim() ||
+      (locale === 'en'
+        ? `New Device #${profile.devices.length + 1}`
+        : `Новое устройство #${profile.devices.length + 1}`);
     onAddDevice(label, nextRune.id);
     setNewDeviceLabel('');
     setShowPairQr(false);
@@ -103,12 +101,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   };
 
   return (
-    <div className="profile-page-overlay" role="dialog" aria-modal="true" aria-label="Профиль">
+    <div className="profile-page-overlay" role="dialog" aria-modal="true" aria-label={t('profileAria')}>
       <div className="profile-page-layout">
-        {/* Left Navigation Sidebar */}
         <nav className="profile-page-nav">
           <div className="nav-section-title" style={{ paddingLeft: 10, marginBottom: 8 }}>
-            Мой профиль
+            {t('myProfileHeading')}
           </div>
 
           <button
@@ -122,7 +119,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             <span className="nav-row-icon">
               <User size={14} />
             </span>
-            <span className="nav-row-label">Профиль</span>
+            <span className="nav-row-label">{t('navProfile')}</span>
           </button>
 
           <button
@@ -136,7 +133,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             <span className="nav-row-icon">
               <QrCode size={14} />
             </span>
-            <span className="nav-row-label">Личная руна</span>
+            <span className="nav-row-label">{t('navPersonalRune')}</span>
           </button>
 
           <button
@@ -150,21 +147,20 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             <span className="nav-row-icon">
               <Smartphone size={14} />
             </span>
-            <span className="nav-row-label">Устройства</span>
+            <span className="nav-row-label">{t('navDevices')}</span>
             <span className="nav-unread" style={{ color: 'var(--text-muted)' }}>
               {profile.devices.length}
             </span>
           </button>
         </nav>
 
-        {/* Main Scrollable Content Area */}
         <div className="profile-page-content">
           <div className="profile-close-anchor">
             <button
               type="button"
               className="profile-esc-btn"
               onClick={onClose}
-              aria-label="Закрыть профиль"
+              aria-label={t('closeProfileAria')}
             >
               <X size={17} />
             </button>
@@ -173,58 +169,54 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
           {section === 'card' && (
             <div className="profile-section-view" key="card">
-              <h1 className="profile-page-heading">Профиль</h1>
-              <p className="profile-page-lead">
-                Настройте отображение карточки. Слоты рун в карточке отражают реальные
-                привязанные устройства этого аккаунта.
-              </p>
+              <h1 className="profile-page-heading">{t('navProfile')}</h1>
+              <p className="profile-page-lead">{t('profileLead')}</p>
 
               <div className="profile-editor-grid">
-                {/* Left Column: Inline Editor + Connected Devices Summary */}
                 <div className="profile-editor-col">
                   <div className="editor-field">
                     <label className="nav-section-title" style={{ paddingLeft: 2 }}>
-                      Отображаемое имя
+                      {t('displayNameLabel')}
                     </label>
                     <input
                       className="field-input"
                       value={profile.displayName}
                       onChange={(e) => onUpdateProfile({ displayName: e.target.value })}
-                      placeholder="Ваше имя"
+                      placeholder={t('displayNamePlaceholder')}
                     />
                   </div>
 
                   <div className="editor-field">
                     <label className="nav-section-title" style={{ paddingLeft: 2 }}>
-                      Подпись
+                      {t('signatureLabel')}
                     </label>
                     <input
                       className="field-input"
                       value={profile.title}
                       onChange={(e) => onUpdateProfile({ title: e.target.value })}
-                      placeholder="Например, Хранитель Кронверка"
+                      placeholder={t('signaturePlaceholder')}
                     />
                   </div>
 
                   <div className="editor-field">
                     <label className="nav-section-title" style={{ paddingLeft: 2 }}>
-                      О себе
+                      {t('aboutLabel')}
                     </label>
                     <textarea
                       className="field-textarea"
                       rows={3}
                       value={profile.bio}
                       onChange={(e) => onUpdateProfile({ bio: e.target.value })}
-                      placeholder="Короткая заметка в карточке профиля"
+                      placeholder={t('aboutPlaceholder')}
                     />
                   </div>
 
                   <div className="editor-field">
                     <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-                      Статус
+                      {t('statusLabel')}
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                      {STATUSES.map((s) => {
+                      {statuses.map((s) => {
                         const active = profile.status === s.key;
                         return (
                           <button
@@ -244,12 +236,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     </div>
                   </div>
 
-                  {/* Real Paired Devices Panel (linked directly to ProfileCard rune sockets) */}
                   <div className="rune-forge-panel">
                     <div className="rune-forge-head">
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                         <Smartphone size={13.5} color="var(--gold)" />
-                        <span>Руны привязанных устройств ({profile.devices.length} / 5)</span>
+                        <span>
+                          {t('pairedDevicesHeading')} ({profile.devices.length} / 5)
+                        </span>
                       </span>
                       <button
                         type="button"
@@ -257,7 +250,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         onClick={() => setSection('devices')}
                       >
                         <Plus size={12} />
-                        <span>Добавить устройство</span>
+                        <span>{t('addDeviceBtn')}</span>
                       </button>
                     </div>
 
@@ -296,7 +289,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                             </div>
                             {dev.activeNow && (
                               <span style={{ fontSize: 11, color: 'var(--gold-hover)' }}>
-                                Текущее
+                                {t('currentDeviceTag')}
                               </span>
                             )}
                           </button>
@@ -307,7 +300,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     {selectedDevice && (
                       <div style={{ marginTop: 11, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
                         <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 7 }}>
-                          Знак руны для «{selectedDevice.label}»
+                          {t('deviceGlyphHeading')} «{selectedDevice.label}»
                         </div>
                         <div className="rune-mini-strip">
                           {CARVED_RUNES.map((rune) => {
@@ -318,7 +311,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                                 key={rune.id}
                                 className={`rune-mini-btn ${active ? 'active' : ''}`}
                                 onClick={() => handleAssignDeviceRune(rune.id)}
-                                title={rune.name}
+                                title={runeName(rune.id)}
                               >
                                 <CarvedRuneGlyph runeId={rune.id} size={17} glowing={active} />
                               </button>
@@ -336,15 +329,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       onClick={onPublishProfileCard}
                     >
                       <Radio size={14} />
-                      <span>Обновить карточку для друзей</span>
+                      <span>{t('publishProfileBtn')}</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Right Column: Live ProfileCard (NO useless "Предпросмотр карточки" label) */}
                 <div className="profile-preview-col">
                   <ProfileCard
-                    displayName={profile.displayName || 'Без имени'}
+                    displayName={profile.displayName || t('unnamedUser')}
                     title={profile.title}
                     bio={profile.bio}
                     status={profile.status}
@@ -367,11 +359,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
           {section === 'rune_qr' && (
             <div className="profile-section-view" key="rune_qr">
-              <h1 className="profile-page-heading">Личная руна</h1>
-              <p className="profile-page-lead">
-                Ваш кристалл личной руны кодирует криптографическую ссылку для добавления в друзья
-                без почты и номера телефона. Сканируется обычной камерой или встроенным сканером.
-              </p>
+              <h1 className="profile-page-heading">{t('navPersonalRune')}</h1>
+              <p className="profile-page-lead">{t('personalRuneLead')}</p>
 
               <div className="crystal-showcase-card">
                 <div className="crystal-pedestal">
@@ -394,12 +383,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       onClick={() => handleCopy('personal', `rune://user/${profile.runeId}`)}
                     >
                       {copiedKey === 'personal' ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedKey === 'personal' ? 'Скопировано' : 'Поделиться'}</span>
+                      <span>{copiedKey === 'personal' ? t('copied') : t('shareBtn')}</span>
                     </button>
                   </div>
                   <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                    Внутри кристалла зашита ваша открытая подпись и адреса маршрутизации — после
-                    сканирования прямое шифрованное соединение установится автоматически.
+                    {t('crystalDesc')}
                   </p>
                 </div>
               </div>
@@ -408,11 +396,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
           {section === 'devices' && (
             <div className="profile-section-view" key="devices">
-              <h1 className="profile-page-heading">Руны устройств</h1>
-              <p className="profile-page-lead">
-                Каждое подключённое устройство получает собственную подписанную руну и отображается
-                в слотах вашей карточки профиля. Любое устройство можно мгновенно отозвать.
-              </p>
+              <h1 className="profile-page-heading">{t('deviceRunesTitle')}</h1>
+              <p className="profile-page-lead">{t('devicesLead')}</p>
 
               <div style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {profile.devices.map((dev) => (
@@ -443,7 +428,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         }}
                       >
                         <Shield size={12} />
-                        Текущее
+                        {t('currentDeviceTag')}
                       </span>
                     ) : (
                       <button
@@ -453,7 +438,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         onClick={() => onRevokeDevice(dev.id)}
                       >
                         <Trash2 size={12.5} />
-                        <span>Разбить руну</span>
+                        <span>{t('revokeDeviceBtn')}</span>
                       </button>
                     )}
                   </div>
@@ -467,9 +452,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     onClick={() => setShowPairQr((v) => !v)}
                   >
                     <QrCode size={14} />
-                    <span>
-                      {showPairQr ? 'Скрыть код сопряжения' : 'Высечь руну нового устройства'}
-                    </span>
+                    <span>{showPairQr ? t('hidePairingCode') : t('carveNewDeviceRune')}</span>
                   </button>
                 </div>
 
@@ -481,7 +464,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       variant="crystal"
                     />
                     <p style={{ margin: '12px 0', fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
-                      Одноразовый код действует 2 минуты. На новом устройстве задаётся свой локальный пароль.
+                      {t('pairingHint')}
                     </p>
                     <div style={{ display: 'flex', gap: 8, width: '100%' }}>
                       <input
@@ -489,7 +472,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         style={{ height: 32, fontSize: 12.5 }}
                         value={newDeviceLabel}
                         onChange={(e) => setNewDeviceLabel(e.target.value)}
-                        placeholder="Название устройства (например, iPad)"
+                        placeholder={t('newDevicePlaceholder')}
                       />
                       <button
                         type="button"
@@ -498,7 +481,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         onClick={handlePairDemoDevice}
                       >
                         <Plus size={13} />
-                        <span>Привязать</span>
+                        <span>{t('pairBtn')}</span>
                       </button>
                       <button
                         type="button"

@@ -21,6 +21,7 @@ import {
   LOCAL_PROFILES,
   NODES,
 } from './data/mockData';
+import { Locale, useI18n } from './i18n';
 import {
   AudioQualityPreset,
   canDowngradeChatLevel,
@@ -41,7 +42,6 @@ import {
   MessageAttachment,
   NodeDescriptor,
   PairedDevice,
-  PRIVACY_META,
   PrivacyLevel,
   UserPrivacySettingsConfig,
   VaultSyncMode,
@@ -75,14 +75,20 @@ function formatNowTime(): string {
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
 
-const PREVIEW_SEED_WORDS = [
+const PREVIEW_SEED_WORDS_RU = [
   'север', 'базальт', 'железо', 'очаг', 'мороз', 'руна', 'кедр', 'ледник',
   'молот', 'фьорд', 'искра', 'гранит', 'щит', 'гавань', 'фонарь', 'клинок',
   'кварц', 'ворон', 'ясень', 'маяк', 'вершина', 'долина', 'сосна', 'камень',
 ];
 
-function generatePreviewMnemonic(count: 12 | 24): string {
-  const pool = [...PREVIEW_SEED_WORDS];
+const PREVIEW_SEED_WORDS_EN = [
+  'frost', 'basalt', 'iron', 'hearth', 'north', 'rune', 'cedar', 'glacier',
+  'anvil', 'fjord', 'ember', 'granite', 'shield', 'harbor', 'lantern', 'blade',
+  'quartz', 'raven', 'timber', 'beacon', 'summit', 'valley', 'spruce', 'stone',
+];
+
+function generatePreviewMnemonic(count: 12 | 24, locale: Locale): string {
+  const pool = [...(locale === 'en' ? PREVIEW_SEED_WORDS_EN : PREVIEW_SEED_WORDS_RU)];
   for (let i = pool.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));
     [pool[i], pool[j]] = [pool[j], pool[i]];
@@ -91,11 +97,12 @@ function generatePreviewMnemonic(count: 12 | 24): string {
 }
 
 export const App: React.FC = () => {
+  const { locale, t, privacyMeta } = useI18n();
+
   const [locked, setLocked] = useState(false);
   const [profiles, setProfiles] = useState<LocalProfile[]>(LOCAL_PROFILES);
   const [activeProfileId, setActiveProfileId] = useState(LOCAL_PROFILES[0].id);
 
-  // Live rune-daemon IPC connection state
   const [daemonStatus, setDaemonStatus] = useState<DaemonConnectionStatus>('preview');
   const [daemonDetail, setDaemonDetail] = useState<string | undefined>(undefined);
   const [daemonConfig, setDaemonConfig] = useState<DaemonConnectionConfig>(() =>
@@ -162,7 +169,6 @@ export const App: React.FC = () => {
     }, 2800);
   }, []);
 
-  // Global Cmd/Ctrl+K shortcut for Local RAM Search + Escape closes open modals
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && !locked) {
@@ -185,7 +191,6 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [locked]);
 
-  // Automatic local TTL expiration sweeper (removes expired messages cleanly)
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = Date.now();
@@ -203,7 +208,6 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Subscribe to daemon IPC status & live v2 push events
   useEffect(() => {
     const offStatus = daemonClient.onStatusChange((status, detail) => {
       setDaemonStatus(status);
@@ -219,7 +223,7 @@ export const App: React.FC = () => {
         case 'account_wiped':
           setSecretUnlocked(false);
           setLocked(true);
-          notify(`Аварийное стирание выполнено: ${ev.reason}`);
+          notify(ev.reason);
           break;
         case 'dm_chat_created': {
           const level = fromWirePrivacy(ev.chat_level);
@@ -230,12 +234,12 @@ export const App: React.FC = () => {
                 id: ev.chat_id,
                 peerId: ev.peer,
                 peerRuneId: ev.peer,
-                peerName: `Контакт ${ev.peer.slice(0, 6)}`,
+                peerName: `${ev.peer.slice(0, 6)}`,
                 peerStatus: 'online',
                 chatType: level,
                 title: ev.title ?? undefined,
                 unreadCount: 1,
-                lastMessagePreview: `Создан чат (${PRIVACY_META[level].title})`,
+                lastMessagePreview: privacyMeta[level].title,
                 lastActivity: formatNowTime(),
               },
               ...prev,
@@ -252,12 +256,12 @@ export const App: React.FC = () => {
                 : c,
             ),
           );
-          notify(`Уровень приватности чата изменён: ${PRIVACY_META[newLvl].title}`);
+          notify(`${t('toastChatDowngraded')} ${privacyMeta[newLvl].title}`);
           break;
         }
         case 'voice_state_updated':
           if (ev.transferred_from_other_device) {
-            notify('Голосовой звонок перенесён на активное устройство');
+            notify(t('toastVoiceTransferred'));
           }
           break;
         case 'super_secret_burned':
@@ -268,10 +272,10 @@ export const App: React.FC = () => {
             }
             return prev;
           });
-          notify('Эфемерная сессия сожжена');
+          notify(t('toastBurnedBoth'));
           break;
         case 'error':
-          notify(`Ошибка: ${ev.message}`);
+          notify(ev.message);
           break;
         default:
           break;
@@ -282,7 +286,7 @@ export const App: React.FC = () => {
       offStatus();
       offEvents();
     };
-  }, [notify]);
+  }, [notify, privacyMeta, t]);
 
   const currentUser = useMemo(
     () => profiles.find((p) => p.id === activeProfileId) ?? profiles[0],
@@ -335,12 +339,8 @@ export const App: React.FC = () => {
   );
 
   const mentionCandidates = useMemo(() => {
-    if (mode === 'guild') {
-      return activeGuild.members.map((m) => m.displayName);
-    }
-    if (mode === 'group' && activeGroup) {
-      return activeGroup.members.map((m) => m.displayName);
-    }
+    if (mode === 'guild') return activeGuild.members.map((m) => m.displayName);
+    if (mode === 'group' && activeGroup) return activeGroup.members.map((m) => m.displayName);
     return [activeDm.peerName];
   }, [mode, activeGuild, activeGroup, activeDm]);
 
@@ -363,19 +363,19 @@ export const App: React.FC = () => {
       const name = peer?.petname || c.peerName;
       map[c.id] = {
         scopeId: c.id,
-        label: `${name} (${c.title || PRIVACY_META[c.chatType].title})`,
+        label: `${name} (${c.title || privacyMeta[c.chatType].title})`,
         kind: 'dm',
       };
     }
     for (const grp of groups) {
       map[grp.id] = {
         scopeId: grp.id,
-        label: `Группа «${grp.localAlias || grp.name}»`,
+        label: `${t('groupLabelShort')} «${grp.localAlias || grp.name}»`,
         kind: 'group',
       };
     }
     return map;
-  }, [guilds, dmChats, contacts, groups]);
+  }, [guilds, dmChats, contacts, groups, privacyMeta, t]);
 
   const canDowngradeActiveGroup = useMemo(() => {
     if (!activeGroup) return false;
@@ -387,7 +387,7 @@ export const App: React.FC = () => {
   const handleConnectDaemon = async (cfg: DaemonConnectionConfig) => {
     setDaemonConfig(cfg);
     const health = await daemonClient.connect(cfg);
-    notify(`Подключено к локальному демону v${health.daemon_version}`);
+    notify(`${t('toastConnectedDaemon')} v${health.daemon_version}`);
     try {
       const evs = await daemonClient.sendCommand({ type: 'list_local_profiles' });
       const listEv = evs.find((e) => e.type === 'local_profiles');
@@ -396,8 +396,8 @@ export const App: React.FC = () => {
           const mapped: LocalProfile[] = listEv.profiles.map((p) => ({
             id: p.profile_id,
             displayName: p.display_name,
-            title: 'Профиль локального демона',
-            bio: 'Связано с локальным демоном Rune.',
+            title: 'Rune',
+            bio: '',
             runeId: p.rune_id,
             status: 'online',
             biometricEnabled: p.biometric_enabled,
@@ -405,10 +405,10 @@ export const App: React.FC = () => {
             devices: [
               {
                 id: 'dev-daemon-local',
-                label: 'Текущее устройство',
+                label: t('currentDeviceTag'),
                 runeId: 'othala',
                 activeNow: true,
-                lastSeen: 'Сейчас в сети',
+                lastSeen: t('onlineShort'),
               },
             ],
           }));
@@ -416,7 +416,7 @@ export const App: React.FC = () => {
         });
       }
     } catch {
-      // Keep existing profiles if listing failed.
+      // Keep existing profiles.
     }
   };
 
@@ -424,7 +424,7 @@ export const App: React.FC = () => {
     daemonClient.disconnect(true);
     clearSessionDaemonConfig();
     setDaemonConfig({ baseUrl: daemonConfig.baseUrl, token: '' });
-    notify('Переключено в режим автономного превью');
+    notify(t('toastPreviewMode'));
   };
 
   const handleToggleDeafen = () => {
@@ -482,7 +482,7 @@ export const App: React.FC = () => {
         settings: merged,
       });
     }
-    notify('Настройки приватности обновлены');
+    notify(t('toastPrivacyUpdated'));
   };
 
   const handleSetPeerVolume = (peerId: string, volume: number) => {
@@ -505,17 +505,17 @@ export const App: React.FC = () => {
       label,
       runeId,
       activeNow: false,
-      lastSeen: 'Привязано только что',
+      lastSeen: locale === 'en' ? 'Paired just now' : 'Привязано только что',
       fingerprint: `ed25519:${Math.random().toString(16).slice(2, 6)}…${Math.random().toString(16).slice(2, 6)}`,
     };
     handleUpdateProfile({ devices: [...currentUser.devices, newDev] });
-    notify(`Руна устройства «${label}» высечена и добавлена в профиль`);
+    notify(t('toastDeviceAdded'));
   };
 
   const handleRevokeDevice = (deviceId: string) => {
     const nextDevices = currentUser.devices.filter((d) => d.id !== deviceId);
     handleUpdateProfile({ devices: nextDevices });
-    notify('Руна устройства разбита и отозвана из всех групп');
+    notify(t('toastDeviceRevoked'));
   };
 
   const handleSendMessage = (
@@ -529,7 +529,6 @@ export const App: React.FC = () => {
     const now = formatNowTime();
     const expiresAtMs = ttlSecs ? Date.now() + ttlSecs * 1000 : undefined;
 
-    // Auto-generate encrypted sender-side link preview when enabled and not Secret/SuperSecret
     let linkPreview: ChatMessage['linkPreview'];
     if (
       currentUser.privacySettings.auto_link_previews &&
@@ -543,8 +542,8 @@ export const App: React.FC = () => {
         linkPreview = {
           url,
           siteName: host,
-          title: `Предпросмотр ссылки (${host})`,
-          description: 'Превью собрано и зашифровано отправителем — получатель не делает внешних запросов.',
+          title: `${t('encryptedPreviewFallback')} (${host})`,
+          description: t('linkPreviewsDesc'),
         };
       }
     }
@@ -572,7 +571,7 @@ export const App: React.FC = () => {
     setFreshMessageId(newMsg.id);
 
     const previewText = voiceNote
-      ? 'Голосовое сообщение'
+      ? t('voiceMessageLabel')
       : attachment
         ? attachment.filename
         : body;
@@ -616,14 +615,13 @@ export const App: React.FC = () => {
     }
   };
 
-  /** v2 Unilateral 1-click chat privacy downgrade (from composer privacy button) */
   const handleDowngradeActiveChat = (newLevel: PrivacyLevel) => {
     const now = formatNowTime();
     if (mode === 'dm') {
       const fromLevel = activeDm.chatType;
       if (!canDowngradeChatLevel(fromLevel, newLevel)) return;
       if (fromLevel === 'secret' && !secretUnlocked) {
-        notify('Сначала разблокируйте секретный слой паролем');
+        notify(t('toastUnlockSecretFirst'));
         return;
       }
       setDmChats((prev) =>
@@ -637,20 +635,20 @@ export const App: React.FC = () => {
             id: `sys-${Date.now()}`,
             scopeId: activeDm.id,
             senderId: 'system',
-            senderName: 'Система',
+            senderName: 'System',
             isSystem: true,
             privacyLevel: newLevel,
             createdAt: now,
-            body: `Уровень чата понижен: ${PRIVACY_META[fromLevel].title} → ${PRIVACY_META[newLevel].title}. Старые сообщения сохранили исходную защиту.`,
+            body: `${t('sysDowngradedChat')} ${privacyMeta[fromLevel].title} → ${privacyMeta[newLevel].title}. ${t('sysDowngradedTail')}`,
           },
         ],
       }));
-      notify(`Уровень чата понижен до «${PRIVACY_META[newLevel].title}»`);
+      notify(`${t('toastChatDowngraded')} ${privacyMeta[newLevel].title}`);
     } else if (mode === 'group' && activeGroup) {
       const fromLevel = activeGroup.chatType;
       if (!canDowngradeChatLevel(fromLevel, newLevel) || newLevel === 'super_secret') return;
       if (!canDowngradeActiveGroup) {
-        notify('Нет права на понижение приватности этой группы');
+        notify(t('toastNoGroupDowngradePerm'));
         return;
       }
       setGroups((prev) =>
@@ -668,15 +666,15 @@ export const App: React.FC = () => {
             id: `sys-${Date.now()}`,
             scopeId: activeGroup.id,
             senderId: 'system',
-            senderName: 'Система',
+            senderName: 'System',
             isSystem: true,
             privacyLevel: newLevel,
             createdAt: now,
-            body: `Уровень группы понижен: ${PRIVACY_META[fromLevel].title} → ${PRIVACY_META[newLevel].title}.`,
+            body: `${t('sysDowngradedGroup')} ${privacyMeta[fromLevel].title} → ${privacyMeta[newLevel].title}.`,
           },
         ],
       }));
-      notify(`Уровень группы понижен до «${PRIVACY_META[newLevel].title}»`);
+      notify(`${t('toastGroupDowngraded')} ${privacyMeta[newLevel].title}`);
     }
   };
 
@@ -686,7 +684,7 @@ export const App: React.FC = () => {
     hideOriginalSender: boolean,
   ) => {
     if (!forwardMessage || !canForwardMessage(forwardMessage.privacyLevel)) {
-      notify('Пересылка запрещена для Секретных и Эфемерных сообщений');
+      notify(t('toastForwardBlocked'));
       return;
     }
     const now = formatNowTime();
@@ -710,7 +708,7 @@ export const App: React.FC = () => {
       ...prev,
       [targetScopeId]: [...(prev[targetScopeId] ?? []), forwarded],
     }));
-    notify(`Переслано в ${targetLabel}`);
+    notify(`${t('toastForwardedTo')} ${targetLabel}`);
   };
 
   const handlePickFile = (
@@ -719,11 +717,7 @@ export const App: React.FC = () => {
   ) => {
     const sizeMb = fileInfo.sizeBytes / (1024 * 1024);
     if (sizeMb > homeNodeLimitMb && privacyLevel === 'common') {
-      setPendingLargeFile({
-        ...fileInfo,
-        sizeMb,
-        privacyLevel,
-      });
+      setPendingLargeFile({ ...fileInfo, sizeMb, privacyLevel });
       return;
     }
 
@@ -736,11 +730,7 @@ export const App: React.FC = () => {
       storageNode: privacyLevel === 'common' ? activeGuild.primaryNode : undefined,
     };
     handleSendMessage('', privacyLevel, undefined, attachment);
-    notify(
-      privacyLevel === 'common'
-        ? `Файл «${fileInfo.filename}» зашифрован и отправлен`
-        : `Файл «${fileInfo.filename}» отправлен напрямую без узла`,
-    );
+    notify(privacyLevel === 'common' ? t('toastFileSentNode') : t('toastFileSentDirect'));
   };
 
   const handleConfirmLargeFile = (
@@ -753,7 +743,7 @@ export const App: React.FC = () => {
       strategy === 'manual_node'
         ? selectedNode?.name
         : strategy === 'auto_public_node'
-          ? 'Публичный узел #01 (авто)'
+          ? 'pub-01.rune.network'
           : undefined;
 
     const attachment: MessageAttachment = {
@@ -769,8 +759,8 @@ export const App: React.FC = () => {
     setPendingLargeFile(null);
     notify(
       strategy === 'p2p_only'
-        ? 'Файл передаётся напрямую между устройствами (0 байт на узле)'
-        : `Файл зашифрован и размещён на: ${storageNode}`,
+        ? t('toastFileP2p')
+        : `${t('toastFileStoredOn')} ${storageNode}`,
     );
   };
 
@@ -812,8 +802,8 @@ export const App: React.FC = () => {
       isOwner: true,
       unreadTotal: 0,
       roles: [
-        { id: 'owner', name: 'Хранители' },
-        { id: 'member', name: 'Участники' },
+        { id: 'owner', name: locale === 'en' ? 'Keepers' : 'Хранители' },
+        { id: 'member', name: locale === 'en' ? 'Members' : 'Участники' },
       ],
       members: [
         {
@@ -829,15 +819,15 @@ export const App: React.FC = () => {
       channels: [
         {
           id: chId,
-          name: 'общий',
+          name: locale === 'en' ? 'general' : 'общий',
           kind: 'text',
           category: 'Текстовые',
-          topic: 'Общий зал гильдии',
+          topic: name,
           privacyType: 'common',
         },
         {
           id: `vc-${id}-voice`,
-          name: 'Голосовой зал',
+          name: t('voiceHallDefault'),
           kind: 'voice',
           category: 'Голосовые',
           voicePeers: [],
@@ -848,7 +838,7 @@ export const App: React.FC = () => {
     setActiveChannelByGuild((prev) => ({ ...prev, [id]: chId }));
     setActiveGuildId(id);
     setMode('guild');
-    notify(`Гильдия «${name}» создана`);
+    notify(`${t('toastGuildCreated')}: «${name}»`);
   };
 
   const handleJoinExploreGuild = (item: ExploreGuildItem) => {
@@ -870,7 +860,7 @@ export const App: React.FC = () => {
       joinPolicy: item.joinPolicy,
       historyVisibility: 'Shared',
       unreadTotal: 0,
-      roles: [{ id: 'member', name: 'Участники' }],
+      roles: [{ id: 'member', name: locale === 'en' ? 'Members' : 'Участники' }],
       members: [
         {
           id: 'me',
@@ -885,7 +875,7 @@ export const App: React.FC = () => {
       channels: [
         {
           id: chId,
-          name: 'общий',
+          name: locale === 'en' ? 'general' : 'общий',
           kind: 'text',
           category: 'Текстовые',
           topic: item.description,
@@ -897,7 +887,7 @@ export const App: React.FC = () => {
     setActiveChannelByGuild((prev) => ({ ...prev, [item.id]: chId }));
     setActiveGuildId(item.id);
     setMode('guild');
-    notify(`Вы вступили в открытую гильдию «${item.name}»`);
+    notify(`${t('toastJoinedPublicGuild')}: «${item.name}»`);
   };
 
   const handleCreateChannel = (
@@ -918,10 +908,7 @@ export const App: React.FC = () => {
                   name,
                   kind,
                   category: kind === 'voice' ? 'Голосовые' : 'Текстовые',
-                  topic:
-                    kind === 'text'
-                      ? `Канал уровня «${PRIVACY_META[privacyType].title}»`
-                      : undefined,
+                  topic: kind === 'text' ? privacyMeta[privacyType].title : undefined,
                   privacyType: kind === 'text' ? privacyType : undefined,
                   voicePeers: kind === 'voice' ? [] : undefined,
                 },
@@ -933,7 +920,7 @@ export const App: React.FC = () => {
     if (kind === 'text') {
       setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }));
     }
-    notify(`Канал «${name}» создан`);
+    notify(`${t('toastChannelCreated')}: «${name}»`);
   };
 
   const handleImportContactRune = (link: string): Contact | null => {
@@ -948,7 +935,9 @@ export const App: React.FC = () => {
       .slice(0, 18);
     const displayName = labelRaw
       ? labelRaw.charAt(0).toUpperCase() + labelRaw.slice(1)
-      : 'Новый контакт';
+      : locale === 'en'
+        ? 'New contact'
+        : 'Новый контакт';
     const newContact: Contact = {
       id: `contact-${Date.now()}`,
       displayName,
@@ -957,19 +946,18 @@ export const App: React.FC = () => {
       devices: [
         {
           id: `dev-c-${Date.now()}`,
-          label: 'Основное устройство',
+          label: t('slotPrimary'),
           runeId: 'algiz',
           activeNow: true,
-          lastSeen: 'Сейчас в сети',
+          lastSeen: t('onlineShort'),
         },
       ],
     };
     setContacts((prev) => [newContact, ...prev]);
-    notify(`Контакт «${displayName}» добавлен по личной руне`);
+    notify(`${t('toastContactAdded')}: ${displayName}`);
     return newContact;
   };
 
-  /** v2 1-click DM chat creation under a friend's sub-list (no confirmation required) */
   const handleCreateDmChat = (
     contact: Contact,
     chatType: PrivacyLevel,
@@ -983,9 +971,9 @@ export const App: React.FC = () => {
       peerName: contact.petname || contact.displayName,
       peerStatus: contact.status,
       chatType,
-      title: title || PRIVACY_META[chatType].title,
+      title: title || privacyMeta[chatType].title,
       unreadCount: 0,
-      lastMessagePreview: `Чат уровня «${PRIVACY_META[chatType].title}»`,
+      lastMessagePreview: privacyMeta[chatType].title,
       lastActivity: formatNowTime(),
     };
 
@@ -1001,10 +989,9 @@ export const App: React.FC = () => {
         title: title ?? null,
       });
     }
-    notify(`Чат с ${contact.petname || contact.displayName} (${PRIVACY_META[chatType].title}) создан`);
+    notify(`${t('toastDmCreated')}: ${contact.petname || contact.displayName}`);
   };
 
-  /** v2 1-click Group DM creation */
   const handleCreateGroup = (
     name: string,
     members: Contact[],
@@ -1018,7 +1005,7 @@ export const App: React.FC = () => {
       ownerId: 'me',
       version: 1,
       unreadCount: 0,
-      lastMessagePreview: 'Группа создана',
+      lastMessagePreview: t('toastGroupCreated'),
       lastActivity: formatNowTime(),
       members: [
         {
@@ -1042,7 +1029,7 @@ export const App: React.FC = () => {
     setGroups((prev) => [newGroup, ...prev]);
     setActiveGroupId(id);
     setMode('group');
-    notify(`Группа «${name}» (${PRIVACY_META[chatType].title}) создана`);
+    notify(`${t('toastGroupCreated')}: «${name}»`);
   };
 
   const handleToggleGroupPerm = (groupId: string, memberId: string, permBit: number) => {
@@ -1059,7 +1046,7 @@ export const App: React.FC = () => {
           : g,
       ),
     );
-    notify('Права участника обновлены в один клик');
+    notify(t('toastGroupPermUpdated'));
   };
 
   const handleInviteToGroup = (groupId: string, contact: Contact) => {
@@ -1084,7 +1071,7 @@ export const App: React.FC = () => {
           : g,
       ),
     );
-    notify(`${contact.petname || contact.displayName} добавлен(а) в группу`);
+    notify(`${t('toastGroupMemberAdded')}: ${contact.petname || contact.displayName}`);
   };
 
   const handleKickFromGroup = (groupId: string, memberId: string) => {
@@ -1099,14 +1086,14 @@ export const App: React.FC = () => {
           : g,
       ),
     );
-    notify('Участник исключён · ключи группы обновлены');
+    notify(t('toastGroupMemberKicked'));
   };
 
   const handleLeaveGroup = (groupId: string) => {
     setGroups((prev) => prev.filter((g) => g.id !== groupId));
     setActiveGroupId(null);
     setMode('dm');
-    notify('Вы покинули группу');
+    notify(t('toastLeftGroup'));
   };
 
   const handleApproveKnock = (knockId: string) => {
@@ -1123,17 +1110,17 @@ export const App: React.FC = () => {
                 {
                   id: knock.applicantId,
                   displayName: knock.applicantName,
-                  title: 'Новый участник',
+                  title: locale === 'en' ? 'New member' : 'Новый участник',
                   bio: knock.introText,
                   roleId: g.roles[g.roles.length - 1]?.id ?? 'member',
                   status: 'online',
                   devices: [
                     {
                       id: `dev-k-${Date.now()}`,
-                      label: 'Основное устройство',
+                      label: t('slotPrimary'),
                       runeId: 'ansuz',
                       activeNow: true,
-                      lastSeen: 'Сейчас в сети',
+                      lastSeen: t('onlineShort'),
                     },
                   ],
                 },
@@ -1142,7 +1129,7 @@ export const App: React.FC = () => {
           : g,
       ),
     );
-    notify(`Заявка ${knock.applicantName} одобрена — отправлен ключ доступа`);
+    notify(t('toastKnockApproved'));
   };
 
   const handleRejectKnock = (knockId: string) => {
@@ -1156,7 +1143,7 @@ export const App: React.FC = () => {
           : g,
       ),
     );
-    notify('Заявка отклонена');
+    notify(t('toastKnockRejected'));
   };
 
   const handleMigrateGuildNode = (newHost: string) => {
@@ -1167,7 +1154,7 @@ export const App: React.FC = () => {
           : g,
       ),
     );
-    notify(`Гильдия перенесена на ${newHost} · история синхронизируется из кэшей`);
+    notify(`${t('toastGuildMigrated')} (${newHost})`);
   };
 
   const handleBanMember = (member: GuildMember) => {
@@ -1183,7 +1170,7 @@ export const App: React.FC = () => {
       ),
     );
     setInspectedMember(null);
-    notify(`${member.displayName} исключён · ключи обновлены (эпоха #${activeGuild.mlsEpoch + 1})`);
+    notify(`${t('toastMemberBanned')} (${member.displayName})`);
   };
 
   const handleCycleMemberRole = (member: GuildMember) => {
@@ -1204,7 +1191,7 @@ export const App: React.FC = () => {
       ),
     );
     setInspectedMember({ ...member, roleId: nextRole.id });
-    notify(`Роль ${member.displayName}: ${nextRole.name}`);
+    notify(`${t('toastRoleChanged')} ${nextRole.name}`);
   };
 
   const handleJumpToSearchDest = (dest: SearchDestination) => {
@@ -1221,7 +1208,6 @@ export const App: React.FC = () => {
     }
   };
 
-  // Auth handlers
   const handleUnlock = async (
     profileId: string | null,
     password: string,
@@ -1233,9 +1219,7 @@ export const App: React.FC = () => {
         password,
       });
       const errEv = evs.find((e) => e.type === 'error');
-      if (errEv && errEv.type === 'error') {
-        return { ok: false, error: errEv.message };
-      }
+      if (errEv && errEv.type === 'error') return { ok: false, error: errEv.message };
       const unlockedEv = evs.find((e) => e.type === 'profile_unlocked');
       if (unlockedEv && unlockedEv.type === 'profile_unlocked') {
         setActiveProfileId(unlockedEv.profile_id);
@@ -1244,7 +1228,7 @@ export const App: React.FC = () => {
       }
       const wipedEv = evs.find((e) => e.type === 'account_wiped');
       if (wipedEv && wipedEv.type === 'account_wiped') {
-        return { ok: false, error: `Сработало стирание: ${wipedEv.reason}` };
+        return { ok: false, error: wipedEv.reason };
       }
     }
 
@@ -1267,7 +1251,7 @@ export const App: React.FC = () => {
       });
       setActiveProfileId(target.id);
       setLocked(false);
-      notify('Сработал тревожный пароль — защищённые чаты очищены');
+      notify(t('toastDuressTriggered'));
       return { ok: true };
     }
 
@@ -1297,8 +1281,8 @@ export const App: React.FC = () => {
         const createdProfile: LocalProfile = {
           id: createdEv.profile_id,
           displayName: params.displayName,
-          title: 'Новая личность',
-          bio: 'Ключи сгенерированы локально.',
+          title: t('newIdentityHeading'),
+          bio: '',
           runeId: createdEv.rune_id,
           status: 'online',
           biometricEnabled: false,
@@ -1307,10 +1291,10 @@ export const App: React.FC = () => {
           devices: [
             {
               id: `dev-${Date.now()}`,
-              label: 'Текущее устройство',
+              label: t('currentDeviceTag'),
               runeId: 'othala',
               activeNow: true,
-              lastSeen: 'Сейчас в сети',
+              lastSeen: t('onlineShort'),
             },
           ],
         };
@@ -1327,12 +1311,12 @@ export const App: React.FC = () => {
     const tag = Math.random().toString(36).slice(2, 6);
     const slug = params.displayName.toLowerCase().replace(/\s+/g, '').slice(0, 10) || 'rune';
     const runeId = `${slug}#${tag}`;
-    const mnemonic = generatePreviewMnemonic(params.wordCount);
+    const mnemonic = generatePreviewMnemonic(params.wordCount, locale);
     const newProfile: LocalProfile = {
       id,
       displayName: params.displayName,
-      title: 'Путник Севера',
-      bio: 'Новая личность Rune.',
+      title: 'Rune',
+      bio: '',
       runeId,
       status: 'online',
       biometricEnabled: true,
@@ -1341,10 +1325,10 @@ export const App: React.FC = () => {
       devices: [
         {
           id: `dev-${Date.now()}`,
-          label: 'Текущее устройство',
+          label: t('currentDeviceTag'),
           runeId: 'othala',
           activeNow: true,
-          lastSeen: 'Сейчас в сети',
+          lastSeen: t('onlineShort'),
         },
       ],
     };
@@ -1376,7 +1360,6 @@ export const App: React.FC = () => {
       if (unlocked && unlocked.type === 'profile_unlocked') {
         setActiveProfileId(unlocked.profile_id);
         setLocked(false);
-        notify('Профиль восстановлен по Перворуне');
         return { ok: true };
       }
     }
@@ -1385,8 +1368,8 @@ export const App: React.FC = () => {
     const recovered: LocalProfile = {
       id,
       displayName: params.displayName,
-      title: params.mode === 'qr' ? 'Сопряжённое устройство' : 'Восстановлен из сейфа',
-      bio: 'Личность и социальный граф восстановлены.',
+      title: 'Rune',
+      bio: '',
       runeId: `${params.displayName.toLowerCase().replace(/\s+/g, '').slice(0, 8)}#r9v2`,
       status: 'online',
       biometricEnabled: true,
@@ -1394,23 +1377,16 @@ export const App: React.FC = () => {
       devices: [
         {
           id: `dev-${Date.now()}`,
-          label: 'Текущее устройство',
+          label: t('currentDeviceTag'),
           runeId: 'ingwaz',
           activeNow: true,
-          lastSeen: 'Сейчас в сети',
+          lastSeen: t('onlineShort'),
         },
       ],
     };
     setProfiles((prev) => [...prev, recovered]);
     setActiveProfileId(id);
     setLocked(false);
-    notify(
-      params.mode === 'file'
-        ? 'Профиль импортирован из .rune-profile'
-        : params.mode === 'qr'
-          ? 'Устройство успешно сопряжено'
-          : 'Профиль восстановлен по Перворуне',
-    );
     return { ok: true };
   };
 
@@ -1431,7 +1407,7 @@ export const App: React.FC = () => {
     a.download = `${currentUser.displayName.toLowerCase()}.rune-profile`;
     a.click();
     URL.revokeObjectURL(url);
-    notify('Резервная копия .rune-profile сохранена');
+    notify(t('toastBackupExported'));
   };
 
   if (locked) {
@@ -1491,16 +1467,14 @@ export const App: React.FC = () => {
         peerVolumes={currentUser.privacySettings.peer_volumes}
         onChangeAudioPreset={(preset) => {
           setAudioPreset(preset);
-          notify('Пресет качества звука обновлён');
+          notify(t('toastAudioPresetUpdated'));
         }}
         onSetPeerVolume={handleSetPeerVolume}
         onToggleScreenShare={() => {
           setScreenSharing((v) => !v);
-          notify(!screenSharing ? 'Показ экрана включён' : 'Показ экрана остановлен');
+          notify(!screenSharing ? t('toastScreenShareOn') : t('toastScreenShareOff'));
         }}
-        onTransferVoiceToThisDevice={() => {
-          notify('Голосовая сессия перенесена на текущее устройство');
-        }}
+        onTransferVoiceToThisDevice={() => notify(t('toastVoiceTransferred'))}
         onSelectChannel={(chId) =>
           setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }))
         }
@@ -1533,28 +1507,28 @@ export const App: React.FC = () => {
           setContacts((prev) =>
             prev.map((c) => (c.id === peerId ? { ...c, pinned: !c.pinned } : c)),
           );
-          notify('Закрепление контакта обновлено');
+          notify(t('toastPinUpdated'));
         }}
         onRenameFriendLocal={(peerId, currentName) => {
-          const next = window.prompt('Локальное имя контакта (видно только вам):', currentName);
+          const next = window.prompt(t('toastLocalRenamePrompt'), currentName);
           if (next === null) return;
           setContacts((prev) =>
             prev.map((c) =>
               c.id === peerId ? { ...c, petname: next.trim() || undefined } : c,
             ),
           );
-          notify('Локальное имя сохранено');
+          notify(t('toastLocalRenameSaved'));
         }}
         onBlockFriend={(peerId) => {
           setContacts((prev) =>
             prev.map((c) => (c.id === peerId ? { ...c, blocked: true } : c)),
           );
-          notify('Пользователь добавлен в чёрный список');
+          notify(t('toastBlocked'));
         }}
         onRemoveFriend={(peerId) => {
           setContacts((prev) => prev.filter((c) => c.id !== peerId));
           setDmChats((prev) => prev.filter((c) => c.peerId !== peerId));
-          notify('Контакт удалён из друзей');
+          notify(t('toastFriendRemoved'));
         }}
         onPinGroup={(groupId) => {
           setGroups((prev) =>
@@ -1607,11 +1581,7 @@ export const App: React.FC = () => {
             });
           }
           setMessagesByScope((prev) => ({ ...prev, [currentScopeId]: [] }));
-          notify(
-            burnForBoth
-              ? 'Эфемерная сессия сожжена у обоих участников'
-              : 'Эфемерная сессия сожжена локально',
-          );
+          notify(burnForBoth ? t('toastBurnedBoth') : t('toastBurnedLocal'));
         }}
         onDowngradeChatPrivacy={handleDowngradeActiveChat}
         onOpenSearch={() => setShowSearchModal(true)}
@@ -1650,7 +1620,6 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Full-Screen Profile Page */}
       {showProfilePage && (
         <ProfilePage
           profile={currentUser}
@@ -1665,7 +1634,7 @@ export const App: React.FC = () => {
                 publish_to_nodes: [],
               });
             }
-            notify('Подписанная карточка профиля обновлена для друзей и узлов');
+            notify(t('toastProfilePublished'));
           }}
           onAddDevice={handleAddDevice}
           onRevokeDevice={handleRevokeDevice}
@@ -1673,7 +1642,6 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Member Profile Card Modal with real paired Device Runes */}
       {inspectedMember && (
         <div className="modal-backdrop" onClick={() => setInspectedMember(null)}>
           <div
@@ -1689,7 +1657,7 @@ export const App: React.FC = () => {
               type="button"
               className="icon-btn member-card-close"
               onClick={() => setInspectedMember(null)}
-              aria-label="Закрыть"
+              aria-label={t('close')}
             >
               <X size={15} />
             </button>
@@ -1719,7 +1687,7 @@ export const App: React.FC = () => {
                     }}
                   >
                     <MessageSquare size={14} />
-                    <span>Написать сообщение</span>
+                    <span>{t('sendMessageBtn')}</span>
                   </button>
 
                   {activeGuild.isOwner && (
@@ -1731,17 +1699,17 @@ export const App: React.FC = () => {
                         onClick={() => handleCycleMemberRole(inspectedMember)}
                       >
                         <Shield size={12.5} />
-                        <span>Сменить роль</span>
+                        <span>{t('changeRoleBtn')}</span>
                       </button>
                       <button
                         type="button"
                         className="btn-danger"
                         style={{ height: 32, fontSize: 12, padding: '0 12px' }}
                         onClick={() => handleBanMember(inspectedMember)}
-                        title="Исключить и обновить ключи гильдии"
+                        title={t('banMemberTitle')}
                       >
                         <UserMinus size={12.5} />
-                        <span>Исключить</span>
+                        <span>{t('banMemberBtn')}</span>
                       </button>
                     </div>
                   )}
@@ -1800,12 +1768,10 @@ export const App: React.FC = () => {
             if (daemonClient.isConnected()) {
               void daemonClient.sendCommand({ type: 'import_rune_link', link: code });
             }
-            notify('Руна приглашения принята — синхронизация гильдии…');
+            notify(t('toastInviteAccepted'));
           }}
           onJoinExploreGuild={handleJoinExploreGuild}
-          onSubmitKnock={(item) => {
-            notify(`Подписанная заявка в «${item.name}» отправлена администраторам`);
-          }}
+          onSubmitKnock={() => notify(t('toastKnockSent'))}
         />
       )}
 
@@ -1824,9 +1790,9 @@ export const App: React.FC = () => {
           contacts={contacts}
           nodes={NODES}
           onClose={() => setShowGuildManage(false)}
-          onInviteContact={(contact) => {
-            notify(`Приглашение отправлено: ${contact.petname || contact.displayName}`);
-          }}
+          onInviteContact={(contact) =>
+            notify(`${t('toastInviteSent')} ${contact.petname || contact.displayName}`)
+          }
           onApproveKnock={handleApproveKnock}
           onRejectKnock={handleRejectKnock}
           onToggleAutoFailover={() => {
@@ -1835,11 +1801,7 @@ export const App: React.FC = () => {
                 g.id === activeGuild.id ? { ...g, autoFailover: !g.autoFailover } : g,
               ),
             );
-            notify(
-              !activeGuild.autoFailover
-                ? 'Автоматический переезд на резервные узлы включён'
-                : 'Автоматический переезд выключен',
-            );
+            notify(!activeGuild.autoFailover ? t('toastFailoverOn') : t('toastFailoverOff'));
           }}
           onMigrateGuildNode={handleMigrateGuildNode}
           onNotify={notify}
@@ -1875,17 +1837,17 @@ export const App: React.FC = () => {
             setContacts((prev) =>
               prev.map((c) => (c.id === peerId ? { ...c, blocked: false } : c)),
             );
-            notify('Пользователь убран из чёрного списка');
+            notify(t('toastUnblocked'));
           }}
           onChangeVaultMode={(m) => {
             setVaultMode(m);
-            notify('Режим синхронизации сейфа обновлён');
+            notify(t('toastVaultModeUpdated'));
           }}
           onSyncVaultNow={() => {
             if (daemonClient.isConnected()) {
               void daemonClient.sendCommand({ type: 'sync_vault' });
             }
-            notify('Зашифрованный сейф синхронизирован');
+            notify(t('toastVaultSynced'));
           }}
           onExportProfileFile={handleExportProfileFile}
           onConfigureSecretPin={(pin) => {
@@ -1896,7 +1858,7 @@ export const App: React.FC = () => {
               });
             }
             handleUpdateProfile({ secretPinConfigured: true });
-            notify('Локальный пароль секретного слоя обновлён');
+            notify(t('toastSecretPinUpdated'));
           }}
           onChangeLocalPassword={async (oldPassword, newPassword) => {
             if (daemonClient.isConnected()) {
@@ -1906,7 +1868,7 @@ export const App: React.FC = () => {
                 new_password: newPassword,
               });
             }
-            notify('Локальный пароль устройства изменён мгновенно');
+            notify(t('toastLocalPassChanged'));
           }}
           onSaveWipePolicy={async (policy: WipePolicyConfig, duressPassword?: string) => {
             if (daemonClient.isConnected()) {
@@ -1916,7 +1878,7 @@ export const App: React.FC = () => {
               });
             }
             handleUpdateProfile({ wipePolicy: policy, duressPassword });
-            notify('Политика экстренного стирания сохранена');
+            notify(t('toastWipePolicySaved'));
           }}
           onDeleteAccount={async (deleteEverywhere, confirmPassword) => {
             if (daemonClient.isConnected()) {
@@ -1930,11 +1892,7 @@ export const App: React.FC = () => {
             setShowSettings(false);
             setSecretUnlocked(false);
             setLocked(true);
-            notify(
-              deleteEverywhere
-                ? 'Акт удаления опубликован — аккаунт удалён на всех устройствах'
-                : 'Локальный профиль удалён с этого устройства',
-            );
+            notify(deleteEverywhere ? t('toastDeletedEverywhere') : t('toastDeletedLocal'));
           }}
           onConnectDaemon={handleConnectDaemon}
           onDisconnectDaemon={handleDisconnectDaemon}

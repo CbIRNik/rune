@@ -8,22 +8,17 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import {
   ChatMessage,
   Contact,
   DirectChat,
   GroupChat,
   Guild,
-  PRIVACY_META,
   PrivacyLevel,
-  STATUS_LABEL,
 } from '../types/rune';
 import { PrivacyIcon } from './PrivacyIcon';
 import { AvatarMark } from './RuneEmblem';
-
-/* ==========================================================================
-   1. Create Group Chat Modal (v2 Group DM in 1 click)
-   ========================================================================== */
 
 interface CreateGroupModalProps {
   contacts: Contact[];
@@ -46,6 +41,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   onClose,
   onCreateGroup,
 }) => {
+  const { t, privacyMeta, statusLabel } = useI18n();
   const available = useMemo(() => contacts.filter((c) => !c.blocked), [contacts]);
   const [name, setName] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>(
@@ -71,8 +67,8 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h2 className="modal-title">Новая группа</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
+          <h2 className="modal-title">{t('createGroupModalTitle')}</h2>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
             <X size={16} />
           </button>
         </div>
@@ -80,20 +76,20 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div>
             <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
-              Название группы
+              {t('groupNameLabel')}
             </div>
             <input
               className="field-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Например, Команда запуска"
+              placeholder={t('groupNamePlaceholder')}
               autoFocus
             />
           </div>
 
           <div>
             <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
-              Участники ({selectedIds.length})
+              {t('groupMembersLabel')} ({selectedIds.length})
             </div>
             <div className="contact-vertical-list">
               {available.map((contact) => {
@@ -117,7 +113,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
                       <div className="contact-list-name">
                         {contact.petname || contact.displayName}
                       </div>
-                      <div className="contact-list-sub">{STATUS_LABEL[contact.status]}</div>
+                      <div className="contact-list-sub">{statusLabel[contact.status]}</div>
                     </div>
                     {selected && <Check size={14} color="var(--gold-hover)" />}
                   </button>
@@ -128,11 +124,11 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
 
           <div>
             <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 7 }}>
-              Уровень приватности группы
+              {t('groupPrivacyLabel')}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
               {GROUP_LEVELS.map((lvl) => {
-                const meta = PRIVACY_META[lvl];
+                const meta = privacyMeta[lvl];
                 const active = chatType === lvl;
                 return (
                   <button
@@ -163,14 +159,14 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="btn-ghost" onClick={onClose}>
-              Отмена
+              {t('cancel')}
             </button>
             <button
               type="submit"
               className="btn-primary"
               disabled={!name.trim() || selectedIds.length === 0}
             >
-              Создать группу
+              {t('createGroupBtn')}
             </button>
           </div>
         </form>
@@ -178,10 +174,6 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
     </div>
   );
 };
-
-/* ==========================================================================
-   2. Local RAM Full-Text Search Modal (v2 SearchMessages)
-   ========================================================================== */
 
 export interface SearchDestination {
   scopeId: string;
@@ -205,6 +197,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   onJumpToScope,
   onClose,
 }) => {
+  const { t } = useI18n();
   const [query, setQuery] = useState('');
   const [includeSecret, setIncludeSecret] = useState(false);
 
@@ -233,8 +226,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head" style={{ marginBottom: 12 }}>
-          <h2 className="modal-title">Локальный поиск по сообщениям</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
+          <h2 className="modal-title">{t('searchModalTitle')}</h2>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
             <X size={16} />
           </button>
         </div>
@@ -244,7 +237,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Поиск в оперативной памяти (без индекса на диске)..."
+            placeholder={t('searchModalPlaceholder')}
             autoFocus
           />
         </div>
@@ -260,11 +253,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           <label
             className="checkbox-row"
             style={{ opacity: secretUnlocked ? 1 : 0.48 }}
-            title={
-              secretUnlocked
-                ? 'Искать также по расшифрованным секретным сообщениям'
-                : 'Сначала разблокируйте секретный слой паролем устройства'
-            }
+            title={secretUnlocked ? t('includeSecretUnlockedTitle') : t('includeSecretLockedTitle')}
           >
             <input
               type="checkbox"
@@ -272,22 +261,22 @@ export const SearchModal: React.FC<SearchModalProps> = ({
               checked={includeSecret && secretUnlocked}
               onChange={(e) => setIncludeSecret(e.target.checked)}
             />
-            <span>Включая Секретные чаты</span>
+            <span>{t('includeSecretLabel')}</span>
             {!secretUnlocked && <Lock size={11.5} color="var(--text-faint)" />}
           </label>
           <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-            Найдено: {hits.length}
+            {t('foundCount')}: {hits.length}
           </span>
         </div>
 
         <div className="search-hits-list">
           {query.trim() === '' ? (
             <div style={{ padding: '26px 0', textAlign: 'center', fontSize: 12.5, color: 'var(--text-faint)' }}>
-              Введите слово или имя отправителя
+              {t('searchTypePrompt')}
             </div>
           ) : hits.length === 0 ? (
             <div style={{ padding: '26px 0', textAlign: 'center', fontSize: 12.5, color: 'var(--text-muted)' }}>
-              Совпадений не найдено
+              {t('searchNoResults')}
             </div>
           ) : (
             hits.map(({ msg, dest }) => (
@@ -306,7 +295,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                     <strong style={{ color: 'var(--text-strong)', fontWeight: 500 }}>
                       {msg.senderName}
                     </strong>
-                    <span style={{ color: 'var(--text-faint)' }}>в</span>
+                    <span style={{ color: 'var(--text-faint)' }}>{t('inPreposition')}</span>
                     <span style={{ color: 'var(--gold-hover)' }}>{dest.label}</span>
                   </span>
                   <span className="msg-time">{msg.createdAt}</span>
@@ -320,10 +309,6 @@ export const SearchModal: React.FC<SearchModalProps> = ({
     </div>
   );
 };
-
-/* ==========================================================================
-   3. Forward Message Modal (v2 ForwardMessage — forbidden on Secret/SuperSecret)
-   ========================================================================== */
 
 interface ForwardModalProps {
   message: ChatMessage;
@@ -346,6 +331,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
   onForward,
   onClose,
 }) => {
+  const { t, privacyMeta } = useI18n();
   const [hideSender, setHideSender] = useState(false);
 
   const targets = useMemo(() => {
@@ -354,7 +340,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
       out.push({
         scopeId: c.id,
         label: c.peerName,
-        sub: `${c.localAlias || c.title || PRIVACY_META[c.chatType].title} · ${PRIVACY_META[c.chatType].title}`,
+        sub: `${c.localAlias || c.title || privacyMeta[c.chatType].title} · ${privacyMeta[c.chatType].title}`,
         icon: 'dm',
       });
     }
@@ -362,7 +348,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
       out.push({
         scopeId: g.id,
         label: g.localAlias || g.name,
-        sub: `Группа · ${PRIVACY_META[g.chatType].title}`,
+        sub: `${t('groupLabelShort')} · ${privacyMeta[g.chatType].title}`,
         icon: 'group',
       });
     }
@@ -371,20 +357,20 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
         out.push({
           scopeId: ch.id,
           label: `${guild.name} / #${ch.name}`,
-          sub: 'Канал гильдии',
+          sub: t('guildChannelShort'),
           icon: 'guild',
         });
       }
     }
     return out;
-  }, [dmChats, groups, guilds]);
+  }, [dmChats, groups, guilds, privacyMeta, t]);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h2 className="modal-title">Переслать сообщение</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
+          <h2 className="modal-title">{t('forwardModalTitle')}</h2>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
             <X size={16} />
           </button>
         </div>
@@ -394,7 +380,8 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
             {message.senderName} · {message.createdAt}
           </div>
           <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
-            {message.body || (message.voiceNote ? 'Голосовое сообщение' : message.attachment?.filename)}
+            {message.body ||
+              (message.voiceNote ? t('voiceMessageLabel') : message.attachment?.filename)}
           </div>
         </div>
 
@@ -404,32 +391,32 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
             checked={hideSender}
             onChange={(e) => setHideSender(e.target.checked)}
           />
-          <span>Скрыть исходного отправителя</span>
+          <span>{t('hideOriginalSender')}</span>
         </label>
 
         <div className="contact-vertical-list" style={{ maxHeight: 240 }}>
-          {targets.map((t) => (
+          {targets.map((target) => (
             <button
               type="button"
-              key={t.scopeId}
+              key={target.scopeId}
               className="contact-list-row"
               onClick={() => {
-                onForward(t.scopeId, t.label, hideSender);
+                onForward(target.scopeId, target.label, hideSender);
                 onClose();
               }}
             >
               <span className="nav-row-icon" style={{ color: 'var(--gold-hover)' }}>
-                {t.icon === 'guild' ? (
+                {target.icon === 'guild' ? (
                   <Hash size={13.5} />
-                ) : t.icon === 'group' ? (
+                ) : target.icon === 'group' ? (
                   <Users size={13.5} />
                 ) : (
                   <CornerUpRight size={13.5} />
                 )}
               </span>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="contact-list-name">{t.label}</div>
-                <div className="contact-list-sub">{t.sub}</div>
+                <div className="contact-list-name">{target.label}</div>
+                <div className="contact-list-sub">{target.sub}</div>
               </div>
               <CornerUpRight size={13} color="var(--text-muted)" />
             </button>

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Compass, QrCode, Search, Send, Users, X } from 'lucide-react';
+import { useI18n } from '../i18n';
 import { ExploreGuildItem, Guild } from '../types/rune';
 import { GuildMark } from './RuneEmblem';
 
@@ -35,6 +36,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
   onJoinExploreGuild,
   onSubmitKnock,
 }) => {
+  const { t, policyLabel } = useI18n();
   const [tab, setTab] = useState<'create' | 'join' | 'explore'>('create');
   const [serverName, setServerName] = useState('');
   const [sigilSeed, setSigilSeed] = useState(SIGIL_SEEDS[0]);
@@ -43,7 +45,6 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
   const [autoFailover, setAutoFailover] = useState(true);
   const [inviteInput, setInviteInput] = useState('');
 
-  // Explore state
   const [exploreQuery, setExploreQuery] = useState('');
   const [knockTarget, setKnockTarget] = useState<ExploreGuildItem | null>(null);
   const [knockIntro, setKnockIntro] = useState('');
@@ -55,7 +56,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
       (g) =>
         g.name.toLowerCase().includes(q) ||
         g.description.toLowerCase().includes(q) ||
-        g.tags.some((t) => t.toLowerCase().includes(q)),
+        g.tags.some((tag) => tag.toLowerCase().includes(q)),
     );
   }, [exploreGuilds, exploreQuery]);
 
@@ -79,8 +80,8 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
     <div className="modal-backdrop" onClick={onClose}>
       <div className={`modal-card ${tab === 'explore' ? 'wide' : ''}`} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
-          <h2 className="modal-title">Гильдия</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
+          <h2 className="modal-title">{t('guildModalTitle')}</h2>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
             <X size={16} />
           </button>
         </div>
@@ -91,21 +92,21 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
             className={`modal-tab ${tab === 'create' ? 'active' : ''}`}
             onClick={() => setTab('create')}
           >
-            Создать
+            {t('tabCreate')}
           </button>
           <button
             type="button"
             className={`modal-tab ${tab === 'join' ? 'active' : ''}`}
             onClick={() => setTab('join')}
           >
-            По руне
+            {t('tabByRune')}
           </button>
           <button
             type="button"
             className={`modal-tab ${tab === 'explore' ? 'active' : ''}`}
             onClick={() => setTab('explore')}
           >
-            Обзор
+            {t('tabExplore')}
           </button>
         </div>
 
@@ -113,7 +114,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
           <form onSubmit={handleCreate} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div>
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-                Символ гильдии
+                {t('guildSymbolLabel')}
               </div>
               <div style={{ display: 'flex', gap: 10 }}>
                 {SIGIL_SEEDS.map((seed) => {
@@ -134,20 +135,20 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
 
             <div>
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
-                Название
+                {t('nameLabel')}
               </div>
               <input
                 className="field-input"
                 value={serverName}
                 onChange={(e) => setServerName(e.target.value)}
-                placeholder="Например, Северный круг"
+                placeholder={t('guildNamePlaceholder')}
                 autoFocus
               />
             </div>
 
             <div>
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-                Политика входа
+                {t('joinPolicyLabel')}
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
                 {POLICIES.map((p) => (
@@ -158,7 +159,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                     style={{ justifyContent: 'center', fontSize: 12.5, padding: '7px 10px' }}
                     onClick={() => setJoinPolicy(p)}
                   >
-                    {p}
+                    {policyLabel(p)}
                   </button>
                 ))}
               </div>
@@ -166,7 +167,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
 
             <div>
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-                История для новых участников
+                {t('historyVisLabel')}
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 <button
@@ -175,7 +176,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                   style={{ justifyContent: 'center', fontSize: 12, padding: '7px 10px' }}
                   onClick={() => setHistoryVisibility('Strict')}
                 >
-                  Только новые сообщения
+                  {t('historyStrict')}
                 </button>
                 <button
                   type="button"
@@ -183,7 +184,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                   style={{ justifyContent: 'center', fontSize: 12, padding: '7px 10px' }}
                   onClick={() => setHistoryVisibility('Shared')}
                 >
-                  Общая история
+                  {t('historyShared')}
                 </button>
               </div>
             </div>
@@ -194,15 +195,15 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                 checked={autoFailover}
                 onChange={(e) => setAutoFailover(e.target.checked)}
               />
-              <span>Автоматический переезд на резервный узел при падении основного</span>
+              <span>{t('autoFailoverCheck')}</span>
             </label>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn-ghost" onClick={onClose}>
-                Отмена
+                {t('cancel')}
               </button>
               <button type="submit" className="btn-primary" disabled={!serverName.trim()}>
-                Создать гильдию
+                {t('createGuildBtn')}
               </button>
             </div>
           </form>
@@ -211,15 +212,18 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
         {tab === 'join' && (
           <form onSubmit={handleJoin} style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
-              Вставьте руну гильдии (<code>rune://guild/...</code>), адрес узла (<code>rune://node/...</code>)
-              или отсканируйте рунический код от друга.
+              {t('joinByRuneDescBefore')}
+              <code>rune://guild/...</code>
+              {t('joinByRuneDescMid')}
+              <code>rune://node/...</code>
+              {t('joinByRuneDescAfter')}
             </p>
 
             <input
               className="field-input"
               value={inviteInput}
               onChange={(e) => setInviteInput(e.target.value)}
-              placeholder="rune://guild/... или rune://node/..."
+              placeholder={t('joinByRunePlaceholder')}
               autoFocus
             />
 
@@ -233,15 +237,15 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                 }}
               >
                 <QrCode size={14} />
-                <span>Сканировать код</span>
+                <span>{t('scanCodeBtn')}</span>
               </button>
 
               <div style={{ display: 'flex', gap: 8 }}>
                 <button type="button" className="btn-ghost" onClick={onClose}>
-                  Отмена
+                  {t('cancel')}
                 </button>
                 <button type="submit" className="btn-primary" disabled={!inviteInput.trim()}>
-                  Войти
+                  {t('join')}
                 </button>
               </div>
             </div>
@@ -255,7 +259,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
               <input
                 value={exploreQuery}
                 onChange={(e) => setExploreQuery(e.target.value)}
-                placeholder="Поиск публичных гильдий по названию или тегам..."
+                placeholder={t('explorePlaceholder')}
                 autoFocus
               />
             </div>
@@ -264,17 +268,17 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
               <div className="security-block">
                 <div className="security-block-head">
                   <Compass size={14} color="var(--gold-hover)" />
-                  <span>Заявка на вступление: «{knockTarget.name}»</span>
+                  <span>
+                    {t('knockHeading')} «{knockTarget.name}»
+                  </span>
                 </div>
-                <p className="security-block-desc">
-                  Заявка будет подписана вашим ключом личности и отправлена администраторам гильдии.
-                </p>
+                <p className="security-block-desc">{t('knockDesc')}</p>
                 <textarea
                   className="field-textarea"
                   rows={3}
                   value={knockIntro}
                   onChange={(e) => setKnockIntro(e.target.value)}
-                  placeholder="Коротко напишите о себе или зачем хотите вступить..."
+                  placeholder={t('knockPlaceholder')}
                 />
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
                   <button
@@ -286,7 +290,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                       setKnockIntro('');
                     }}
                   >
-                    Назад
+                    {t('back')}
                   </button>
                   <button
                     type="button"
@@ -301,7 +305,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                     }}
                   >
                     <Send size={13} />
-                    <span>Отправить заявку</span>
+                    <span>{t('sendKnockBtn')}</span>
                   </button>
                 </div>
               </div>
@@ -323,7 +327,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                               <Users size={11} />
                               {item.memberCount}
                             </span>
-                            <span>· {item.joinPolicy}</span>
+                            <span>· {policyLabel(item.joinPolicy)}</span>
                             <span style={{ fontFamily: 'var(--font-mono)' }}>· {item.primaryNode}</span>
                           </div>
                         </div>
@@ -339,7 +343,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                             onClose();
                           }}
                         >
-                          Вступить
+                          {t('joinPublicBtn')}
                         </button>
                       ) : (
                         <button
@@ -348,7 +352,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                           style={{ height: 30, padding: '0 12px', fontSize: 12 }}
                           onClick={() => setKnockTarget(item)}
                         >
-                          Подать заявку
+                          {t('applyKnockBtn')}
                         </button>
                       )}
                     </div>

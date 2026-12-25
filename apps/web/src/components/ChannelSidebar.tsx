@@ -25,8 +25,8 @@ import {
   Users,
   Volume2,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 import {
-  AUDIO_PRESETS,
   AudioQualityPreset,
   ChannelKind,
   Contact,
@@ -34,7 +34,6 @@ import {
   GroupChat,
   Guild,
   LocalProfile,
-  PRIVACY_META,
 } from '../types/rune';
 import { ActiveChatMode } from './ChatHall';
 import { PrivacyIcon } from './PrivacyIcon';
@@ -119,6 +118,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onOpenProfile,
   onOpenSettings,
 }) => {
+  const { t, privacyMeta, audioPresets } = useI18n();
   const [query, setQuery] = useState('');
   const [showQosPopover, setShowQosPopover] = useState(false);
   const [volumePeerId, setVolumePeerId] = useState<string | null>(null);
@@ -137,12 +137,8 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
     if (!showQosPopover && !friendMenuId && !volumePeerId) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (qosRef.current && !qosRef.current.contains(target)) {
-        setShowQosPopover(false);
-      }
-      if (friendMenuRef.current && !friendMenuRef.current.contains(target)) {
-        setFriendMenuId(null);
-      }
+      if (qosRef.current && !qosRef.current.contains(target)) setShowQosPopover(false);
+      if (friendMenuRef.current && !friendMenuRef.current.contains(target)) setFriendMenuId(null);
     };
     window.addEventListener('mousedown', onDown);
     return () => window.removeEventListener('mousedown', onDown);
@@ -161,7 +157,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   const visibleFriendsWithChats = useMemo(() => {
     const q = query.trim().toLowerCase();
     const activeContacts = contacts.filter((c) => !c.blocked);
-    const items = activeContacts
+    return activeContacts
       .map((contact) => {
         const chats = dmChats.filter((c) => c.peerId === contact.id);
         const display = contact.petname || contact.displayName;
@@ -182,16 +178,12 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         }
         return b.chats.length - a.chats.length;
       });
-    return items;
   }, [contacts, dmChats, query]);
 
   const visibleGroups = useMemo(() => {
     const q = query.trim().toLowerCase();
     return [...groups]
-      .filter((g) => {
-        if (!q) return true;
-        return (g.localAlias || g.name).toLowerCase().includes(q);
-      })
+      .filter((g) => !q || (g.localAlias || g.name).toLowerCase().includes(q))
       .sort((a, b) => (Boolean(a.pinned) === Boolean(b.pinned) ? 0 : a.pinned ? -1 : 1));
   }, [groups, query]);
 
@@ -219,7 +211,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               className="icon-btn"
               style={{ position: 'relative' }}
               onClick={onOpenGuildManage}
-              title="Управление гильдией: приглашения, заявки и узлы"
+              title={t('guildManageTitle')}
             >
               <UserPlus size={14.5} />
               {knockCount > 0 && <span className="mini-dot-badge" />}
@@ -232,17 +224,23 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                 channels[0]?.kind === 'voice' || category.toLowerCase().includes('голос')
                   ? 'voice'
                   : 'text';
+              const localizedCat = sectionKind === 'voice' ? t('catVoice') : t('catText');
+
               return (
                 <div className="nav-section" key={category}>
                   <div className="nav-section-head">
                     <span className="nav-section-title" style={{ paddingBottom: 0 }}>
-                      {category}
+                      {localizedCat}
                     </span>
                     <button
                       type="button"
                       className="nav-section-add"
                       onClick={() => onOpenCreateChannel(sectionKind)}
-                      title={`Создать ${sectionKind === 'voice' ? 'голосовой' : 'текстовый'} канал`}
+                      title={
+                        sectionKind === 'voice'
+                          ? t('createVoiceChannelTitle')
+                          : t('createTextChannelTitle')
+                      }
                     >
                       <Plus size={12.5} />
                     </button>
@@ -252,7 +250,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                     if (ch.kind === 'text') {
                       const isActive = activeChannelId === ch.id;
                       const chPrivacy = ch.privacyType ?? 'common';
-                      const chColor = PRIVACY_META[chPrivacy].colorVar;
+                      const chColor = privacyMeta[chPrivacy].colorVar;
                       return (
                         <button
                           type="button"
@@ -273,9 +271,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                             <Hash size={14} strokeWidth={1.9} />
                           </span>
                           <span className="nav-row-label">{ch.name}</span>
-                          {ch.isPrivate && (
-                            <Lock size={11.5} color="var(--text-faint)" />
-                          )}
+                          {ch.isPrivate && <Lock size={11.5} color="var(--text-faint)" />}
                           {ch.unreadCount && ch.unreadCount > 0 ? (
                             <span className="nav-unread">{ch.unreadCount}</span>
                           ) : null}
@@ -323,8 +319,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                               if (!member) return null;
                               const isSelf = memberId === 'me';
                               const isMemberMuted = member.muted || (isSelf && effectiveMicMuted);
-                              const isSpeaking =
-                                !isMemberMuted && (member.speaking || isSelf);
+                              const isSpeaking = !isMemberMuted && (member.speaking || isSelf);
                               const vol = peerVolumes[memberId] ?? 100;
                               const showVol = !isSelf && volumePeerId === memberId;
 
@@ -342,8 +337,8 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                                     }}
                                     title={
                                       isSelf
-                                        ? 'Вы в голосовом зале'
-                                        : `Нажмите, чтобы настроить громкость (${vol}%)`
+                                        ? t('inVoiceSelfTitle')
+                                        : `${t('adjustVolumeTitle')} (${vol}%)`
                                     }
                                   >
                                     <div className={isSpeaking ? 'voice-speaking-wrap' : undefined}>
@@ -382,14 +377,13 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                                     ) : null}
                                   </div>
 
-                                  {/* Per-peer local volume slider (0..200%, backend v2 SetPeerVolume) */}
                                   {showVol && (
                                     <div
                                       className="peer-volume-inline"
                                       onClick={(e) => e.stopPropagation()}
                                     >
                                       <div className="peer-volume-head">
-                                        <span>Громкость</span>
+                                        <span>{t('volumeLabel')}</span>
                                         <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--gold-hover)' }}>
                                           {vol}%
                                         </span>
@@ -422,21 +416,20 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         </>
       ) : (
         <>
-          {/* Single-row DM header: Search + New Group + New Chat */}
           <div className="sidebar-head dm-single-row">
             <div className="sidebar-search" style={{ flex: 1 }}>
               <Search size={13} />
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Поиск..."
+                placeholder={t('searchPlaceholder')}
               />
             </div>
             <button
               type="button"
               className="icon-btn dm-add-btn"
               onClick={onOpenCreateGroup}
-              title="Новая группа"
+              title={t('newGroupTitle')}
             >
               <Users size={14} />
             </button>
@@ -444,25 +437,24 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               type="button"
               className="icon-btn dm-add-btn"
               onClick={() => onOpenNewChat()}
-              title="Новый чат"
+              title={t('newChatTitle')}
             >
               <Plus size={15} />
             </button>
           </div>
 
           <div className="sidebar-scroll" key="dm-list">
-            {/* Group DMs section (v2 GroupConfig) */}
             {visibleGroups.length > 0 && (
               <div className="nav-section" style={{ marginBottom: 14 }}>
                 <div className="nav-section-head">
                   <span className="nav-section-title" style={{ paddingBottom: 0 }}>
-                    Группы
+                    {t('groupsHeading')}
                   </span>
                   <button
                     type="button"
                     className="nav-section-add"
                     onClick={onOpenCreateGroup}
-                    title="Создать группу"
+                    title={t('createGroupTitle')}
                   >
                     <Plus size={12.5} />
                   </button>
@@ -470,7 +462,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
 
                 {visibleGroups.map((grp) => {
                   const isActive = mode === 'group' && activeGroupId === grp.id;
-                  const color = PRIVACY_META[grp.chatType].colorVar;
+                  const color = privacyMeta[grp.chatType].colorVar;
                   return (
                     <div key={grp.id} className="group-row-wrap">
                       <button
@@ -510,7 +502,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                         type="button"
                         className="group-pin-quick"
                         onClick={() => onPinGroup(grp.id)}
-                        title={grp.pinned ? 'Открепить группу' : 'Закрепить группу'}
+                        title={grp.pinned ? t('unpinGroup') : t('pinGroup')}
                       >
                         <Pin size={11} color={grp.pinned ? 'var(--gold-hover)' : undefined} />
                       </button>
@@ -520,17 +512,16 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               </div>
             )}
 
-            {/* Friends -> Expandable Sub-Lists of DM Chats (v2 §6.1) */}
             <div className="nav-section" style={{ marginBottom: 4 }}>
               <div className="nav-section-head">
                 <span className="nav-section-title" style={{ paddingBottom: 0 }}>
-                  Друзья и чаты
+                  {t('friendsAndChatsHeading')}
                 </span>
                 <button
                   type="button"
                   className="nav-section-add"
                   onClick={() => onOpenNewChat()}
-                  title="Новый личный чат"
+                  title={t('createDmTitle')}
                 >
                   <Plus size={12.5} />
                 </button>
@@ -590,9 +581,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                           )}
                           {display}
                         </span>
-                        {hasMultiple && (
-                          <span className="friend-chat-count">{chats.length}</span>
-                        )}
+                        {hasMultiple && <span className="friend-chat-count">{chats.length}</span>}
                       </button>
 
                       <div className="friend-header-actions">
@@ -600,7 +589,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                           type="button"
                           className="friend-mini-btn"
                           onClick={() => onOpenNewChat(contact.id)}
-                          title={`Новый чат с ${display}`}
+                          title={`${t('newChatWith')} ${display}`}
                         >
                           <Plus size={12} />
                         </button>
@@ -612,7 +601,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                               curr === contact.id ? null : contact.id,
                             )
                           }
-                          title="Действия с контактом"
+                          title={t('contactActions')}
                         >
                           <MoreHorizontal size={12.5} />
                         </button>
@@ -630,7 +619,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                           >
                             <Pin size={12.5} color="var(--gold-hover)" />
                             <span className="msg-type-item-label">
-                              {contact.pinned ? 'Открепить' : 'Закрепить сверху'}
+                              {contact.pinned ? t('unpin') : t('pinTop')}
                             </span>
                           </button>
                           <button
@@ -642,7 +631,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                             }}
                           >
                             <Edit3 size={12.5} />
-                            <span className="msg-type-item-label">Переименовать для себя</span>
+                            <span className="msg-type-item-label">{t('renameLocal')}</span>
                           </button>
                           <button
                             type="button"
@@ -654,7 +643,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                           >
                             <Ban size={12.5} color="var(--priv-super)" />
                             <span className="msg-type-item-label" style={{ color: '#e0847c' }}>
-                              В чёрный список
+                              {t('addToBlacklist')}
                             </span>
                           </button>
                           <button
@@ -666,18 +655,17 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                             }}
                           >
                             <UserMinus size={12.5} color="var(--text-muted)" />
-                            <span className="msg-type-item-label">Удалить из друзей</span>
+                            <span className="msg-type-item-label">{t('removeFriend')}</span>
                           </button>
                         </div>
                       )}
                     </div>
 
-                    {/* Expandable Sub-List of Colored Privacy Chats for this Friend */}
                     {isExpanded && chats.length > 0 && (
                       <div className="friend-subchats">
                         {chats.map((chat) => {
                           const isActive = mode === 'dm' && chat.id === activeDmId;
-                          const chatColor = PRIVACY_META[chat.chatType].colorVar;
+                          const chatColor = privacyMeta[chat.chatType].colorVar;
                           return (
                             <button
                               type="button"
@@ -692,7 +680,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                                   : undefined,
                               }}
                               onClick={() => onSelectDm(chat.id)}
-                              title={`${display} · ${PRIVACY_META[chat.chatType].title}`}
+                              title={`${display} · ${privacyMeta[chat.chatType].title}`}
                             >
                               <span className="dm-subrow-icon">
                                 <PrivacyIcon level={chat.chatType} size={12.5} />
@@ -700,7 +688,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                               <div className="dm-row-body">
                                 <div className="dm-row-top">
                                   <span className="dm-subrow-title">
-                                    {chat.localAlias || chat.title || PRIVACY_META[chat.chatType].title}
+                                    {chat.localAlias || chat.title || privacyMeta[chat.chatType].title}
                                   </span>
                                   <span className="dm-row-time">{chat.lastActivity}</span>
                                 </div>
@@ -719,14 +707,13 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         </>
       )}
 
-      {/* Compact Voice Bar — QoS + Opus Preset + Multi-Device Transfer + Screen Share + Deafen/Mic */}
       {joinedVoiceChannelId && (
         <div className="voice-bar" ref={qosRef} style={{ position: 'relative' }}>
           <button
             type="button"
             className="voice-qos-trigger"
             onClick={() => setShowQosPopover((v) => !v)}
-            title="Качество сигнала, звук и перенос звонка"
+            title={t('qosButtonTitle')}
           >
             <div className="voice-bar-title">
               <span className="voice-live-dot" />
@@ -737,7 +724,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                   whiteSpace: 'nowrap',
                 }}
               >
-                {activeVoiceChannel?.name ?? 'Голосовой зал'}
+                {activeVoiceChannel?.name ?? t('voiceHallDefault')}
               </span>
             </div>
             <div className="voice-bar-sub" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -750,10 +737,10 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                 }}
               >
                 {deafened
-                  ? 'Звук выключен'
+                  ? t('voiceSoundOff')
                   : effectiveMicMuted
-                    ? 'Микрофон выкл.'
-                    : `14 мс · Прямой`}
+                    ? t('voiceMicOff')
+                    : t('voiceDirectSignal')}
               </span>
             </div>
           </button>
@@ -761,7 +748,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           {showQosPopover && (
             <div className="voice-qos-popover" role="menu">
               <div className="topbar-popover-head">
-                <span style={{ whiteSpace: 'nowrap' }}>Качество связи</span>
+                <span style={{ whiteSpace: 'nowrap' }}>{t('qosTitle')}</span>
                 <span
                   style={{
                     fontFamily: 'var(--font-mono)',
@@ -769,12 +756,12 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  14 мс · Прямой
+                  {t('qosDirect')}
                 </span>
               </div>
               <div className="qos-metrics-row">
-                <span>Потери: 0.0%</span>
-                <span>Активно: 1 устр.</span>
+                <span>{t('qosLoss')}</span>
+                <span>{t('qosOneDevice')}</span>
               </div>
 
               <button
@@ -787,14 +774,14 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                 }}
               >
                 <Smartphone size={12.5} color="var(--gold-hover)" />
-                <span>Перенести звонок на это устройство</span>
+                <span>{t('transferCallHere')}</span>
               </button>
 
               <div className="nav-section-title" style={{ padding: '4px 4px 6px' }}>
-                Качество голоса
+                {t('voiceQualityHeading')}
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                {AUDIO_PRESETS.map((preset) => {
+                {audioPresets.map((preset) => {
                   const selected = preset.id === audioPreset;
                   return (
                     <button
@@ -837,7 +824,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               className={`icon-btn ${screenSharing ? 'active' : ''}`}
               style={{ width: 27, height: 27 }}
               onClick={onToggleScreenShare}
-              title={screenSharing ? 'Остановить показ экрана' : 'Показать экран'}
+              title={screenSharing ? t('screenShareStop') : t('screenShareStart')}
             >
               <MonitorUp size={13.5} />
             </button>
@@ -846,7 +833,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               className={`icon-btn ${effectiveMicMuted ? 'muted-danger' : ''}`}
               style={{ width: 27, height: 27 }}
               onClick={onToggleMic}
-              title={effectiveMicMuted ? 'Включить микрофон' : 'Выключить микрофон'}
+              title={effectiveMicMuted ? t('micEnable') : t('micDisable')}
             >
               {effectiveMicMuted ? <MicOff size={13.5} /> : <Mic size={13.5} />}
             </button>
@@ -855,7 +842,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               className={`icon-btn ${deafened ? 'muted-danger' : ''}`}
               style={{ width: 27, height: 27 }}
               onClick={onToggleDeafen}
-              title={deafened ? 'Включить звук' : 'Выключить звук и микрофон'}
+              title={deafened ? t('deafenDisable') : t('deafenEnable')}
             >
               {deafened ? <HeadphoneOff size={13.5} /> : <Headphones size={13.5} />}
             </button>
@@ -864,7 +851,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               className="icon-btn"
               style={{ width: 27, height: 27 }}
               onClick={onLeaveVoice}
-              title="Отключиться"
+              title={t('leaveVoice')}
             >
               <PhoneOff size={13.5} />
             </button>
@@ -872,13 +859,12 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         </div>
       )}
 
-      {/* User Profile Bar */}
       <div className="user-footer">
         <button
           type="button"
           className="user-footer-btn"
           onClick={onOpenProfile}
-          title="Открыть страницу профиля"
+          title={t('openProfileTitle')}
         >
           <div className="avatar-wrap">
             <AvatarMark
@@ -898,7 +884,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           type="button"
           className="icon-btn"
           onClick={onOpenSettings}
-          title="Настройки"
+          title={t('settingsTitle')}
         >
           <Settings size={15} />
         </button>
