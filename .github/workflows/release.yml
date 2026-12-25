@@ -200,13 +200,15 @@ jobs:
       - name: Download all platform release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          sha256sum * > SHA256SUMS.txt
+          shopt -s nullglob
+          sha256sum -- *.dmg *.deb *.tar.gz *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
