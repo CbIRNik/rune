@@ -884,6 +884,55 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
     .await;
     assert_eq!(burned_peer, alice_id);
 
+    // 7. Workspace hydration (`GetWorkspaceSnapshot`, `ListMessages`, `ExportProfileBackup`) over IPC!
+    send_cmd(&mut alice_ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let snap = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(snap.rune_id, alice_id);
+    assert_eq!(snap.display_name, "Alice IPC");
+    assert_eq!(snap.guilds.len(), 1);
+    assert_eq!(snap.guilds[0].name, "IPC Guild");
+    assert!(snap.secret_layer_configured);
+    assert!(snap.secret_layer_unlocked);
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ListMessages {
+            scope_id: scope_id.clone(),
+            channel_id: chan_id,
+            include_secret: false,
+        },
+    )
+    .await;
+    let history = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageHistory { messages, .. } => Some(messages),
+        _ => None,
+    })
+    .await;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].body, "Привет через WS IPC (edited)");
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ExportProfileBackup {
+            backup_password: "backup-secret-pass".into(),
+        },
+    )
+    .await;
+    let (backup_filename, backup_b64) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ProfileBackupExported {
+            filename,
+            bytes_b64,
+        } => Some((filename, bytes_b64)),
+        _ => None,
+    })
+    .await;
+    assert!(backup_filename.ends_with(".rune-profile"));
+    assert!(!backup_b64.is_empty());
+
     alice_ipc.handle.abort();
     bob_ipc.handle.abort();
     node_task.abort();

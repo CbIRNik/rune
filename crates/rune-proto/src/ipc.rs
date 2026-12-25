@@ -2,9 +2,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    group::GroupPermissions,
-    guild::{ChannelKind, ExploreGuildEntry, HistoryVisibility, JoinPolicy, KnockRequest},
-    identity::{UserPrivacySettings, UserProfileCard},
+    group::{GroupConfig, GroupPermissions},
+    guild::{
+        ChannelDef, ChannelKind, ExploreGuildEntry, HistoryVisibility, JoinPolicy, KnockRequest,
+        RoleDef,
+    },
+    identity::{
+        DeviceCertificate, SocialGraph, UserPrivacySettings, UserProfileCard, VaultConfig,
+    },
     ids::{ChannelId, ChatId, GroupId, GuildId, MessageId, NodeEndpoint, RoleId, RuneId},
     message::{ForwardMeta, LinkPreview, MentionTarget, ReceiptStatus, VoiceMessageMeta},
     privacy::{PrivacyLevel, WipePolicy},
@@ -54,6 +59,66 @@ pub struct SearchHit {
     pub sender: RuneId,
     pub body: String,
     pub created_at: i64,
+}
+
+/// Decrypted local message returned by `ListMessages` for UI hydration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydratedMessage {
+    pub msg_id: MessageId,
+    pub scope_id: String,
+    pub channel_id: ChannelId,
+    pub privacy_level: PrivacyLevel,
+    pub sender: RuneId,
+    pub body: String,
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
+    pub is_deleted: bool,
+}
+
+/// Guild member + assigned roles in JSON-safe snapshot form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuildMemberSnapshot {
+    pub rune_id: RuneId,
+    pub role_ids: Vec<RoleId>,
+}
+
+/// JSON-safe hydrated guild view returned inside `WorkspaceSnapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuildSnapshot {
+    pub guild_id: GuildId,
+    pub name: String,
+    pub local_alias: Option<String>,
+    pub pinned: bool,
+    pub version: u64,
+    pub owner_pubkey: RuneId,
+    pub default_role_id: RoleId,
+    pub join_policy: JoinPolicy,
+    pub history_visibility: HistoryVisibility,
+    pub primary_node: NodeEndpoint,
+    pub backup_nodes: Vec<NodeEndpoint>,
+    pub auto_failover: bool,
+    pub roles: Vec<RoleDef>,
+    pub channels: Vec<ChannelDef>,
+    pub members: Vec<GuildMemberSnapshot>,
+}
+
+/// Complete hydrated snapshot of the unlocked local profile returned by `GetWorkspaceSnapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    pub profile_id: Uuid,
+    pub rune_id: RuneId,
+    pub display_name: String,
+    pub bio: String,
+    pub device_cert: DeviceCertificate,
+    pub contact_rune_link: String,
+    pub p2p_addr_json: Option<String>,
+    pub secret_layer_configured: bool,
+    pub secret_layer_unlocked: bool,
+    pub wipe_policy: WipePolicy,
+    pub social_graph: SocialGraph,
+    pub guilds: Vec<GuildSnapshot>,
+    pub group_configs: Vec<GroupConfig>,
+    pub user_profiles: Vec<UserProfileCard>,
 }
 
 /// Commands issued by UI clients (Web UI / `gpui` / CLI) to `rune-daemon`.
@@ -360,6 +425,32 @@ pub enum ClientCommand {
         peer: RuneId,
         burn_for_both: bool,
     },
+    /// Returns the full unlocked workspace snapshot (profile, social graph, guilds, groups, policies).
+    GetWorkspaceSnapshot,
+    /// Returns decrypted local messages for a guild channel, DM scope, or group scope.
+    ListMessages {
+        scope_id: String,
+        channel_id: ChannelId,
+        #[serde(default)]
+        include_secret: bool,
+    },
+    /// Sets a decoy duress password requiring the current primary local password.
+    SetDuressPassword {
+        primary_password: String,
+        duress_password: String,
+    },
+    /// Registers a known node endpoint in the active profile's encrypted social graph.
+    AddKnownNode {
+        node: NodeEndpoint,
+    },
+    /// Updates encrypted vault replication settings (`Disabled` / `Manual` / `Auto` / `AutoAndManual`).
+    UpdateVaultConfig {
+        config: VaultConfig,
+    },
+    /// Exports a password-encrypted `.rune-profile` backup encoded in Base64.
+    ExportProfileBackup {
+        backup_password: String,
+    },
 }
 
 /// Real-time events pushed from `rune-daemon` to connected UI clients.
@@ -482,6 +573,16 @@ pub enum DaemonEvent {
     },
     SuperSecretBurned {
         peer: RuneId,
+    },
+    WorkspaceSnapshot(Box<WorkspaceSnapshot>),
+    MessageHistory {
+        scope_id: String,
+        channel_id: ChannelId,
+        messages: Vec<HydratedMessage>,
+    },
+    ProfileBackupExported {
+        filename: String,
+        bytes_b64: String,
     },
     Error {
         code: String,

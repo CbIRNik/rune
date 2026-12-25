@@ -2061,6 +2061,7 @@ impl DaemonEngine {
         history_visibility: HistoryVisibility,
     ) -> Result<(GuildConfig, ChannelId), DaemonError> {
         let now = unix_now();
+        let guild_name = name.into();
         let (_gkp, cfg) = {
             let s = self
                 .profiles
@@ -2069,7 +2070,7 @@ impl DaemonEngine {
             create_genesis_guild_config(
                 &s.identity,
                 NewGuildParams {
-                    name: name.into(),
+                    name: guild_name.clone(),
                     description: String::new(),
                     primary_node: primary_node.clone(),
                     backup_nodes: backup_nodes.clone(),
@@ -2132,7 +2133,11 @@ impl DaemonEngine {
                     guild_id: saved_cfg.guild_id,
                     primary_node,
                     backup_nodes,
-                    local_alias: None,
+                    local_alias: if matches!(join_policy, JoinPolicy::Private) && !guild_name.is_empty() {
+                        Some(guild_name)
+                    } else {
+                        None
+                    },
                     pinned: false,
                     sort_order: 0,
                     joined_at: now,

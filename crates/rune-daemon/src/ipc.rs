@@ -18,13 +18,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use iroh::EndpointAddr;
 use rand::{RngCore, rngs::OsRng};
-use rune_core::keys::SeedWordCount;
+use rune_core::{identity::export_profile_backup, keys::SeedWordCount, lock::KdfParams};
 use rune_proto::{
-    ChannelId, ClientCommand, DaemonEvent, GuildId, IPC_PROTOCOL_VERSION, PrivacyLevel,
-    PublicKeyBytes, RuneLink,
+    ChannelId, ClientCommand, DaemonEvent, GuildId, GuildMemberSnapshot, GuildSnapshot,
+    HydratedMessage, IPC_PROTOCOL_VERSION, PrivacyLevel, PublicKeyBytes, RuneLink,
+    WorkspaceSnapshot,
 };
 use serde::Serialize;
 use tokio::sync::{Mutex, Semaphore, broadcast::error::RecvError};
@@ -63,6 +65,8 @@ impl IpcConfig {
         let mut allowed = vec![
             "http://localhost:5173".to_string(),
             "http://127.0.0.1:5173".to_string(),
+            "http://localhost:5174".to_string(),
+            "http://127.0.0.1:5174".to_string(),
             "http://localhost:3000".to_string(),
             "http://127.0.0.1:3000".to_string(),
             "tauri://localhost".to_string(),
@@ -1476,24 +1480,73 @@ async fn dispatch_command_inner(
             target_msg_id,
             new_body,
         } => {
-            let guild_id = parse_guild_scope(&scope_id)?;
-            eng.edit_guild_message(&guild_id, channel_id, target_msg_id, new_body)
-                .await?;
-            Ok(vec![DaemonEvent::CommandOk {
-                command: "edit_message".into(),
-            }])
+            if scope_id.starts_with("guild:") {
+                let guild_id = parse_guild_scope(&scope_id)?;
+                eng.edit_guild_message(&guild_id, channel_id, target_msg_id, new_body.clone())
+                    .await?;
+            } else {
+                let sender = eng
+                    .profiles()
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?
+                    .identity
+                    .rune_id();
+                let edited_at = unix_now();
+                eng.profiles_mut()
+                    .edit_local_message(
+                        &scope_id,
+                        channel_id,
+                        target_msg_id,
+                        sender,
+                        &new_body,
+                        edited_at,
+                    )
+                    .await?;
+            }
+            Ok(vec![
+                DaemonEvent::MessageEdited {
+                    scope_id,
+                    channel_id,
+                    msg_id: target_msg_id,
+                    new_body,
+                    edited_at: unix_now(),
+                },
+                DaemonEvent::CommandOk {
+                    command: "edit_message".into(),
+                },
+            ])
         }
         ClientCommand::DeleteMessage {
             scope_id,
             channel_id,
             target_msg_id,
         } => {
-            let guild_id = parse_guild_scope(&scope_id)?;
-            eng.delete_guild_message(&guild_id, channel_id, target_msg_id)
-                .await?;
-            Ok(vec![DaemonEvent::CommandOk {
-                command: "delete_message".into(),
-            }])
+            let deleted_by = eng
+                .profiles()
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?
+                .identity
+                .rune_id();
+            if scope_id.starts_with("guild:") {
+                let guild_id = parse_guild_scope(&scope_id)?;
+                eng.delete_guild_message(&guild_id, channel_id, target_msg_id)
+                    .await?;
+            } else {
+                eng.profiles_mut()
+                    .mark_local_message_deleted(&scope_id, channel_id, target_msg_id)
+                    .await?;
+            }
+            Ok(vec![
+                DaemonEvent::MessageDeleted {
+                    scope_id,
+                    channel_id,
+                    msg_id: target_msg_id,
+                    deleted_by,
+                },
+                DaemonEvent::CommandOk {
+                    command: "delete_message".into(),
+                },
+            ])
         }
         ClientCommand::ConfigureSecretLayer { secret_password } => {
             eng.profiles_mut()
@@ -1532,7 +1585,248 @@ async fn dispatch_command_inner(
                 Ok(vec![])
             }
         }
+        ClientCommand::GetWorkspaceSnapshot => {
+            let snapshot = build_workspace_snapshot(&eng).await?;
+            Ok(vec![DaemonEvent::WorkspaceSnapshot(Box::new(snapshot))])
+        }
+        ClientCommand::ListMessages {
+            scope_id,
+            channel_id,
+            include_secret,
+        } => {
+            let mut msgs = eng
+                .profiles()
+                .read_decrypted_messages(&scope_id, &channel_id)
+                .await?;
+            if include_secret && eng.profiles().active_session().is_some_and(|s| s.secret_key.is_some())
+                && let Ok(secret_msgs) = eng
+                    .profiles()
+                    .read_decrypted_secret_messages(&scope_id, &channel_id)
+                    .await
+            {
+                msgs.extend(secret_msgs);
+            }
+            msgs.sort_by_key(|m| m.created_at);
+            let hydrated: Vec<HydratedMessage> = msgs
+                .into_iter()
+                .filter(|m| !m.is_deleted)
+                .map(|m| HydratedMessage {
+                    msg_id: m.msg_id,
+                    scope_id: m.scope_id,
+                    channel_id: m.channel_id,
+                    privacy_level: m.privacy_level,
+                    sender: m.sender_pubkey,
+                    body: m.body,
+                    created_at: m.created_at,
+                    edited_at: m.edited_at,
+                    is_deleted: m.is_deleted,
+                })
+                .collect();
+            Ok(vec![DaemonEvent::MessageHistory {
+                scope_id,
+                channel_id,
+                messages: hydrated,
+            }])
+        }
+        ClientCommand::SetDuressPassword {
+            primary_password,
+            duress_password,
+        } => {
+            eng.profiles_mut()
+                .set_duress_password(&primary_password, &duress_password)
+                .await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "set_duress_password".into(),
+            }])
+        }
+        ClientCommand::AddKnownNode { node } => {
+            eng.add_known_node(node).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "add_known_node".into(),
+            }])
+        }
+        ClientCommand::UpdateVaultConfig { config } => {
+            let now = unix_now();
+            {
+                let s = eng
+                    .profiles_mut()
+                    .active_session_mut()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                s.social_graph.vault_config = config;
+                s.social_graph.version = s.social_graph.version.saturating_add(1);
+                s.social_graph.updated_at = now;
+            }
+            eng.profiles_mut().save_active_social_graph(now).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "update_vault_config".into(),
+            }])
+        }
+        ClientCommand::ExportProfileBackup { backup_password } => {
+            let (display_name, graph) = {
+                let s = eng
+                    .profiles()
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                (s.display_name.clone(), s.social_graph.clone())
+            };
+            let backup =
+                export_profile_backup(&graph, None, &backup_password, KdfParams::production())?;
+            let raw = serde_json::to_vec_pretty(&backup)
+                .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+            let safe_name: String = display_name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let filename = format!(
+                "{}.rune-profile",
+                if safe_name.is_empty() { "rune" } else { &safe_name }
+            );
+            Ok(vec![DaemonEvent::ProfileBackupExported {
+                filename,
+                bytes_b64: base64::engine::general_purpose::STANDARD.encode(raw),
+            }])
+        }
     }
+}
+
+async fn build_workspace_snapshot(eng: &DaemonEngine) -> Result<WorkspaceSnapshot, DaemonError> {
+    let (
+        profile_id,
+        rune_id,
+        display_name,
+        bio,
+        device_cert,
+        secret_layer_unlocked,
+        social_graph,
+    ) = {
+        let s = eng
+            .profiles()
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?;
+        (
+            s.profile_id,
+            s.identity.rune_id(),
+            s.display_name.clone(),
+            s.social_graph.bio.clone(),
+            s.device_cert.clone(),
+            s.secret_key.is_some(),
+            s.social_graph.clone(),
+        )
+    };
+
+    let row = eng
+        .profiles()
+        .storage()
+        .get_profile(profile_id)
+        .await?
+        .ok_or(DaemonError::ProfileNotFound)?;
+
+    let mut guilds = Vec::new();
+    let mut member_ids = Vec::new();
+    for (gid, membership) in &social_graph.guilds {
+        if let Some(cfg) = eng
+            .profiles()
+            .storage()
+            .load_latest_guild_config(profile_id, gid)
+            .await?
+        {
+            for member in cfg.member_roles.keys() {
+                member_ids.push(*member);
+            }
+            let resolved_name = cfg
+                .public_meta
+                .as_ref()
+                .map(|m| m.name.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| membership.local_alias.clone())
+                .unwrap_or_else(|| format!("Guild {}", &gid.0.to_hex()[..8]));
+            guilds.push(GuildSnapshot {
+                guild_id: cfg.guild_id,
+                name: resolved_name,
+                local_alias: membership.local_alias.clone(),
+                pinned: membership.pinned,
+                version: cfg.version,
+                owner_pubkey: cfg.owner_pubkey,
+                default_role_id: cfg.default_role_id,
+                join_policy: cfg.join_policy,
+                history_visibility: cfg.history_visibility,
+                primary_node: cfg.primary_node,
+                backup_nodes: cfg.backup_nodes,
+                auto_failover: cfg.auto_failover,
+                roles: cfg.roles.into_values().collect(),
+                channels: cfg.channels.into_values().collect(),
+                members: cfg
+                    .member_roles
+                    .into_iter()
+                    .map(|(rune_id, roles)| GuildMemberSnapshot {
+                        rune_id,
+                        role_ids: roles.into_iter().collect(),
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    let mut group_configs = Vec::new();
+    for gid in social_graph.groups.keys() {
+        if let Some(cfg) = eng
+            .profiles()
+            .storage()
+            .load_latest_group_config(profile_id, gid)
+            .await?
+        {
+            group_configs.push(cfg);
+        }
+    }
+
+    let mut user_profiles = Vec::new();
+    let mut seen_profiles = std::collections::HashSet::new();
+    for peer in social_graph.friends.keys() {
+        if seen_profiles.insert(*peer)
+            && let Some(card) = eng
+                .profiles()
+                .storage()
+                .load_user_profile(profile_id, peer)
+                .await?
+        {
+            user_profiles.push(card);
+        }
+    }
+    for member in member_ids {
+        if seen_profiles.insert(member)
+            && let Some(card) = eng
+                .profiles()
+                .storage()
+                .load_user_profile(profile_id, &member)
+                .await?
+        {
+            user_profiles.push(card);
+        }
+    }
+
+    let contact_rune_link = eng
+        .generate_contact_rune(social_graph.known_nodes.clone())
+        .unwrap_or_else(|_| format!("rune://user/{}", rune_id.to_hex()));
+    let p2p_addr_json = eng
+        .p2p_addr()
+        .and_then(|a| serde_json::to_string(&a).ok());
+
+    Ok(WorkspaceSnapshot {
+        profile_id,
+        rune_id,
+        display_name,
+        bio,
+        device_cert,
+        contact_rune_link,
+        p2p_addr_json,
+        secret_layer_configured: row.secret_config.is_some(),
+        secret_layer_unlocked,
+        wipe_policy: row.lock_record.wipe_policy,
+        social_graph,
+        guilds,
+        group_configs,
+        user_profiles,
+    })
 }
 
 fn parse_guild_scope(scope_id: &str) -> Result<GuildId, DaemonError> {
