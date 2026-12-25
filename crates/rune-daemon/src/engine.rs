@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::SocketAddr,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -54,7 +55,9 @@ use crate::{
         ProfileUnlockResult,
     },
     storage::{DaemonStorage, StoredReceipt},
-    updater::DaemonUpdater,
+    updater::{
+        CheckUpdateOutcome, DaemonUpdater, DownloadUpdateOutcome, UpdateExecutionContext,
+    },
 };
 
 const AAD_COMMON_MAILBOX_DM: &[u8] = b"rune:v1:common-mailbox-dm";
@@ -141,7 +144,7 @@ pub struct DaemonEngine {
     mls: Option<MlsClient>,
     mls_groups: HashMap<GuildId, MlsGroup>,
     mls_group_dms: HashMap<GroupId, MlsGroup>,
-    p2p: Option<DaemonP2p>,
+    p2p: Option<Arc<DaemonP2p>>,
     p2p_rx: Option<mpsc::Receiver<IncomingP2pEvent>>,
     /// Still-sealed `PrivacyLevel::Secret` P2P messages/group envelopes that arrived while
     /// the local `Secret` layer was locked; decrypted & persisted only after `Secret` unlock.
@@ -192,6 +195,10 @@ impl DaemonEngine {
         &mut self.updater
     }
 
+    pub fn node_client(&self) -> NodeHttpClient {
+        self.node_client.clone()
+    }
+
     /// Re-syncs the P2P release seeder handle on the active `DaemonP2p` endpoint (if bound).
     pub async fn sync_p2p_release_seeder(&self) {
         if let Some(p2p) = &self.p2p {
@@ -225,6 +232,33 @@ impl DaemonEngine {
         Ok(ev)
     }
 
+    /// Captures a lock-free snapshot of inputs so `CheckForUpdates` and `DownloadUpdate` can
+    /// execute network I/O outside `Mutex<DaemonEngine>` without freezing the app.
+    pub fn snapshot_update_context(&self) -> UpdateExecutionContext {
+        let known_nodes: Vec<NodeEndpoint> = self
+            .profiles
+            .active_session()
+            .map(|s| s.social_graph.known_nodes.clone())
+            .unwrap_or_default();
+        self.updater.snapshot_context(
+            known_nodes,
+            self.p2p.clone(),
+            self.peer_addrs.clone(),
+            self.node_client.clone(),
+            self.events_tx.clone(),
+        )
+    }
+
+    pub fn commit_update_check(&mut self, outcome: CheckUpdateOutcome) -> DaemonEvent {
+        self.updater.commit_check_outcome(outcome)
+    }
+
+    pub async fn commit_update_download(&mut self, outcome: DownloadUpdateOutcome) -> DaemonEvent {
+        let ev = self.updater.commit_download_outcome(outcome);
+        self.sync_p2p_release_seeder().await;
+        ev
+    }
+
     pub async fn check_for_updates(&mut self) -> DaemonEvent {
         let known_nodes: Vec<NodeEndpoint> = self
             .profiles
@@ -234,9 +268,10 @@ impl DaemonEngine {
         self.updater
             .check_for_updates(
                 &known_nodes,
-                self.p2p.as_ref(),
+                self.p2p.clone(),
                 &self.peer_addrs,
                 &self.node_client,
+                &self.events_tx,
             )
             .await
     }
@@ -251,7 +286,7 @@ impl DaemonEngine {
             .updater
             .download_update(
                 &known_nodes,
-                self.p2p.as_ref(),
+                self.p2p.clone(),
                 &self.peer_addrs,
                 &self.node_client,
                 &self.events_tx,
@@ -347,7 +382,7 @@ impl DaemonEngine {
             self.updater.settings().seed_updates_p2p,
         )
         .await;
-        self.p2p = Some(p2p);
+        self.p2p = Some(Arc::new(p2p));
         self.p2p_rx = Some(rx);
         Ok(())
     }

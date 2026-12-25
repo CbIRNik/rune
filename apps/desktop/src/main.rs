@@ -318,7 +318,13 @@ fn spawn_embedded_backend(
                         for h in tasks {
                             h.abort();
                         }
-                        engine.lock().await.lock_profile().await;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            async {
+                                engine.lock().await.lock_profile().await;
+                            },
+                        )
+                        .await;
                         let _ = std::fs::remove_file(&token_path);
                     }
                     Err(err) => {

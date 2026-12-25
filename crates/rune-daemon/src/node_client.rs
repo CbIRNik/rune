@@ -90,7 +90,8 @@ impl Default for NodeHttpClient {
 impl NodeHttpClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .timeout(std::time::Duration::from_secs(15))
             // Signed node API requests must NEVER silently follow HTTP redirects (prevents SSRF / credential forwarding).
             .redirect(redirect::Policy::none())
             .build()
@@ -1095,7 +1096,7 @@ impl NodeHttpClient {
         let resp = self
             .http
             .get(format!("{base}/v1/updates/latest"))
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(4))
             .send()
             .await
             .map_err(|e| DaemonError::Network(e.to_string()))?;
@@ -1125,7 +1126,7 @@ impl NodeHttpClient {
         let resp = self
             .http
             .put(format!("{base}/v1/updates/latest"))
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(5))
             .json(manifest)
             .send()
             .await

@@ -102,7 +102,7 @@ pub async fn fetch_manifest_http(
 ) -> Result<ReleaseManifest, UpdaterError> {
     let resp = http
         .get(url)
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(6))
         .header("User-Agent", format!("rune-updater/{}", env!("CARGO_PKG_VERSION")))
         .send()
         .await

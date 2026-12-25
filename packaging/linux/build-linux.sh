@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-VERSION="${RUNE_VERSION:-0.1.6}"
+VERSION="${RUNE_VERSION:-0.1.7}"
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64) DEB_ARCH="amd64" ;;

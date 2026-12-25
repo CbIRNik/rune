@@ -783,7 +783,9 @@ export const App: React.FC = () => {
           cfg.auto_check &&
           cfg.mode !== 'disabled'
         ) {
-          void daemonClient.sendCommand({ type: 'check_for_updates' }).catch(() => {});
+          void daemonClient
+            .sendCommand({ type: 'check_for_updates' }, { silent: true })
+            .catch(() => {});
         }
       })
       .catch(() => {});
@@ -4186,7 +4188,7 @@ export const App: React.FC = () => {
     }
     setUpdateBusy('checking');
     try {
-      const evs = await daemonClient.sendCommand({ type: 'check_for_updates' });
+      const evs = await daemonClient.sendCommand({ type: 'check_for_updates' }, { silent: true });
       const st = evs.find((e) => e.type === 'update_status');
       if (st && st.type === 'update_status') {
         if (st.update_available && st.latest_version) {
@@ -4195,10 +4197,24 @@ export const App: React.FC = () => {
               ? `Verified update v${st.latest_version} available`
               : `Доступно проверенное обновление v${st.latest_version}`,
           );
-        } else if (!st.error) {
+        } else if (st.error) {
+          notify(
+            locale === 'en'
+              ? `Update check failed: ${st.error}`
+              : `Не удалось проверить обновления: ${st.error}`,
+          );
+        } else {
           notify(locale === 'en' ? 'Rune is up to date' : 'Установлена последняя версия Rune');
         }
       }
+    } catch (err) {
+      notify(
+        err instanceof Error
+          ? err.message
+          : locale === 'en'
+            ? 'Failed to check for updates'
+            : 'Ошибка проверки обновлений',
+      );
     } finally {
       setUpdateBusy('idle');
     }
@@ -4206,6 +4222,7 @@ export const App: React.FC = () => {
 
   const handleDownloadUpdate = async () => {
     if (!daemonClient.isConnected()) return;
+    setUpdateProgress(null);
     setUpdateBusy('downloading');
     try {
       const evs = await daemonClient.sendCommand({ type: 'download_update' });
@@ -4217,7 +4234,16 @@ export const App: React.FC = () => {
             : `Обновление v${st.latest_version} проверено (Ed25519 + BLAKE3 + SHA-256)`,
         );
       }
+    } catch (err) {
+      notify(
+        err instanceof Error
+          ? err.message
+          : locale === 'en'
+            ? 'Failed to download update'
+            : 'Ошибка загрузки обновления',
+      );
     } finally {
+      setUpdateProgress(null);
       setUpdateBusy('idle');
     }
   };

@@ -664,9 +664,13 @@ impl DaemonP2p {
         }
     }
 
-    pub async fn shutdown(self) {
-        self.endpoint.close().await;
+    pub async fn shutdown(&self) {
         self.accept_task.abort();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.endpoint.close(),
+        )
+        .await;
     }
 }
 

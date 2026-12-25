@@ -626,6 +626,50 @@ async fn dispatch_command_inner(
     cmd: ClientCommand,
     include_broadcast: bool,
 ) -> Result<Vec<DaemonEvent>, DaemonError> {
+    // Long-running or latency-sensitive network commands execute completely outside
+    // `Mutex<DaemonEngine>` so chat, voice, sync, and shutdown NEVER freeze during updates or
+    // offline node probes.
+    match cmd {
+        ClientCommand::CheckForUpdates => {
+            let ctx = {
+                let eng = engine.lock().await;
+                eng.snapshot_update_context()
+            };
+            let outcome = crate::updater::execute_check_for_updates(ctx).await;
+            let ev = {
+                let mut eng = engine.lock().await;
+                eng.commit_update_check(outcome)
+            };
+            Ok(vec![ev])
+        }
+        ClientCommand::DownloadUpdate => {
+            let ctx = {
+                let eng = engine.lock().await;
+                eng.snapshot_update_context()
+            };
+            let outcome = crate::updater::execute_download_update(ctx).await?;
+            let ev = {
+                let mut eng = engine.lock().await;
+                eng.commit_update_download(outcome).await
+            };
+            Ok(vec![ev])
+        }
+        ClientCommand::CheckNodeInfo { node } => {
+            let client = {
+                let eng = engine.lock().await;
+                eng.node_client()
+            };
+            Ok(vec![probe_node_event(&client, &node).await])
+        }
+        other => dispatch_locked_command(engine, other, include_broadcast).await,
+    }
+}
+
+async fn dispatch_locked_command(
+    engine: &Arc<Mutex<DaemonEngine>>,
+    cmd: ClientCommand,
+    include_broadcast: bool,
+) -> Result<Vec<DaemonEvent>, DaemonError> {
     let mut eng = engine.lock().await;
     match cmd {
         ClientCommand::Handshake { ipc_version, .. } => Ok(vec![DaemonEvent::HandshakeAck {
@@ -824,7 +868,8 @@ async fn dispatch_command_inner(
             RuneLink::Node(n) => {
                 let ep = n.endpoint;
                 eng.add_known_node(ep.clone()).await?;
-                let info_ev = probe_node_event(&eng, &ep).await;
+                let client = eng.node_client();
+                let info_ev = probe_node_event(&client, &ep).await;
                 Ok(vec![
                     info_ev,
                     DaemonEvent::CommandOk {
@@ -1849,7 +1894,10 @@ async fn dispatch_command_inner(
                 command: "remove_known_node".into(),
             }])
         }
-        ClientCommand::CheckNodeInfo { node } => Ok(vec![probe_node_event(&eng, &node).await]),
+        ClientCommand::CheckNodeInfo { node } => {
+            let client = eng.node_client();
+            Ok(vec![probe_node_event(&client, &node).await])
+        }
         ClientCommand::ConnectNodeUrl { address } => {
             let (ep, info, ping_ms) = eng.connect_node_address(&address).await?;
             let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
@@ -2013,11 +2061,13 @@ async fn dispatch_command_inner(
 }
 
 async fn probe_node_event(
-    eng: &DaemonEngine,
+    client: &crate::node_client::NodeHttpClient,
     node: &rune_proto::NodeEndpoint,
 ) -> DaemonEvent {
-    match eng.check_node_info(node).await {
-        Ok((info, ping_ms)) => {
+    let start = std::time::Instant::now();
+    match client.get_info(node).await {
+        Ok(info) => {
+            let ping_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
             let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
                 endpoint: node.clone(),
                 is_public: info.storage_mode == "public",

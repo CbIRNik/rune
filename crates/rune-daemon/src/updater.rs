@@ -2,9 +2,11 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
+use futures_util::future::join_all;
 use iroh::EndpointAddr;
 use reqwest::Client;
 use rune_proto::{DaemonEvent, NodeEndpoint, RuneId};
@@ -29,6 +31,41 @@ use crate::{
     storage::DaemonStorage,
 };
 
+const P2P_MANIFEST_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+const P2P_CHUNK_QUERY_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Detached, lock-free snapshot of inputs needed to run update check/download without holding
+/// the global `DaemonEngine` mutex during network I/O.
+#[derive(Clone)]
+pub struct UpdateExecutionContext {
+    pub cache: ReleaseCache,
+    pub settings: UpdateSettings,
+    pub trusted_keys: Vec<TrustedReleaseKey>,
+    pub current_version: String,
+    pub manifest_http: Client,
+    pub download_http: Client,
+    pub latest_manifest: Option<(ReleaseManifest, UpdateDeliveryChannel, String)>,
+    pub nodes: Vec<NodeEndpoint>,
+    pub p2p: Option<Arc<DaemonP2p>>,
+    pub peer_addrs: HashMap<RuneId, EndpointAddr>,
+    pub node_client: NodeHttpClient,
+    pub events_tx: broadcast::Sender<DaemonEvent>,
+}
+
+/// Result returned by lock-free `execute_check_for_updates`, applied back to `DaemonUpdater`.
+pub struct CheckUpdateOutcome {
+    pub event: DaemonEvent,
+    pub latest_manifest: Option<(ReleaseManifest, UpdateDeliveryChannel, String)>,
+    pub staged_artifact_path: Option<PathBuf>,
+}
+
+/// Result returned by lock-free `execute_download_update`, applied back to `DaemonUpdater`.
+pub struct DownloadUpdateOutcome {
+    pub event: DaemonEvent,
+    pub latest_manifest: Option<(ReleaseManifest, UpdateDeliveryChannel, String)>,
+    pub staged_artifact_path: Option<PathBuf>,
+}
+
 /// Hybrid GitHub + P2P (`iroh` peers & `rune-node` mirrors) update orchestrator inside `rune-daemon`.
 pub struct DaemonUpdater {
     cache: ReleaseCache,
@@ -36,7 +73,8 @@ pub struct DaemonUpdater {
     settings_path: PathBuf,
     trusted_keys: Vec<TrustedReleaseKey>,
     current_version: String,
-    http: Client,
+    manifest_http: Client,
+    download_http: Client,
     latest_manifest: Option<(ReleaseManifest, UpdateDeliveryChannel, String)>,
     staged_artifact_path: Option<PathBuf>,
     apply_shutdown_tx: Option<mpsc::Sender<String>>,
@@ -57,17 +95,24 @@ impl DaemonUpdater {
                 .join("updates-cache");
             ReleaseCache::open(fallback).expect("fallback release cache open")
         });
-        let http = Client::builder()
-            .timeout(Duration::from_secs(30))
+        let manifest_http = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6))
             .build()
-            .expect("updater reqwest client");
+            .expect("updater manifest reqwest client");
+        let download_http = Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(20))
+            .build()
+            .expect("updater download reqwest client");
         Self {
             cache,
             settings,
             settings_path,
             trusted_keys: builtin_trusted_keys(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
-            http,
+            manifest_http,
+            download_http,
             latest_manifest: None,
             staged_artifact_path: None,
             apply_shutdown_tx: None,
@@ -102,6 +147,50 @@ impl DaemonUpdater {
 
     pub fn settings(&self) -> &UpdateSettings {
         &self.settings
+    }
+
+    pub fn snapshot_context(
+        &self,
+        nodes: Vec<NodeEndpoint>,
+        p2p: Option<Arc<DaemonP2p>>,
+        peer_addrs: HashMap<RuneId, EndpointAddr>,
+        node_client: NodeHttpClient,
+        events_tx: broadcast::Sender<DaemonEvent>,
+    ) -> UpdateExecutionContext {
+        UpdateExecutionContext {
+            cache: self.cache.clone(),
+            settings: self.settings.clone(),
+            trusted_keys: self.trusted_keys.clone(),
+            current_version: self.current_version.clone(),
+            manifest_http: self.manifest_http.clone(),
+            download_http: self.download_http.clone(),
+            latest_manifest: self.latest_manifest.clone(),
+            nodes,
+            p2p,
+            peer_addrs,
+            node_client,
+            events_tx,
+        }
+    }
+
+    pub fn commit_check_outcome(&mut self, outcome: CheckUpdateOutcome) -> DaemonEvent {
+        if let Some(m) = outcome.latest_manifest {
+            self.latest_manifest = Some(m);
+        }
+        if outcome.staged_artifact_path.is_some() {
+            self.staged_artifact_path = outcome.staged_artifact_path;
+        }
+        outcome.event
+    }
+
+    pub fn commit_download_outcome(&mut self, outcome: DownloadUpdateOutcome) -> DaemonEvent {
+        if let Some(m) = outcome.latest_manifest {
+            self.latest_manifest = Some(m);
+        }
+        if let Some(p) = outcome.staged_artifact_path {
+            self.staged_artifact_path = Some(p);
+        }
+        outcome.event
     }
 
     pub fn settings_event(&self) -> DaemonEvent {
@@ -143,450 +232,44 @@ impl DaemonUpdater {
         Ok(self.settings_event())
     }
 
-    /// Checks all permitted channels (GitHub/Custom HTTPS + connected `rune-node` mirrors +
-    /// online `iroh` P2P friend peers + local cache) for an Ed25519-verified newer version.
+    /// Convenience wrapper for callers already holding `&mut self` (e.g. direct Rust unit tests).
     pub async fn check_for_updates(
         &mut self,
         nodes: &[NodeEndpoint],
-        p2p: Option<&DaemonP2p>,
+        p2p: Option<Arc<DaemonP2p>>,
         peer_addrs: &HashMap<RuneId, EndpointAddr>,
         node_client: &NodeHttpClient,
+        events_tx: &broadcast::Sender<DaemonEvent>,
     ) -> DaemonEvent {
-        if self.settings.mode == UpdateSourceMode::Disabled {
-            return DaemonEvent::UpdateStatus {
-                current_version: self.current_version.clone(),
-                latest_version: None,
-                update_available: false,
-                changelog: None,
-                artifact_platform: None,
-                artifact_size_bytes: None,
-                artifact_blake3: None,
-                artifact_sha256: None,
-                signing_key_id: None,
-                source_channel: None,
-                downloaded: false,
-                staged_path: None,
-                checked_sources: vec![],
-                error: Some("Automatic and manual update checks are disabled in settings".into()),
-            };
-        }
-
-        let mut candidates: Vec<(ReleaseManifest, UpdateDeliveryChannel, String)> = Vec::new();
-        let mut checked_sources = Vec::new();
-        let mut errors = Vec::new();
-
-        // 1. Local cache (if an update was previously gossiped/downloaded)
-        if let Ok(Some(local_m)) = self.cache.load_manifest(&self.trusted_keys)
-            && let Ok(kid) = local_m.verify_signature(&self.trusted_keys)
-        {
-            checked_sources.push("local_cache".into());
-            candidates.push((local_m, UpdateDeliveryChannel::LocalCache, kid));
-        }
-
-        // Order channels according to mode
-        let check_https = matches!(
-            self.settings.mode,
-            UpdateSourceMode::HybridGithubFirst
-                | UpdateSourceMode::P2pFirst
-                | UpdateSourceMode::GithubOnly
+        let ctx = self.snapshot_context(
+            nodes.to_vec(),
+            p2p,
+            peer_addrs.clone(),
+            node_client.clone(),
+            events_tx.clone(),
         );
-        let check_p2p = matches!(
-            self.settings.mode,
-            UpdateSourceMode::HybridGithubFirst
-                | UpdateSourceMode::P2pFirst
-                | UpdateSourceMode::P2pOnly
-        );
-
-        let fetch_https = |http: Client, url: String, keys: Vec<TrustedReleaseKey>| async move {
-            let channel = if url == DEFAULT_MANIFEST_URL {
-                UpdateDeliveryChannel::GithubHttps
-            } else {
-                UpdateDeliveryChannel::CustomHttps
-            };
-            match fetch_manifest_http(&http, &url, &keys).await {
-                Ok(m) => {
-                    let kid = m
-                        .verify_signature(&keys)
-                        .unwrap_or_else(|_| "verified".into());
-                    Ok((m, channel, kid))
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        };
-
-        if check_https && self.settings.mode != UpdateSourceMode::P2pFirst {
-            let url = self.settings.effective_manifest_url().to_string();
-            checked_sources.push(if url == DEFAULT_MANIFEST_URL {
-                "github_https".into()
-            } else {
-                "custom_https".into()
-            });
-            match fetch_https(self.http.clone(), url, self.trusted_keys.clone()).await {
-                Ok(c) => candidates.push(c),
-                Err(e) => errors.push(e),
-            }
-        }
-
-        if check_p2p {
-            // Query connected `rune-node`s (`/v1/updates/latest`)
-            for node in nodes {
-                let id_hex = node.node_id.0.to_hex();
-                checked_sources.push(format!("node:{}", &id_hex[..10.min(id_hex.len())]));
-                match node_client
-                    .fetch_release_manifest(node, &self.trusted_keys)
-                    .await
-                {
-                    Ok(m) => {
-                        if let Ok(kid) = m.verify_signature(&self.trusted_keys) {
-                            candidates.push((m, UpdateDeliveryChannel::NodeMirrorP2p, kid));
-                        }
-                    }
-                    Err(e) => errors.push(e.to_string()),
-                }
-            }
-
-            // Query online P2P friend peers (`iroh` QUIC `PeerWireRequest::GetReleaseManifest`)
-            if let Some(p2p_ep) = p2p {
-                for (peer_id, addr) in peer_addrs {
-                    let pid_hex = peer_id.0.to_hex();
-                    checked_sources.push(format!("peer:{}", &pid_hex[..10.min(pid_hex.len())]));
-                    match p2p_ep
-                        .send_request(addr.clone(), &PeerWireRequest::GetReleaseManifest)
-                        .await
-                    {
-                        Ok(PeerWireResponse::ReleaseManifest(Some(raw))) => {
-                            if let Ok(m) = serde_json::from_slice::<ReleaseManifest>(&raw)
-                                && let Ok(kid) = m.verify_signature(&self.trusted_keys)
-                            {
-                                candidates.push((m, UpdateDeliveryChannel::PeerP2p, kid));
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => errors.push(e.to_string()),
-                    }
-                }
-            }
-        }
-
-        if check_https && self.settings.mode == UpdateSourceMode::P2pFirst && candidates.is_empty()
-        {
-            let url = self.settings.effective_manifest_url().to_string();
-            checked_sources.push(if url == DEFAULT_MANIFEST_URL {
-                "github_https".into()
-            } else {
-                "custom_https".into()
-            });
-            match fetch_https(self.http.clone(), url, self.trusted_keys.clone()).await {
-                Ok(c) => candidates.push(c),
-                Err(e) => errors.push(e),
-            }
-        }
-
-        // Select the highest valid SemVer manifest across all sources
-        let mut best: Option<(SemVer, ReleaseManifest, UpdateDeliveryChannel, String)> = None;
-        for (manifest, ch, kid) in candidates {
-            let Ok(ver) = manifest.parsed_version() else {
-                continue;
-            };
-            let is_better = match &best {
-                None => true,
-                Some((best_ver, _, _, _)) => ver > *best_ver,
-            };
-            if is_better {
-                best = Some((ver, manifest, ch, kid));
-            }
-        }
-
-        let Some((best_ver, manifest, channel, key_id)) = best else {
-            return DaemonEvent::UpdateStatus {
-                current_version: self.current_version.clone(),
-                latest_version: None,
-                update_available: false,
-                changelog: None,
-                artifact_platform: None,
-                artifact_size_bytes: None,
-                artifact_blake3: None,
-                artifact_sha256: None,
-                signing_key_id: None,
-                source_channel: None,
-                downloaded: false,
-                staged_path: None,
-                checked_sources,
-                error: errors.first().cloned(),
-            };
-        };
-
-        // Persist verified manifest into our local cache (and gossip to mirror-enabled nodes!)
-        let _ = self
-            .cache
-            .save_verified_manifest(&manifest, &self.trusted_keys);
-        for node in nodes {
-            let _ = node_client.push_release_manifest(node, &manifest).await;
-        }
-
-        let current_ver = SemVer::parse(&self.current_version).unwrap_or(SemVer {
-            major: 0,
-            minor: 0,
-            patch: 0,
-            pre: None,
-        });
-        let update_available = best_ver > current_ver;
-
-        let (platform, size_bytes, blake3, sha256, staged) =
-            match manifest.select_artifact_for_current_platform() {
-                Ok((plat, art)) => {
-                    let existing = self.cache.verified_staged_path(&manifest.version, art);
-                    (
-                        Some(plat),
-                        Some(art.size_bytes),
-                        Some(art.blake3.clone()),
-                        Some(art.sha256.clone()),
-                        existing,
-                    )
-                }
-                Err(_) => (None, None, None, None, None),
-            };
-
-        self.latest_manifest = Some((manifest.clone(), channel.clone(), key_id.clone()));
-        self.staged_artifact_path = staged.clone();
-
-        DaemonEvent::UpdateStatus {
-            current_version: self.current_version.clone(),
-            latest_version: Some(manifest.version),
-            update_available,
-            changelog: Some(manifest.changelog),
-            artifact_platform: platform,
-            artifact_size_bytes: size_bytes,
-            artifact_blake3: blake3,
-            artifact_sha256: sha256,
-            signing_key_id: Some(key_id),
-            source_channel: Some(channel_to_wire(&channel).to_string()),
-            downloaded: staged.is_some(),
-            staged_path: staged.map(|p| p.display().to_string()),
-            checked_sources,
-            error: None,
-        }
+        let outcome = execute_check_for_updates(ctx).await;
+        self.commit_check_outcome(outcome)
     }
 
-    /// Downloads & cryptographically verifies (`Ed25519` + per-chunk `BLAKE3` + full `BLAKE3` + `SHA-256`)
-    /// the release artifact for the current OS/arch using the configured hybrid strategy.
+    /// Convenience wrapper for callers already holding `&mut self`.
     pub async fn download_update(
         &mut self,
         nodes: &[NodeEndpoint],
-        p2p: Option<&DaemonP2p>,
+        p2p: Option<Arc<DaemonP2p>>,
         peer_addrs: &HashMap<RuneId, EndpointAddr>,
         node_client: &NodeHttpClient,
         events_tx: &broadcast::Sender<DaemonEvent>,
     ) -> Result<DaemonEvent, DaemonError> {
-        if self.settings.mode == UpdateSourceMode::Disabled {
-            return Err(DaemonError::InvalidState("updates are disabled".into()));
-        }
-        if self.latest_manifest.is_none() {
-            let _ = self
-                .check_for_updates(nodes, p2p, peer_addrs, node_client)
-                .await;
-        }
-        let Some((manifest, _, key_id)) = self.latest_manifest.clone() else {
-            return Err(DaemonError::InvalidState(
-                "no verified update manifest available".into(),
-            ));
-        };
-        manifest
-            .verify_upgrade(&self.current_version, &self.trusted_keys)
-            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
-
-        let (platform_key, artifact) = manifest
-            .select_artifact_for_current_platform()
-            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
-        let artifact = artifact.clone();
-
-        // Fast path: already verified & cached locally!
-        if let Some(existing) = self.cache.verified_staged_path(&manifest.version, &artifact) {
-            self.staged_artifact_path = Some(existing.clone());
-            return Ok(DaemonEvent::UpdateStatus {
-                current_version: self.current_version.clone(),
-                latest_version: Some(manifest.version),
-                update_available: true,
-                changelog: Some(manifest.changelog),
-                artifact_platform: Some(platform_key),
-                artifact_size_bytes: Some(artifact.size_bytes),
-                artifact_blake3: Some(artifact.blake3),
-                artifact_sha256: Some(artifact.sha256),
-                signing_key_id: Some(key_id),
-                source_channel: Some(channel_to_wire(&UpdateDeliveryChannel::LocalCache).to_string()),
-                downloaded: true,
-                staged_path: Some(existing.display().to_string()),
-                checked_sources: vec!["local_cache".into()],
-                error: None,
-            });
-        }
-
-        let part_path = self.cache.root().join("staged").join(format!(
-            "dl-{}.part",
-            &artifact.blake3[..16.min(artifact.blake3.len())]
-        ));
-
-        let try_https = |http: Client,
-                         art: rune_updater::manifest::ReleaseArtifact,
-                         part: PathBuf,
-                         tx: broadcast::Sender<DaemonEvent>,
-                         is_custom: bool| async move {
-            let ch = if is_custom {
-                UpdateDeliveryChannel::CustomHttps
-            } else {
-                UpdateDeliveryChannel::GithubHttps
-            };
-            download_artifact_http(&http, &art, &part, ch.clone(), |p: DownloadProgress| {
-                let _ = tx.send(DaemonEvent::UpdateProgress {
-                    downloaded_bytes: p.downloaded_bytes,
-                    total_bytes: p.total_bytes,
-                    verified_chunks: p.verified_chunks,
-                    total_chunks: p.total_chunks,
-                    source_channel: channel_to_wire(&p.channel).to_string(),
-                });
-            })
-            .await
-            .map(|()| ch)
-        };
-
-        let peers_list: Vec<EndpointAddr> = peer_addrs.values().cloned().collect();
-        let is_custom = self.settings.custom_manifest_url.is_some();
-
-        let delivered_channel = match self.settings.mode {
-            UpdateSourceMode::HybridGithubFirst => {
-                match try_https(
-                    self.http.clone(),
-                    artifact.clone(),
-                    part_path.clone(),
-                    events_tx.clone(),
-                    is_custom,
-                )
-                .await
-                {
-                    Ok(ch) => ch,
-                    Err(https_err) => {
-                        tracing::warn!(
-                            error = %https_err,
-                            "HTTPS update download failed; falling back to P2P swarm/nodes"
-                        );
-                        download_via_p2p_sources(
-                            &artifact,
-                            &part_path,
-                            nodes,
-                            &peers_list,
-                            p2p,
-                            node_client,
-                            events_tx,
-                        )
-                        .await
-                        .map_err(|p2p_err| {
-                            DaemonError::Network(format!(
-                                "HTTPS failed ({https_err}) and P2P fallback failed ({p2p_err})"
-                            ))
-                        })?
-                    }
-                }
-            }
-            UpdateSourceMode::P2pFirst => {
-                match download_via_p2p_sources(
-                    &artifact,
-                    &part_path,
-                    nodes,
-                    &peers_list,
-                    p2p,
-                    node_client,
-                    events_tx,
-                )
-                .await
-                {
-                    Ok(ch) => ch,
-                    Err(p2p_err) => {
-                        tracing::warn!(
-                            error = %p2p_err,
-                            "P2P update download unavailable; falling back to HTTPS CDN"
-                        );
-                        try_https(
-                            self.http.clone(),
-                            artifact.clone(),
-                            part_path.clone(),
-                            events_tx.clone(),
-                            is_custom,
-                        )
-                        .await
-                        .map_err(|https_err| {
-                            DaemonError::Network(format!(
-                                "P2P failed ({p2p_err}) and HTTPS fallback failed ({https_err})"
-                            ))
-                        })?
-                    }
-                }
-            }
-            UpdateSourceMode::P2pOnly => download_via_p2p_sources(
-                &artifact,
-                &part_path,
-                nodes,
-                &peers_list,
-                p2p,
-                node_client,
-                events_tx,
-            )
-            .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?,
-            UpdateSourceMode::GithubOnly => try_https(
-                self.http.clone(),
-                artifact.clone(),
-                part_path.clone(),
-                events_tx.clone(),
-                is_custom,
-            )
-            .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?,
-            UpdateSourceMode::Disabled => {
-                return Err(DaemonError::InvalidState("updates are disabled".into()));
-            }
-        };
-
-        // Commit fully verified artifact into our content-addressed cache (enabling immediate P2P seeding!)
-        let staged = self
-            .cache
-            .commit_verified_artifact(&manifest.version, &artifact, &part_path)
-            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
-        self.staged_artifact_path = Some(staged.clone());
-
-        // Best-effort: seed the verified artifact onto any connected `mirror_releases = true` node
-        // (skipped if larger than 64 MiB in memory to keep daemon RAM lean).
-        if self.settings.seed_updates_p2p
-            && artifact.size_bytes <= 64 * 1024 * 1024
-            && let Ok(bytes) = fs::read(&staged)
-        {
-            for node in nodes {
-                if let Ok(info) = node_client.get_info(node).await
-                    && info.mirror_releases
-                {
-                    let _ = node_client.push_release_manifest(node, &manifest).await;
-                    let _ = node_client
-                        .push_release_artifact(node, &artifact.blake3, bytes.clone())
-                        .await;
-                }
-            }
-        }
-
-        Ok(DaemonEvent::UpdateStatus {
-            current_version: self.current_version.clone(),
-            latest_version: Some(manifest.version),
-            update_available: true,
-            changelog: Some(manifest.changelog),
-            artifact_platform: Some(platform_key),
-            artifact_size_bytes: Some(artifact.size_bytes),
-            artifact_blake3: Some(artifact.blake3),
-            artifact_sha256: Some(artifact.sha256),
-            signing_key_id: Some(key_id),
-            source_channel: Some(channel_to_wire(&delivered_channel).to_string()),
-            downloaded: true,
-            staged_path: Some(staged.display().to_string()),
-            checked_sources: vec![channel_to_wire(&delivered_channel).to_string()],
-            error: None,
-        })
+        let ctx = self.snapshot_context(
+            nodes.to_vec(),
+            p2p,
+            peer_addrs.clone(),
+            node_client.clone(),
+            events_tx.clone(),
+        );
+        let outcome = execute_download_update(ctx).await?;
+        Ok(self.commit_download_outcome(outcome))
     }
 
     /// Flushes SQLite WAL, backs up `daemon.db.pre-<ver>.bak`, verifies the staged update,
@@ -653,6 +336,546 @@ impl DaemonUpdater {
     }
 }
 
+/// Executes update discovery completely outside `DaemonEngine` lock.
+///
+/// Latency guarantees:
+/// - In `HybridGithubFirst`: queries GitHub HTTPS first (3s connect / 6s total). If that
+///   succeeds, returns immediately in <1s without stalling on offline Tailnet nodes or peers!
+/// - When P2P discovery runs (`P2pFirst`, `P2pOnly`, or fallback after HTTPS failure), all
+///   connected nodes and online `iroh` peers are queried **in parallel** with a hard 4s cap!
+/// - Manifest gossiping to nodes is spawned in the background and never blocks the response.
+pub async fn execute_check_for_updates(ctx: UpdateExecutionContext) -> CheckUpdateOutcome {
+    if ctx.settings.mode == UpdateSourceMode::Disabled {
+        return CheckUpdateOutcome {
+            event: DaemonEvent::UpdateStatus {
+                current_version: ctx.current_version,
+                latest_version: None,
+                update_available: false,
+                changelog: None,
+                artifact_platform: None,
+                artifact_size_bytes: None,
+                artifact_blake3: None,
+                artifact_sha256: None,
+                signing_key_id: None,
+                source_channel: None,
+                downloaded: false,
+                staged_path: None,
+                checked_sources: vec![],
+                error: Some("Automatic and manual update checks are disabled in settings".into()),
+            },
+            latest_manifest: None,
+            staged_artifact_path: None,
+        };
+    }
+
+    let mut candidates: Vec<(ReleaseManifest, UpdateDeliveryChannel, String)> = Vec::new();
+    let mut checked_sources = Vec::new();
+    let mut errors = Vec::new();
+
+    // 1. Local verified cache (instant)
+    if let Ok(Some(local_m)) = ctx.cache.load_manifest(&ctx.trusted_keys)
+        && let Ok(kid) = local_m.verify_signature(&ctx.trusted_keys)
+    {
+        checked_sources.push("local_cache".into());
+        candidates.push((local_m, UpdateDeliveryChannel::LocalCache, kid));
+    }
+
+    let check_https = matches!(
+        ctx.settings.mode,
+        UpdateSourceMode::HybridGithubFirst
+            | UpdateSourceMode::P2pFirst
+            | UpdateSourceMode::GithubOnly
+    );
+    let check_p2p = matches!(
+        ctx.settings.mode,
+        UpdateSourceMode::HybridGithubFirst
+            | UpdateSourceMode::P2pFirst
+            | UpdateSourceMode::P2pOnly
+    );
+
+    let fetch_https = |http: Client, url: String, keys: Vec<TrustedReleaseKey>| async move {
+        let channel = if url == DEFAULT_MANIFEST_URL {
+            UpdateDeliveryChannel::GithubHttps
+        } else {
+            UpdateDeliveryChannel::CustomHttps
+        };
+        match fetch_manifest_http(&http, &url, &keys).await {
+            Ok(m) => {
+                let kid = m
+                    .verify_signature(&keys)
+                    .unwrap_or_else(|_| "verified".into());
+                Ok((m, channel, kid))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    };
+
+    let mut https_succeeded = false;
+    if check_https && ctx.settings.mode != UpdateSourceMode::P2pFirst {
+        let url = ctx.settings.effective_manifest_url().to_string();
+        checked_sources.push(if url == DEFAULT_MANIFEST_URL {
+            "github_https".into()
+        } else {
+            "custom_https".into()
+        });
+        match fetch_https(
+            ctx.manifest_http.clone(),
+            url,
+            ctx.trusted_keys.clone(),
+        )
+        .await
+        {
+            Ok(c) => {
+                https_succeeded = true;
+                candidates.push(c);
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+
+    // Query P2P mirrors & friends ONLY if:
+    // - mode prefers/requires P2P (`P2pFirst` / `P2pOnly`), OR
+    // - `HybridGithubFirst` could not reach GitHub HTTPS!
+    let should_query_p2p = check_p2p
+        && (ctx.settings.mode != UpdateSourceMode::HybridGithubFirst || !https_succeeded);
+
+    if should_query_p2p {
+        let node_futs = ctx.nodes.iter().cloned().map(|node| {
+            let client = ctx.node_client.clone();
+            let keys = ctx.trusted_keys.clone();
+            async move {
+                let id_hex = node.node_id.0.to_hex();
+                let label = format!("node:{}", &id_hex[..10.min(id_hex.len())]);
+                let res = tokio::time::timeout(
+                    P2P_MANIFEST_QUERY_TIMEOUT,
+                    client.fetch_release_manifest(&node, &keys),
+                )
+                .await;
+                match res {
+                    Ok(Ok(m)) => match m.verify_signature(&keys) {
+                        Ok(kid) => (
+                            label,
+                            Ok((m, UpdateDeliveryChannel::NodeMirrorP2p, kid)),
+                        ),
+                        Err(e) => (label, Err(e.to_string())),
+                    },
+                    Ok(Err(e)) => (label, Err(e.to_string())),
+                    Err(_) => (label, Err("node manifest query timed out".into())),
+                }
+            }
+        });
+
+        let peer_futs = ctx.peer_addrs.iter().map(|(peer_id, addr)| {
+            let p2p_opt = ctx.p2p.clone();
+            let addr_clone = addr.clone();
+            let keys = ctx.trusted_keys.clone();
+            let pid_hex = peer_id.0.to_hex();
+            async move {
+                let label = format!("peer:{}", &pid_hex[..10.min(pid_hex.len())]);
+                let Some(p2p_ep) = p2p_opt else {
+                    return (label, Err("p2p unavailable".into()));
+                };
+                let res = tokio::time::timeout(
+                    P2P_MANIFEST_QUERY_TIMEOUT,
+                    p2p_ep.send_request(addr_clone, &PeerWireRequest::GetReleaseManifest),
+                )
+                .await;
+                match res {
+                    Ok(Ok(PeerWireResponse::ReleaseManifest(Some(raw)))) => {
+                        match serde_json::from_slice::<ReleaseManifest>(&raw) {
+                            Ok(m) => match m.verify_signature(&keys) {
+                                Ok(kid) => (
+                                    label,
+                                    Ok((m, UpdateDeliveryChannel::PeerP2p, kid)),
+                                ),
+                                Err(e) => (label, Err(e.to_string())),
+                            },
+                            Err(e) => (label, Err(e.to_string())),
+                        }
+                    }
+                    Ok(Ok(_)) => (label, Err("peer has no cached manifest".into())),
+                    Ok(Err(e)) => (label, Err(e.to_string())),
+                    Err(_) => (label, Err("peer manifest query timed out".into())),
+                }
+            }
+        });
+
+        let (node_results, peer_results) = tokio::join!(join_all(node_futs), join_all(peer_futs));
+        for (label, res) in node_results.into_iter().chain(peer_results) {
+            checked_sources.push(label);
+            match res {
+                Ok(cand) => candidates.push(cand),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+
+    if check_https
+        && ctx.settings.mode == UpdateSourceMode::P2pFirst
+        && candidates.iter().all(|(_, ch, _)| *ch == UpdateDeliveryChannel::LocalCache)
+    {
+        let url = ctx.settings.effective_manifest_url().to_string();
+        checked_sources.push(if url == DEFAULT_MANIFEST_URL {
+            "github_https".into()
+        } else {
+            "custom_https".into()
+        });
+        match fetch_https(
+            ctx.manifest_http.clone(),
+            url,
+            ctx.trusted_keys.clone(),
+        )
+        .await
+        {
+            Ok(c) => candidates.push(c),
+            Err(e) => errors.push(e),
+        }
+    }
+
+    // Select the highest valid SemVer manifest across all sources
+    let mut best: Option<(SemVer, ReleaseManifest, UpdateDeliveryChannel, String)> = None;
+    for (manifest, ch, kid) in candidates {
+        let Ok(ver) = manifest.parsed_version() else {
+            continue;
+        };
+        let is_better = match &best {
+            None => true,
+            Some((best_ver, _, _, _)) => ver > *best_ver,
+        };
+        if is_better {
+            best = Some((ver, manifest, ch, kid));
+        }
+    }
+
+    let Some((best_ver, manifest, channel, key_id)) = best else {
+        return CheckUpdateOutcome {
+            event: DaemonEvent::UpdateStatus {
+                current_version: ctx.current_version,
+                latest_version: None,
+                update_available: false,
+                changelog: None,
+                artifact_platform: None,
+                artifact_size_bytes: None,
+                artifact_blake3: None,
+                artifact_sha256: None,
+                signing_key_id: None,
+                source_channel: None,
+                downloaded: false,
+                staged_path: None,
+                checked_sources,
+                error: errors.first().cloned(),
+            },
+            latest_manifest: None,
+            staged_artifact_path: None,
+        };
+    };
+
+    // Persist verified manifest into our local cache, and gossip asynchronously in the background
+    let _ = ctx
+        .cache
+        .save_verified_manifest(&manifest, &ctx.trusted_keys);
+    if !ctx.nodes.is_empty() {
+        let bg_nodes = ctx.nodes.clone();
+        let bg_client = ctx.node_client.clone();
+        let bg_manifest = manifest.clone();
+        tokio::spawn(async move {
+            let futs = bg_nodes.into_iter().map(|node| {
+                let c = bg_client.clone();
+                let m = bg_manifest.clone();
+                async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        c.push_release_manifest(&node, &m),
+                    )
+                    .await;
+                }
+            });
+            let _ = join_all(futs).await;
+        });
+    }
+
+    let current_ver = SemVer::parse(&ctx.current_version).unwrap_or(SemVer {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        pre: None,
+    });
+    let update_available = best_ver > current_ver;
+
+    let (platform, size_bytes, blake3, sha256, staged) =
+        match manifest.select_artifact_for_current_platform() {
+            Ok((plat, art)) => {
+                let existing = ctx.cache.verified_staged_path(&manifest.version, art);
+                (
+                    Some(plat),
+                    Some(art.size_bytes),
+                    Some(art.blake3.clone()),
+                    Some(art.sha256.clone()),
+                    existing,
+                )
+            }
+            Err(_) => (None, None, None, None, None),
+        };
+
+    let event = DaemonEvent::UpdateStatus {
+        current_version: ctx.current_version,
+        latest_version: Some(manifest.version.clone()),
+        update_available,
+        changelog: Some(manifest.changelog.clone()),
+        artifact_platform: platform,
+        artifact_size_bytes: size_bytes,
+        artifact_blake3: blake3,
+        artifact_sha256: sha256,
+        signing_key_id: Some(key_id.clone()),
+        source_channel: Some(channel_to_wire(&channel).to_string()),
+        downloaded: staged.is_some(),
+        staged_path: staged.as_ref().map(|p| p.display().to_string()),
+        checked_sources,
+        error: None,
+    };
+
+    CheckUpdateOutcome {
+        event,
+        latest_manifest: Some((manifest, channel, key_id)),
+        staged_artifact_path: staged,
+    }
+}
+
+/// Executes update artifact download & BLAKE3/SHA-256 verification completely outside
+/// `DaemonEngine` lock so the app remains 100% responsive and streams live `UpdateProgress`.
+pub async fn execute_download_update(
+    mut ctx: UpdateExecutionContext,
+) -> Result<DownloadUpdateOutcome, DaemonError> {
+    if ctx.settings.mode == UpdateSourceMode::Disabled {
+        return Err(DaemonError::InvalidState("updates are disabled".into()));
+    }
+    if ctx.latest_manifest.is_none() {
+        let checked = execute_check_for_updates(ctx.clone()).await;
+        ctx.latest_manifest = checked.latest_manifest;
+    }
+    let Some((manifest, _, key_id)) = ctx.latest_manifest.clone() else {
+        return Err(DaemonError::InvalidState(
+            "no verified update manifest available".into(),
+        ));
+    };
+    manifest
+        .verify_upgrade(&ctx.current_version, &ctx.trusted_keys)
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+
+    let (platform_key, artifact) = manifest
+        .select_artifact_for_current_platform()
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+    let artifact = artifact.clone();
+
+    // Fast path: already verified & cached locally!
+    if let Some(existing) = ctx.cache.verified_staged_path(&manifest.version, &artifact) {
+        let ev = DaemonEvent::UpdateStatus {
+            current_version: ctx.current_version,
+            latest_version: Some(manifest.version.clone()),
+            update_available: true,
+            changelog: Some(manifest.changelog.clone()),
+            artifact_platform: Some(platform_key),
+            artifact_size_bytes: Some(artifact.size_bytes),
+            artifact_blake3: Some(artifact.blake3),
+            artifact_sha256: Some(artifact.sha256),
+            signing_key_id: Some(key_id.clone()),
+            source_channel: Some(channel_to_wire(&UpdateDeliveryChannel::LocalCache).to_string()),
+            downloaded: true,
+            staged_path: Some(existing.display().to_string()),
+            checked_sources: vec!["local_cache".into()],
+            error: None,
+        };
+        return Ok(DownloadUpdateOutcome {
+            event: ev,
+            latest_manifest: Some((manifest, UpdateDeliveryChannel::LocalCache, key_id)),
+            staged_artifact_path: Some(existing),
+        });
+    }
+
+    let part_path = ctx.cache.root().join("staged").join(format!(
+        "dl-{}.part",
+        &artifact.blake3[..16.min(artifact.blake3.len())]
+    ));
+
+    let try_https = |http: Client,
+                     art: rune_updater::manifest::ReleaseArtifact,
+                     part: PathBuf,
+                     tx: broadcast::Sender<DaemonEvent>,
+                     is_custom: bool| async move {
+        let ch = if is_custom {
+            UpdateDeliveryChannel::CustomHttps
+        } else {
+            UpdateDeliveryChannel::GithubHttps
+        };
+        download_artifact_http(&http, &art, &part, ch.clone(), |p: DownloadProgress| {
+            let _ = tx.send(DaemonEvent::UpdateProgress {
+                downloaded_bytes: p.downloaded_bytes,
+                total_bytes: p.total_bytes,
+                verified_chunks: p.verified_chunks,
+                total_chunks: p.total_chunks,
+                source_channel: channel_to_wire(&p.channel).to_string(),
+            });
+        })
+        .await
+        .map(|()| ch)
+    };
+
+    let peers_list: Vec<EndpointAddr> = ctx.peer_addrs.values().cloned().collect();
+    let is_custom = ctx.settings.custom_manifest_url.is_some();
+
+    let delivered_channel = match ctx.settings.mode {
+        UpdateSourceMode::HybridGithubFirst => {
+            match try_https(
+                ctx.download_http.clone(),
+                artifact.clone(),
+                part_path.clone(),
+                ctx.events_tx.clone(),
+                is_custom,
+            )
+            .await
+            {
+                Ok(ch) => ch,
+                Err(https_err) => {
+                    tracing::warn!(
+                        error = %https_err,
+                        "HTTPS update download failed; falling back to P2P swarm/nodes"
+                    );
+                    download_via_p2p_sources(
+                        &artifact,
+                        &part_path,
+                        &ctx.nodes,
+                        &peers_list,
+                        ctx.p2p.as_deref(),
+                        &ctx.node_client,
+                        &ctx.events_tx,
+                    )
+                    .await
+                    .map_err(|p2p_err| {
+                        DaemonError::Network(format!(
+                            "HTTPS failed ({https_err}) and P2P fallback failed ({p2p_err})"
+                        ))
+                    })?
+                }
+            }
+        }
+        UpdateSourceMode::P2pFirst => {
+            match download_via_p2p_sources(
+                &artifact,
+                &part_path,
+                &ctx.nodes,
+                &peers_list,
+                ctx.p2p.as_deref(),
+                &ctx.node_client,
+                &ctx.events_tx,
+            )
+            .await
+            {
+                Ok(ch) => ch,
+                Err(p2p_err) => {
+                    tracing::warn!(
+                        error = %p2p_err,
+                        "P2P update download unavailable; falling back to HTTPS CDN"
+                    );
+                    try_https(
+                        ctx.download_http.clone(),
+                        artifact.clone(),
+                        part_path.clone(),
+                        ctx.events_tx.clone(),
+                        is_custom,
+                    )
+                    .await
+                    .map_err(|https_err| {
+                        DaemonError::Network(format!(
+                            "P2P failed ({p2p_err}) and HTTPS fallback failed ({https_err})"
+                        ))
+                    })?
+                }
+            }
+        }
+        UpdateSourceMode::P2pOnly => download_via_p2p_sources(
+            &artifact,
+            &part_path,
+            &ctx.nodes,
+            &peers_list,
+            ctx.p2p.as_deref(),
+            &ctx.node_client,
+            &ctx.events_tx,
+        )
+        .await
+        .map_err(|e| DaemonError::Network(e.to_string()))?,
+        UpdateSourceMode::GithubOnly => try_https(
+            ctx.download_http.clone(),
+            artifact.clone(),
+            part_path.clone(),
+            ctx.events_tx.clone(),
+            is_custom,
+        )
+        .await
+        .map_err(|e| DaemonError::Network(e.to_string()))?,
+        UpdateSourceMode::Disabled => {
+            return Err(DaemonError::InvalidState("updates are disabled".into()));
+        }
+    };
+
+    // Commit fully verified artifact into our content-addressed cache
+    let staged = ctx
+        .cache
+        .commit_verified_artifact(&manifest.version, &artifact, &part_path)
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+
+    // Best-effort background seeding onto any connected `mirror_releases = true` node:
+    // NEVER blocks returning `UpdateStatus { downloaded: true }` to the user!
+    if ctx.settings.seed_updates_p2p
+        && artifact.size_bytes <= 64 * 1024 * 1024
+        && !ctx.nodes.is_empty()
+    {
+        let bg_staged = staged.clone();
+        let bg_nodes = ctx.nodes.clone();
+        let bg_client = ctx.node_client.clone();
+        let bg_manifest = manifest.clone();
+        let bg_blake3 = artifact.blake3.clone();
+        tokio::spawn(async move {
+            let Ok(bytes) = tokio::fs::read(&bg_staged).await else {
+                return;
+            };
+            for node in bg_nodes {
+                if let Ok(Ok(info)) =
+                    tokio::time::timeout(Duration::from_secs(4), bg_client.get_info(&node)).await
+                    && info.mirror_releases
+                {
+                    let _ = bg_client.push_release_manifest(&node, &bg_manifest).await;
+                    let _ = bg_client
+                        .push_release_artifact(&node, &bg_blake3, bytes.clone())
+                        .await;
+                }
+            }
+        });
+    }
+
+    let ev = DaemonEvent::UpdateStatus {
+        current_version: ctx.current_version,
+        latest_version: Some(manifest.version.clone()),
+        update_available: true,
+        changelog: Some(manifest.changelog.clone()),
+        artifact_platform: Some(platform_key),
+        artifact_size_bytes: Some(artifact.size_bytes),
+        artifact_blake3: Some(artifact.blake3),
+        artifact_sha256: Some(artifact.sha256),
+        signing_key_id: Some(key_id.clone()),
+        source_channel: Some(channel_to_wire(&delivered_channel).to_string()),
+        downloaded: true,
+        staged_path: Some(staged.display().to_string()),
+        checked_sources: vec![channel_to_wire(&delivered_channel).to_string()],
+        error: None,
+    };
+
+    Ok(DownloadUpdateOutcome {
+        event: ev,
+        latest_manifest: Some((manifest, delivered_channel, key_id)),
+        staged_artifact_path: Some(staged),
+    })
+}
+
 fn load_settings(path: &Path) -> Option<UpdateSettings> {
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
@@ -715,14 +938,17 @@ async fn download_via_p2p_sources(
             // 1. Try direct `iroh` P2P friend peers first (true P2P swarm!)
             if let Some(p2p_ep) = p2p {
                 for peer_addr in peers {
-                    if let Ok(PeerWireResponse::ReleaseChunk { data, .. }) = p2p_ep
-                        .send_request(
-                            peer_addr.clone(),
-                            &PeerWireRequest::FetchReleaseChunk {
-                                blake3: artifact.blake3.clone(),
-                                offset,
-                                len,
-                            },
+                    if let Ok(Ok(PeerWireResponse::ReleaseChunk { data, .. })) =
+                        tokio::time::timeout(
+                            P2P_CHUNK_QUERY_TIMEOUT,
+                            p2p_ep.send_request(
+                                peer_addr.clone(),
+                                &PeerWireRequest::FetchReleaseChunk {
+                                    blake3: artifact.blake3.clone(),
+                                    offset,
+                                    len,
+                                },
+                            ),
                         )
                         .await
                         && data.len() == len as usize
@@ -735,9 +961,11 @@ async fn download_via_p2p_sources(
 
             // 2. Try connected `rune-node` mirrors (`mirror_releases = true`)
             for node in nodes {
-                if let Ok((_total, data)) = node_client
-                    .fetch_release_chunk(node, &artifact.blake3, offset, len)
-                    .await
+                if let Ok(Ok((_total, data))) = tokio::time::timeout(
+                    P2P_CHUNK_QUERY_TIMEOUT,
+                    node_client.fetch_release_chunk(node, &artifact.blake3, offset, len),
+                )
+                .await
                     && data.len() == len as usize
                     && artifact.verify_chunk(chunk_index, &data).is_ok()
                 {

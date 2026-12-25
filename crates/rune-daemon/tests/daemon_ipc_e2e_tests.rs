@@ -2517,3 +2517,89 @@ async fn v014_guild_config_chain_jump_live_voice_rooms_whispers_and_roles_e2e() 
     charlie_ipc.handle.abort();
     node_task.abort();
 }
+
+#[tokio::test]
+async fn update_check_is_non_blocking_for_concurrent_ipc_commands() {
+    use axum::{Router, routing::get};
+
+    let tmp = TempDir::new().unwrap();
+    let ipc = spawn_ipc_daemon(&tmp, "nonblock-upd").await;
+    let http = Client::new();
+    let cmd_url = format!("http://{}/v1/command", ipc.addr);
+
+    // Slow manifest endpoint that stalls for 2.0s before returning 503.
+    let slow_app = Router::new().route(
+        "/slow/latest.json",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        }),
+    );
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_task = tokio::spawn(async move {
+        let _ = axum::serve(slow_listener, slow_app).await;
+    });
+
+    // Configure daemon to check our slow loopback endpoint.
+    let set_resp = http
+        .post(&cmd_url)
+        .bearer_auth(&ipc.token)
+        .json(&ClientCommand::UpdateUpdateSettings {
+            mode: "github_only".into(),
+            auto_check: false,
+            seed_updates_p2p: false,
+            custom_manifest_url: Some(format!("http://{slow_addr}/slow/latest.json")),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_resp.status(), StatusCode::OK);
+
+    // Start slow CheckForUpdates in background.
+    let check_http = http.clone();
+    let check_url = cmd_url.clone();
+    let check_tok = ipc.token.clone();
+    let check_task = tokio::spawn(async move {
+        check_http
+            .post(&check_url)
+            .bearer_auth(&check_tok)
+            .json(&ClientCommand::CheckForUpdates)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+
+    // Give CheckForUpdates time to enter the slow HTTP wait.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Concurrent IPC commands MUST NOT block behind CheckForUpdates!
+    let t0 = std::time::Instant::now();
+    let profiles_resp = http
+        .post(&cmd_url)
+        .bearer_auth(&ipc.token)
+        .json(&ClientCommand::ListLocalProfiles)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(profiles_resp.status(), StatusCode::OK);
+
+    let settings_resp = http
+        .post(&cmd_url)
+        .bearer_auth(&ipc.token)
+        .json(&ClientCommand::GetUpdateSettings)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(settings_resp.status(), StatusCode::OK);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "concurrent IPC commands stalled for {elapsed:?} during CheckForUpdates!"
+    );
+
+    assert_eq!(check_task.await.unwrap(), StatusCode::OK);
+    ipc.handle.abort();
+    slow_task.abort();
+}

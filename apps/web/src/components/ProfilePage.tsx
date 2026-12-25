@@ -186,7 +186,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.6';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.7';
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
   const [nodeLinkInput, setNodeLinkInput] = useState('');
@@ -1712,38 +1712,76 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                           </div>
                         )}
 
-                        {updateBusy === 'downloading' && updateProgress && (
+                        {updateBusy === 'downloading' && (
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                            <div
-                              style={{
-                                height: 5,
-                                borderRadius: 9999,
-                                background: 'var(--border)',
-                                overflow: 'hidden',
-                              }}
-                            >
+                            {updateProgress ? (
+                              <>
+                                <div
+                                  style={{
+                                    height: 5,
+                                    borderRadius: 9999,
+                                    background: 'var(--border)',
+                                    overflow: 'hidden',
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      height: '100%',
+                                      width: `${Math.min(
+                                        100,
+                                        updateProgress.totalBytes > 0
+                                          ? Math.round(
+                                              (updateProgress.downloadedBytes /
+                                                updateProgress.totalBytes) *
+                                                100,
+                                            )
+                                          : 0,
+                                      )}%`,
+                                      background: 'var(--gold-hover)',
+                                      transition: 'width 0.15s ease',
+                                    }}
+                                  />
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    fontFamily: 'var(--font-mono)',
+                                    color: 'var(--text-muted)',
+                                  }}
+                                >
+                                  {(updateProgress.downloadedBytes / (1024 * 1024)).toFixed(1)} /{' '}
+                                  {(updateProgress.totalBytes / (1024 * 1024)).toFixed(1)} MB (
+                                  {updateProgress.totalBytes > 0
+                                    ? Math.min(
+                                        100,
+                                        Math.round(
+                                          (updateProgress.downloadedBytes /
+                                            updateProgress.totalBytes) *
+                                            100,
+                                        ),
+                                      )
+                                    : 0}
+                                  %) · {updateProgress.verifiedChunks}/{updateProgress.totalChunks}{' '}
+                                  {locale === 'en' ? 'BLAKE3 chunks' : 'BLAKE3-чанков'} ·{' '}
+                                  {updateProgress.sourceChannel === 'peer_p2p'
+                                    ? 'P2P Peer'
+                                    : updateProgress.sourceChannel === 'node_mirror_p2p'
+                                      ? 'rune-node P2P'
+                                      : 'GitHub HTTPS'}
+                                </div>
+                              </>
+                            ) : (
                               <div
                                 style={{
-                                  height: '100%',
-                                  width: `${Math.min(
-                                    100,
-                                    updateProgress.totalBytes > 0
-                                      ? Math.round(
-                                          (updateProgress.downloadedBytes / updateProgress.totalBytes) *
-                                            100,
-                                        )
-                                      : 0,
-                                  )}%`,
-                                  background: 'var(--gold-hover)',
-                                  transition: 'width 0.15s ease',
+                                  fontSize: 11.5,
+                                  color: 'var(--text-muted)',
                                 }}
-                              />
-                            </div>
-                            <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
-                              {updateProgress.verifiedChunks}/{updateProgress.totalChunks}{' '}
-                              {locale === 'en' ? 'BLAKE3 chunks verified' : 'BLAKE3-чанков проверено'} ·{' '}
-                              {updateProgress.sourceChannel}
-                            </div>
+                              >
+                                {locale === 'en'
+                                  ? 'Connecting to update source…'
+                                  : 'Подключение к источнику обновления…'}
+                              </div>
+                            )}
                           </div>
                         )}
 
@@ -1790,8 +1828,12 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                        <Check size={13.5} color="var(--gold-hover)" />
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, color: updateStatus.error ? '#e59866' : 'var(--text-secondary)' }}>
+                        {updateStatus.error ? (
+                          <AlertTriangle size={13.5} color="#e59866" style={{ flexShrink: 0 }} />
+                        ) : (
+                          <Check size={13.5} color="var(--gold-hover)" style={{ flexShrink: 0 }} />
+                        )}
                         <span>
                           {updateStatus.error
                             ? updateStatus.error
