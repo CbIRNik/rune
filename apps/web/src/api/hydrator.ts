@@ -1,0 +1,421 @@
+import {
+  DEFAULT_PRIVACY_SETTINGS,
+  DEFAULT_WIPE_POLICY,
+  ChatMessage,
+  Contact,
+  DirectChat,
+  GROUP_PERM,
+  GroupChat,
+  Guild,
+  LocalProfile,
+  NodeDescriptor,
+  PairedDevice,
+  VaultSyncMode,
+} from '../types/rune';
+import {
+  fromWirePrivacy,
+  GroupConfigWire,
+  GuildSnapshotWire,
+  HydratedMessageWire,
+  NodeEndpointWire,
+  WireJoinPolicy,
+  WireVaultSyncMode,
+  WorkspaceSnapshotWire,
+} from './daemonClient';
+
+const RUNE_GLYPHS = [
+  'othala',
+  'algiz',
+  'thurisaz',
+  'ansuz',
+  'tiwaz',
+  'ingwaz',
+  'sowilo',
+  'raidho',
+] as const;
+
+export function deterministicGlyphForId(seed: string): string {
+  let acc = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    acc = (acc * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return RUNE_GLYPHS[acc % RUNE_GLYPHS.length];
+}
+
+export function formatUnixClock(tsSeconds: number): string {
+  if (!Number.isFinite(tsSeconds) || tsSeconds <= 0) return '';
+  const d = new Date(tsSeconds * 1000);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function fromWireJoinPolicy(policy: WireJoinPolicy): Guild['joinPolicy'] {
+  switch (policy) {
+    case 'Public':
+      return 'Открытая';
+    case 'Knock':
+      return 'По заявке';
+    default:
+      return 'Закрытая';
+  }
+}
+
+export function toWireJoinPolicy(policy: Guild['joinPolicy']): WireJoinPolicy {
+  switch (policy) {
+    case 'Открытая':
+      return 'Public';
+    case 'По заявке':
+      return 'Knock';
+    default:
+      return 'Private';
+  }
+}
+
+export function fromWireVaultMode(mode: WireVaultSyncMode): VaultSyncMode {
+  switch (mode) {
+    case 'Manual':
+      return 'manual';
+    case 'Auto':
+      return 'auto';
+    case 'AutoAndManual':
+      return 'auto_and_manual';
+    default:
+      return 'off';
+  }
+}
+
+export function toWireVaultMode(mode: VaultSyncMode): WireVaultSyncMode {
+  switch (mode) {
+    case 'manual':
+      return 'Manual';
+    case 'auto':
+      return 'Auto';
+    case 'auto_and_manual':
+      return 'AutoAndManual';
+    default:
+      return 'Disabled';
+  }
+}
+
+export function formatNodeHost(ep: NodeEndpointWire): string {
+  if (ep.api_url) {
+    return ep.api_url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  }
+  if (ep.direct_addrs.length > 0) return ep.direct_addrs[0];
+  return `${ep.node_id.slice(0, 10)}…`;
+}
+
+export function nodeEndpointToDescriptor(
+  ep: NodeEndpointWire,
+  idx: number,
+  isHome: boolean,
+  vaultNodes: NodeEndpointWire[],
+): NodeDescriptor {
+  const host = formatNodeHost(ep);
+  const isLocal =
+    host.startsWith('127.0.0.1') || host.startsWith('localhost') || host.startsWith('[::1]');
+  return {
+    id: ep.node_id,
+    name: isLocal ? 'Local Rune Node' : `Node ${ep.node_id.slice(0, 8)}`,
+    address: ep.api_url || host,
+    mode: isLocal ? 'private' : 'public',
+    isHome,
+    pingMs: isLocal ? 1 : 28 + idx * 7,
+    uptime: isLocal ? '100%' : '99.8%',
+    maxBlobMb: isLocal ? 100 : 25,
+    vaultStored: vaultNodes.some((n) => n.node_id === ep.node_id),
+    nodeEndpoint: ep,
+  };
+}
+
+export function dmWireScopeId(peerRuneId: string, chatId?: string | null): string {
+  return chatId ? `dm:${peerRuneId}:${chatId}` : `dm:${peerRuneId}`;
+}
+
+export function guildWireScopeId(guildId: string): string {
+  return `guild:${guildId}`;
+}
+
+export function groupWireScopeId(groupId: string): string {
+  return `group:${groupId}`;
+}
+
+export interface HydratedWorkspaceState {
+  profile: LocalProfile;
+  guilds: Guild[];
+  contacts: Contact[];
+  dmChats: DirectChat[];
+  groups: GroupChat[];
+  nodes: NodeDescriptor[];
+  vaultMode: VaultSyncMode;
+  secretConfigured: boolean;
+  secretUnlocked: boolean;
+  contactRuneLink: string;
+  p2pAddrJson: string | null;
+}
+
+export function hydrateWorkspaceSnapshot(
+  snap: WorkspaceSnapshotWire,
+  embeddedNode?: NodeEndpointWire,
+  locale: 'ru' | 'en' = 'ru',
+): HydratedWorkspaceState {
+  const userProfileMap = new Map(snap.user_profiles.map((c) => [c.rune_id, c]));
+  const blockedSet = new Set(snap.social_graph.blocked_users ?? []);
+
+  const selfDevice: PairedDevice = {
+    id: snap.device_cert.device_pubkey,
+    label: snap.device_cert.label || (locale === 'en' ? 'This device' : 'Это устройство'),
+    runeId: deterministicGlyphForId(snap.device_cert.device_pubkey),
+    activeNow: true,
+    lastSeen: locale === 'en' ? 'Online' : 'В сети',
+    fingerprint: `ed25519:${snap.device_cert.device_pubkey.slice(0, 8)}…${snap.device_cert.device_pubkey.slice(-4)}`,
+  };
+
+  const profile: LocalProfile = {
+    id: snap.profile_id,
+    displayName: snap.display_name,
+    title: 'Rune',
+    bio: snap.bio || snap.social_graph.bio || '',
+    runeId: snap.rune_id,
+    contactRuneLink: snap.contact_rune_link,
+    status: 'online',
+    biometricEnabled: false,
+    secretPinConfigured: snap.secret_layer_configured,
+    wipePolicy: snap.wipe_policy ?? DEFAULT_WIPE_POLICY,
+    privacySettings: snap.social_graph.privacy_settings ?? DEFAULT_PRIVACY_SETTINGS,
+    devices: [selfDevice],
+  };
+
+  // Build known nodes list (deduplicated by node_id), ensuring embedded local node appears if present
+  const nodeMap = new Map<string, NodeEndpointWire>();
+  if (embeddedNode) {
+    nodeMap.set(embeddedNode.node_id, embeddedNode);
+  }
+  for (const ep of snap.social_graph.known_nodes ?? []) {
+    nodeMap.set(ep.node_id, ep);
+  }
+  for (const g of snap.guilds) {
+    nodeMap.set(g.primary_node.node_id, g.primary_node);
+    for (const b of g.backup_nodes) nodeMap.set(b.node_id, b);
+  }
+  const vaultManual = snap.social_graph.vault_config?.manual_nodes ?? [];
+  for (const vn of vaultManual) nodeMap.set(vn.node_id, vn);
+
+  const nodes = Array.from(nodeMap.values()).map((ep, idx) =>
+    nodeEndpointToDescriptor(ep, idx, idx === 0, vaultManual),
+  );
+
+  // Contacts from SocialGraph.friends
+  const contacts: Contact[] = Object.values(snap.social_graph.friends ?? {})
+    .sort((a, b) => a.sort_order - b.sort_order || b.added_at - a.added_at)
+    .map((f) => {
+      const card = userProfileMap.get(f.rune_id);
+      return {
+        id: f.rune_id,
+        displayName: card?.display_name || f.display_name || `${f.rune_id.slice(0, 8)}…`,
+        petname: f.petname ?? undefined,
+        bio: card?.bio ?? '',
+        status: 'online',
+        runeId: f.rune_id,
+        pinned: f.pinned,
+        blocked: blockedSet.has(f.rune_id),
+        devices: [
+          {
+            id: `dev-${f.rune_id.slice(0, 12)}`,
+            label: locale === 'en' ? 'Primary Rune' : 'Перворуна',
+            runeId: deterministicGlyphForId(f.rune_id),
+            activeNow: true,
+            lastSeen: locale === 'en' ? 'Active' : 'Активно',
+          },
+        ],
+      };
+    });
+
+  const contactById = new Map(contacts.map((c) => [c.id, c]));
+
+  // DM Sub-chats from SocialGraph.dm_chats
+  const dmChats: DirectChat[] = Object.values(snap.social_graph.dm_chats ?? {})
+    .sort((a, b) => a.sort_order - b.sort_order || b.created_at - a.created_at)
+    .map((chat) => {
+      const peer = contactById.get(chat.peer);
+      const lvl = fromWirePrivacy(chat.chat_level);
+      return {
+        id: chat.chat_id,
+        peerId: chat.peer,
+        peerRuneId: chat.peer,
+        peerName: peer?.petname || peer?.displayName || `${chat.peer.slice(0, 8)}…`,
+        peerStatus: peer?.status ?? 'online',
+        chatType: lvl,
+        title: chat.title ?? undefined,
+        localAlias: chat.local_alias ?? undefined,
+        pinned: chat.pinned,
+        unreadCount: 0,
+        lastMessagePreview: '',
+        lastActivity: formatUnixClock(chat.created_at),
+      };
+    });
+
+  // Guilds from GuildSnapshot[]
+  const guilds: Guild[] = snap.guilds.map((g: GuildSnapshotWire) => {
+    const roles = g.roles
+      .slice()
+      .sort((a, b) => b.permissions - a.permissions)
+      .map((r) => ({ id: String(r.id), name: r.name }));
+
+    const members = g.members.map((m) => {
+      const isMe = m.rune_id === snap.rune_id;
+      const card = userProfileMap.get(m.rune_id);
+      const contact = contactById.get(m.rune_id);
+      const roleId = String(m.role_ids[0] ?? g.default_role_id);
+      return {
+        id: isMe ? 'me' : m.rune_id,
+        displayName: isMe
+          ? snap.display_name
+          : card?.display_name || contact?.displayName || `${m.rune_id.slice(0, 8)}…`,
+        title: m.rune_id === g.owner_pubkey ? (locale === 'en' ? 'Keeper' : 'Хранитель') : 'Rune',
+        bio: isMe ? snap.bio : card?.bio || '',
+        roleId,
+        status: 'online' as const,
+        devices: isMe
+          ? [selfDevice]
+          : [
+              {
+                id: `dev-${m.rune_id.slice(0, 12)}`,
+                label: locale === 'en' ? 'Primary Rune' : 'Перворуна',
+                runeId: deterministicGlyphForId(m.rune_id),
+                activeNow: true,
+                lastSeen: locale === 'en' ? 'Active' : 'Активно',
+              },
+            ],
+      };
+    });
+
+    const channels = g.channels.map((ch) => ({
+      id: ch.id,
+      name: ch.name,
+      kind: ch.kind === 'Voice' ? ('voice' as const) : ('text' as const),
+      category: ch.kind === 'Voice' ? 'Голосовые' : 'Текстовые',
+      topic: g.name,
+      privacyType: ch.kind === 'Text' ? ('common' as const) : undefined,
+      voicePeers: ch.kind === 'Voice' ? [] : undefined,
+    }));
+
+    return {
+      id: g.guild_id,
+      name: g.name,
+      localAlias: g.local_alias ?? undefined,
+      pinned: g.pinned,
+      runeSeed: g.guild_id,
+      mlsEpoch: g.version,
+      primaryNode: formatNodeHost(g.primary_node),
+      backupNodes: g.backup_nodes.map(formatNodeHost),
+      autoFailover: g.auto_failover,
+      joinPolicy: fromWireJoinPolicy(g.join_policy),
+      historyVisibility: g.history_visibility,
+      isOwner: g.owner_pubkey === snap.rune_id,
+      unreadTotal: 0,
+      channels,
+      roles: roles.length > 0 ? roles : [{ id: '1', name: 'Member' }],
+      members,
+      knockRequests: [],
+    };
+  });
+
+  // Groups from GroupConfig[]
+  const groups: GroupChat[] = snap.group_configs.map((gc: GroupConfigWire) => {
+    const membership = snap.social_graph.groups?.[gc.group_id];
+    const lvl = fromWirePrivacy(gc.chat_level);
+    const safeLvl = lvl === 'super_secret' ? 'secret' : lvl;
+    const members = Object.entries(gc.members ?? {}).map(([runeId, perms]) => {
+      const isMe = runeId === snap.rune_id;
+      const card = userProfileMap.get(runeId);
+      const contact = contactById.get(runeId);
+      const isOwner = runeId === gc.owner_pubkey;
+      return {
+        id: isMe ? 'me' : runeId,
+        displayName: isMe
+          ? snap.display_name
+          : card?.display_name || contact?.displayName || `${runeId.slice(0, 8)}…`,
+        status: 'online' as const,
+        permissions: isOwner ? GROUP_PERM.OWNER_ALL : perms,
+        isOwner,
+        devices: isMe
+          ? [selfDevice]
+          : [
+              {
+                id: `dev-${runeId.slice(0, 12)}`,
+                label: locale === 'en' ? 'Primary Rune' : 'Перворуна',
+                runeId: deterministicGlyphForId(runeId),
+                activeNow: true,
+                lastSeen: locale === 'en' ? 'Active' : 'Активно',
+              },
+            ],
+      };
+    });
+
+    return {
+      id: gc.group_id,
+      name: gc.name,
+      localAlias: membership?.local_alias ?? undefined,
+      pinned: membership?.pinned ?? false,
+      chatType: safeLvl,
+      ownerId: gc.owner_pubkey === snap.rune_id ? 'me' : gc.owner_pubkey,
+      version: gc.version,
+      unreadCount: 0,
+      lastMessagePreview: '',
+      lastActivity: formatUnixClock(gc.updated_at),
+      members,
+    };
+  });
+
+  return {
+    profile,
+    guilds,
+    contacts,
+    dmChats,
+    groups,
+    nodes,
+    vaultMode: fromWireVaultMode(snap.social_graph.vault_config?.mode ?? 'Disabled'),
+    secretConfigured: snap.secret_layer_configured,
+    secretUnlocked: snap.secret_layer_unlocked,
+    contactRuneLink: snap.contact_rune_link,
+    p2pAddrJson: snap.p2p_addr_json,
+  };
+}
+
+export function hydrateMessages(
+  wireMessages: HydratedMessageWire[],
+  uiScopeKey: string,
+  selfRuneId: string,
+  selfDisplayName: string,
+  contacts: Contact[],
+  guilds: Guild[],
+): ChatMessage[] {
+  const nameMap = new Map<string, string>();
+  nameMap.set(selfRuneId, selfDisplayName);
+  for (const c of contacts) {
+    if (c.runeId) nameMap.set(c.runeId, c.petname || c.displayName);
+    nameMap.set(c.id, c.petname || c.displayName);
+  }
+  for (const g of guilds) {
+    for (const m of g.members) {
+      if (m.id !== 'me') nameMap.set(m.id, m.displayName);
+    }
+  }
+
+  return wireMessages
+    .filter((m) => !m.is_deleted)
+    .map((m) => {
+      const isMe = m.sender === selfRuneId;
+      return {
+        id: m.msg_id,
+        scopeId: uiScopeKey,
+        senderId: isMe ? 'me' : m.sender,
+        senderName: isMe ? selfDisplayName : nameMap.get(m.sender) || `${m.sender.slice(0, 8)}…`,
+        body: m.body,
+        createdAt: formatUnixClock(m.created_at),
+        edited: Boolean(m.edited_at),
+        privacyLevel: fromWirePrivacy(m.privacy_level),
+        receiptStatus: 'delivered',
+      };
+    });
+}

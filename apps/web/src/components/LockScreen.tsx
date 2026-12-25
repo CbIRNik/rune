@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -62,12 +62,30 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   onDisconnectDaemon,
 }) => {
   const { locale, setLocale, t } = useI18n();
-  const [view, setView] = useState<AuthView>('login');
-
   const visibleProfiles = profiles.filter((p) => !p.isHidden);
+  const [view, setView] = useState<AuthView>(() =>
+    visibleProfiles.length === 0 && daemonStatus === 'connected' ? 'create' : 'login',
+  );
+  const autoSwitchedRef = useRef(false);
+
   const [selectedId, setSelectedId] = useState<string>(
     visibleProfiles.find((p) => p.id === activeProfileId)?.id ?? visibleProfiles[0]?.id ?? '',
   );
+
+  useEffect(() => {
+    if (visibleProfiles.length > 0 && !visibleProfiles.some((p) => p.id === selectedId)) {
+      setSelectedId(visibleProfiles[0].id);
+    }
+    if (
+      !autoSwitchedRef.current &&
+      daemonStatus === 'connected' &&
+      visibleProfiles.length === 0 &&
+      view === 'login'
+    ) {
+      autoSwitchedRef.current = true;
+      setView('create');
+    }
+  }, [daemonStatus, selectedId, view, visibleProfiles]);
   const [hiddenMode, setHiddenMode] = useState(false);
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -97,6 +115,11 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [ipcUrl, setIpcUrl] = useState(daemonConfig.baseUrl || DEFAULT_DAEMON_URL);
   const [ipcToken, setIpcToken] = useState(daemonConfig.token);
   const [ipcError, setIpcError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (daemonConfig.baseUrl) setIpcUrl(daemonConfig.baseUrl);
+    if (daemonConfig.token) setIpcToken(daemonConfig.token);
+  }, [daemonConfig.baseUrl, daemonConfig.token]);
 
   const selected = visibleProfiles.find((p) => p.id === selectedId) ?? visibleProfiles[0];
 
@@ -220,6 +243,19 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         {/* ==================== 1. LOGIN VIEW ==================== */}
         {view === 'login' && (
           <form onSubmit={handleLoginSubmit}>
+            {!hiddenMode && visibleProfiles.length === 0 && (
+              <div className="auth-hint-banner" style={{ marginBottom: 14, justifyContent: 'center', textAlign: 'center' }}>
+                <span>
+                  {daemonStatus === 'connected'
+                    ? locale === 'en'
+                      ? 'No local accounts on this device yet. Create your Master Seed or recover an existing one.'
+                      : 'На этом устройстве ещё нет аккаунтов. Создайте Перворуну или восстановите профиль.'
+                    : locale === 'en'
+                      ? 'Connect to local rune-daemon below to create or unlock a profile.'
+                      : 'Подключите локальный rune-daemon ниже, чтобы создать или открыть профиль.'}
+                </span>
+              </div>
+            )}
             {!hiddenMode && visibleProfiles.length > 0 && (
               <div className="profile-switch">
                 {visibleProfiles.map((profile) => {

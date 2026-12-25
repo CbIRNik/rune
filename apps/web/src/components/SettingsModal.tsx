@@ -33,7 +33,7 @@ import { PrivacyIcon } from './PrivacyIcon';
 
 interface SettingsModalProps {
   profile: LocalProfile;
-  activeGuild: Guild;
+  activeGuild: Guild | null;
   nodes: NodeDescriptor[];
   blockedContacts: Contact[];
   antiSpyDefault: boolean;
@@ -53,6 +53,7 @@ interface SettingsModalProps {
   onDeleteAccount: (deleteEverywhere: boolean, confirmPassword: string) => Promise<void>;
   onConnectDaemon: (config: DaemonConnectionConfig) => Promise<void>;
   onDisconnectDaemon: () => void;
+  onAddNodeLink?: (link: string) => Promise<void>;
   onClose: () => void;
   onNotify: (msg: string) => void;
 }
@@ -81,6 +82,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDeleteAccount,
   onConnectDaemon,
   onDisconnectDaemon,
+  onAddNodeLink,
   onClose,
   onNotify,
 }) => {
@@ -88,6 +90,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [tab, setTab] = useState<'privacy' | 'security' | 'vault' | 'advanced'>('privacy');
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
+  const [nodeLinkInput, setNodeLinkInput] = useState('');
 
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -816,14 +819,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </span>
             </div>
 
-            <div className="setting-row">
-              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                {t('currentEncGroupLabel')}
+            {activeGuild && (
+              <div className="setting-row">
+                <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                  {t('currentEncGroupLabel')}
+                </div>
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-strong)' }}>
+                  {activeGuild.name} · {t('epochLabel')} #{activeGuild.mlsEpoch} · {activeGuild.primaryNode}
+                </span>
               </div>
-              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-strong)' }}>
-                {activeGuild.name} · {t('epochLabel')} #{activeGuild.mlsEpoch} · {activeGuild.primaryNode}
-              </span>
-            </div>
+            )}
 
             <div className="setting-row">
               <div>
@@ -851,6 +856,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
                 {t('knownNodesHeading')} ({nodes.length})
               </div>
+              {onAddNodeLink && (
+                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                  <input
+                    className="field-input"
+                    style={{ height: 32, fontSize: 12, flex: 1 }}
+                    value={nodeLinkInput}
+                    onChange={(e) => setNodeLinkInput(e.target.value)}
+                    placeholder="rune://node/..."
+                  />
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ height: 32, padding: '0 12px', fontSize: 12 }}
+                    disabled={!nodeLinkInput.trim()}
+                    onClick={() => {
+                      const v = nodeLinkInput.trim();
+                      if (!v) return;
+                      void onAddNodeLink(v).then(() => setNodeLinkInput(''));
+                    }}
+                  >
+                    {t('add')}
+                  </button>
+                </div>
+              )}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {nodes.map((node) => (
                   <div

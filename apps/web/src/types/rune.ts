@@ -426,6 +426,12 @@ export interface NodeDescriptor {
   uptime: string;
   maxBlobMb: number;
   vaultStored?: boolean;
+  nodeEndpoint?: {
+    node_id: string;
+    relay_url: string | null;
+    api_url: string | null;
+    direct_addrs: string[];
+  };
 }
 
 export interface WipeTargetConfig {
@@ -456,6 +462,7 @@ export interface LocalProfile {
   title: string;
   bio: string;
   runeId: string;
+  contactRuneLink?: string;
   status: PresenceStatus;
   biometricEnabled: boolean;
   isHidden?: boolean;

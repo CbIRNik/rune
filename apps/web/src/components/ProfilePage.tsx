@@ -51,6 +51,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [relicView, setRelicView] = useState<'3d' | 'qr'>('3d');
 
   const personalGem = useMemo(() => generateGem(profile.runeId), [profile.runeId]);
+  const contactLink = profile.contactRuneLink || `rune://user/${profile.runeId}`;
 
   const statuses: Array<{ key: PresenceStatus; label: string }> = [
     { key: 'online', label: statusLabel.online },
@@ -384,7 +385,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   ) : (
                     <div className="crystal-qr-viewport">
                       <RunicQrSvg
-                        value={`rune://user/${profile.runeId}`}
+                        value={contactLink}
                         size={264}
                         emblemRuneId={profile.devices[0]?.runeId}
                       />
@@ -422,12 +423,12 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     {t('crystalRaysSuffix')}
                   </div>
                   <div className="mono-copy-strip" style={{ width: '100%' }}>
-                    <span className="mono-copy-text">{`rune://user/${profile.runeId}`}</span>
+                    <span className="mono-copy-text">{contactLink}</span>
                     <button
                       type="button"
                       className="btn-primary"
                       style={{ height: 30, padding: '0 13px', fontSize: 12 }}
-                      onClick={() => handleCopy('personal', `rune://user/${profile.runeId}`)}
+                      onClick={() => handleCopy('personal', contactLink)}
                     >
                       {copiedKey === 'personal' ? <Check size={13} /> : <Copy size={13} />}
                       <span>{copiedKey === 'personal' ? t('copied') : t('shareBtn')}</span>

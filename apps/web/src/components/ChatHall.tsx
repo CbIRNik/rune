@@ -5,6 +5,7 @@ import {
   Check,
   CheckCheck,
   Clock,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -23,10 +24,12 @@ import {
   Pause,
   Pencil,
   Play,
+  Plus,
   Radio,
   Search,
   ShieldAlert,
   Trash2,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -39,6 +42,7 @@ import {
   DirectChat,
   GroupChat,
   GuildChannel,
+  LocalProfile,
   PRIVACY_RANK,
   PrivacyLevel,
   ScreenStreamConfig,
@@ -46,6 +50,7 @@ import {
   VoiceNote,
 } from '../types/rune';
 import { PrivacyIcon } from './PrivacyIcon';
+import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark, RuneBrandMark } from './RuneEmblem';
 import { ScreenStreamStage } from './ScreenStreamStage';
 
@@ -53,8 +58,9 @@ export type ActiveChatMode = 'guild' | 'dm' | 'group';
 
 interface ChatHallProps {
   mode: ActiveChatMode;
-  channel: GuildChannel;
-  dmChat: DirectChat;
+  currentUser: LocalProfile;
+  channel: GuildChannel | null;
+  dmChat: DirectChat | null;
   groupChat: GroupChat | null;
   messages: ChatMessage[];
   freshMessageId: string | null;
@@ -78,6 +84,9 @@ interface ChatHallProps {
   onBurnSuperSecret: (burnForBoth: boolean) => void;
   onDowngradeChatPrivacy: (newLevel: PrivacyLevel) => void;
   onOpenSearch: () => void;
+  onOpenAddServer: () => void;
+  onOpenNewChat: () => void;
+  onCopyContactRune: () => void;
   onForwardMessage: (msg: ChatMessage) => void;
   onSendMessage: (
     text: string,
@@ -334,6 +343,7 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
 
 export const ChatHall: React.FC<ChatHallProps> = ({
   mode,
+  currentUser,
   channel,
   dmChat,
   groupChat,
@@ -359,6 +369,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onBurnSuperSecret,
   onDowngradeChatPrivacy,
   onOpenSearch,
+  onOpenAddServer,
+  onOpenNewChat,
+  onCopyContactRune,
   onForwardMessage,
   onSendMessage,
   onSendVoiceNote,
@@ -397,18 +410,18 @@ export const ChatHall: React.FC<ChatHallProps> = ({
 
   const chatFloor: PrivacyLevel =
     mode === 'guild'
-      ? (channel.privacyType ?? 'common')
+      ? (channel?.privacyType ?? 'common')
       : mode === 'group' && groupChat
         ? groupChat.chatType
-        : dmChat.chatType;
+        : (dmChat?.chatType ?? 'common');
   const [selectedMsgType, setSelectedMsgType] = useState<PrivacyLevel>(chatFloor);
 
   const scopeKey =
     mode === 'guild'
-      ? `ch:${channel.id}`
+      ? `ch:${channel?.id ?? 'empty'}`
       : mode === 'group' && groupChat
         ? `grp:${groupChat.id}`
-        : `dm:${dmChat.id}`;
+        : `dm:${dmChat?.id ?? 'empty'}`;
 
   useEffect(() => {
     setSelectedMsgType(chatFloor);
@@ -501,7 +514,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   };
 
   const superSecretBlockedOffline =
-    mode === 'dm' && selectedMsgType === 'super_secret' && dmChat.peerStatus === 'offline';
+    mode === 'dm' && selectedMsgType === 'super_secret' && dmChat?.peerStatus === 'offline';
 
   const handleStartRecording = () => {
     if (superSecretBlockedOffline) return;
@@ -558,8 +571,93 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     }, 500);
   };
 
+  const isEmptySanctuary =
+    (mode === 'guild' && !channel) ||
+    (mode === 'dm' && !dmChat) ||
+    (mode === 'group' && !groupChat);
+
+  if (isEmptySanctuary) {
+    const contactLink = currentUser.contactRuneLink || `rune://user/${currentUser.runeId}`;
+    return (
+      <main className="chat-main">
+        <div
+          style={{
+            flex: 1,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '32px 24px',
+            textAlign: 'center',
+            gap: 18,
+          }}
+        >
+          <div style={{ width: 220, height: 220 }}>
+            <RuneCrystal3D
+              seed={currentUser.runeId}
+              cameraDistance={9.2}
+              interactive
+              ariaLabel={currentUser.displayName}
+            />
+          </div>
+
+          <div>
+            <h1
+              style={{
+                margin: 0,
+                fontSize: 20,
+                fontWeight: 600,
+                letterSpacing: '-0.02em',
+                color: 'var(--text-strong)',
+              }}
+            >
+              {currentUser.displayName}
+            </h1>
+            <p
+              style={{
+                margin: '6px 0 0',
+                fontSize: 13,
+                color: 'var(--text-muted)',
+                maxWidth: 420,
+                lineHeight: 1.5,
+              }}
+            >
+              {locale === 'en'
+                ? 'Your end-to-end encrypted identity is active. Create a guild or share your personal rune with a friend.'
+                : 'Сквозное шифрование активно. Создайте гильдию или передайте личную руну другу, чтобы начать общение.'}
+            </p>
+          </div>
+
+          <div className="mono-copy-strip" style={{ maxWidth: 440, width: '100%' }}>
+            <span className="mono-copy-text">{contactLink}</span>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ height: 28, padding: '0 11px', fontSize: 12 }}
+              onClick={onCopyContactRune}
+            >
+              <Copy size={12.5} />
+              <span>{t('copy')}</span>
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+            <button type="button" className="btn-primary" onClick={onOpenAddServer}>
+              <Plus size={14} />
+              <span>{t('createGuildBtn')}</span>
+            </button>
+            <button type="button" className="btn-ghost" onClick={onOpenNewChat}>
+              <UserPlus size={14} />
+              <span>{t('addByRuneBtn')}</span>
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
   const isSecretLocked =
-    ((mode === 'dm' && dmChat.chatType === 'secret') ||
+    ((mode === 'dm' && dmChat?.chatType === 'secret') ||
       (mode === 'group' && groupChat?.chatType === 'secret')) &&
     !secretUnlocked;
   const isBlurredRoom =
@@ -576,8 +674,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     : 0;
 
   const showCustomDmTopic =
-    Boolean(dmChat.localAlias) ||
-    (Boolean(dmChat.title) &&
+    Boolean(dmChat?.localAlias) ||
+    (Boolean(dmChat?.title) &&
+      dmChat != null &&
       dmChat.title !== privacyMeta[dmChat.chatType].title &&
       dmChat.title !== 'Секретный' &&
       dmChat.title !== 'Обычный' &&
@@ -616,7 +715,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         }
       >
         <div className="chat-topbar-left">
-          {mode === 'guild' ? (
+          {mode === 'guild' && channel ? (
             <>
               <span style={{ color: activeColor, display: 'inline-flex' }}>
                 <Hash size={15} strokeWidth={1.9} />
@@ -644,7 +743,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 </span>
               </span>
             </>
-          ) : (
+          ) : dmChat ? (
             <>
               <h1 className="chat-topbar-title">{dmChat.peerName}</h1>
               <span className="chat-topbar-sep" />
@@ -659,7 +758,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 </>
               )}
             </>
-          )}
+          ) : null}
         </div>
 
         <div className="chat-topbar-right">
@@ -1077,7 +1176,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 <div className="composer-warn-strip">
                   <ShieldAlert size={13.5} color="var(--priv-super)" />
                   <span>
-                    {dmChat.peerName} {t('superSecretOfflineWarn')}
+                    {dmChat?.peerName} {t('superSecretOfflineWarn')}
                   </span>
                 </div>
               )}
@@ -1278,10 +1377,10 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                         superSecretBlockedOffline
                           ? t('waitingPeerOnline')
                           : mode === 'guild'
-                            ? `${t('writeInChannel')} #${channel.name}`
+                            ? `${t('writeInChannel')} #${channel?.name ?? ''}`
                             : mode === 'group' && groupChat
                               ? `${t('writeInGroup')} ${groupChat.localAlias || groupChat.name}`
-                              : `${t('writeToPeer')} ${dmChat.peerName}`
+                              : `${t('writeToPeer')} ${dmChat?.peerName ?? ''}`
                       }
                     />
 

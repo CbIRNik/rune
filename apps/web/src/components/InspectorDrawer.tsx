@@ -12,7 +12,7 @@ import { AvatarMark } from './RuneEmblem';
 
 interface InspectorDrawerProps {
   mode: 'guild' | 'group';
-  guild: Guild;
+  guild: Guild | null;
   groupChat: GroupChat | null;
   contacts: Contact[];
   open: boolean;
@@ -196,6 +196,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
       </aside>
     );
   }
+
+  if (!guild) return null;
 
   return (
     <aside className={`members-drawer-shell ${open ? '' : 'collapsed'}`} aria-hidden={!open}>

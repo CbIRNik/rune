@@ -44,11 +44,11 @@ import { AvatarMark } from './RuneEmblem';
 
 interface ChannelSidebarProps {
   mode: ActiveChatMode;
-  guild: Guild;
-  activeChannelId: string;
+  guild: Guild | null;
+  activeChannelId: string | null;
   contacts: Contact[];
   dmChats: DirectChat[];
-  activeDmId: string;
+  activeDmId: string | null;
   groups: GroupChat[];
   activeGroupId: string | null;
   currentUser: LocalProfile;
@@ -73,6 +73,7 @@ interface ChannelSidebarProps {
   onSelectGroup: (groupId: string) => void;
   onOpenNewChat: (preselectedPeerId?: string) => void;
   onOpenCreateGroup: () => void;
+  onOpenAddServer: () => void;
   onPinFriend: (peerId: string) => void;
   onRenameFriendLocal: (peerId: string, currentName: string) => void;
   onBlockFriend: (peerId: string) => void;
@@ -115,6 +116,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onSelectGroup,
   onOpenNewChat,
   onOpenCreateGroup,
+  onOpenAddServer,
   onPinFriend,
   onRenameFriendLocal,
   onBlockFriend,
@@ -125,7 +127,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onOpenProfile,
   onOpenSettings,
 }) => {
-  const { t, privacyMeta, audioPresets, streamPresets } = useI18n();
+  const { locale, t, privacyMeta, audioPresets, streamPresets } = useI18n();
   const [query, setQuery] = useState('');
   const [showQosPopover, setShowQosPopover] = useState(false);
   const [volumePeerId, setVolumePeerId] = useState<string | null>(null);
@@ -153,13 +155,13 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
 
   const groupedChannels = useMemo(() => {
     const map = new Map<string, Guild['channels']>();
-    for (const ch of guild.channels) {
+    for (const ch of guild?.channels ?? []) {
       const list = map.get(ch.category) ?? [];
       list.push(ch);
       map.set(ch.category, list);
     }
     return Array.from(map.entries());
-  }, [guild.channels]);
+  }, [guild]);
 
   const visibleFriendsWithChats = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -195,21 +197,21 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   }, [groups, query]);
 
   const activeVoiceChannel = useMemo(() => {
-    if (!joinedVoiceChannelId) return null;
+    if (!joinedVoiceChannelId || !guild) return null;
     return guild.channels.find((c) => c.id === joinedVoiceChannelId) ?? null;
-  }, [guild.channels, joinedVoiceChannelId]);
+  }, [guild, joinedVoiceChannelId]);
 
   const memberMap = useMemo(
-    () => new Map(guild.members.map((m) => [m.id, m])),
-    [guild.members],
+    () => new Map((guild?.members ?? []).map((m) => [m.id, m])),
+    [guild],
   );
 
   const effectiveMicMuted = micMuted || deafened;
-  const knockCount = guild.knockRequests?.length ?? 0;
+  const knockCount = guild?.knockRequests?.length ?? 0;
 
   return (
     <aside className="channel-sidebar">
-      {mode === 'guild' ? (
+      {mode === 'guild' && guild ? (
         <>
           <div className="sidebar-head">
             <h2 className="sidebar-title">{guild.localAlias || guild.name}</h2>
@@ -421,6 +423,47 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
             })}
           </div>
         </>
+      ) : mode === 'guild' && !guild ? (
+        <>
+          <div className="sidebar-head">
+            <h2 className="sidebar-title">{locale === 'en' ? 'Guilds' : 'Гильдии'}</h2>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onOpenAddServer}
+              title={t('addServerTitle')}
+            >
+              <Plus size={15} />
+            </button>
+          </div>
+          <div
+            className="sidebar-scroll"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              textAlign: 'center',
+              padding: '28px 18px',
+              gap: 12,
+            }}
+          >
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              {locale === 'en'
+                ? 'No guilds yet. Create a private E2EE guild or join via rune link.'
+                : 'Гильдий пока нет. Создайте закрытую гильдию или войдите по руне.'}
+            </div>
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ height: 32, padding: '0 14px', fontSize: 12 }}
+              onClick={onOpenAddServer}
+            >
+              <Plus size={13} />
+              <span>{t('createGuildBtn')}</span>
+            </button>
+          </div>
+        </>
       ) : (
         <>
           <div className="sidebar-head dm-single-row">
@@ -533,6 +576,34 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                   <Plus size={12.5} />
                 </button>
               </div>
+
+              {visibleFriendsWithChats.length === 0 && (
+                <div
+                  style={{
+                    padding: '18px 10px',
+                    textAlign: 'center',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontSize: 12, color: 'var(--text-faint)', lineHeight: 1.45 }}>
+                    {locale === 'en'
+                      ? 'Add a friend via their personal rune link to start an E2EE chat.'
+                      : 'Добавьте друга по личной руне, чтобы начать зашифрованный чат.'}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ height: 29, padding: '0 12px', fontSize: 11.5 }}
+                    onClick={() => onOpenNewChat()}
+                  >
+                    <Plus size={12} />
+                    <span>{t('addByRuneBtn')}</span>
+                  </button>
+                </div>
+              )}
 
               {visibleFriendsWithChats.map(({ contact, display, chats }) => {
                 const isExpanded = expandedPeers[contact.id] ?? true;

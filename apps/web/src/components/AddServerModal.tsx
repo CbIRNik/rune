@@ -232,8 +232,13 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                 type="button"
                 className="btn-ghost"
                 onClick={() => {
-                  onJoinInvite('rune://guild/qr-scan@frost.rune.local');
-                  onClose();
+                  navigator.clipboard
+                    ?.readText()
+                    .then((text) => {
+                      const trimmed = text.trim();
+                      if (trimmed) setInviteInput(trimmed);
+                    })
+                    .catch(() => {});
                 }}
               >
                 <QrCode size={14} />

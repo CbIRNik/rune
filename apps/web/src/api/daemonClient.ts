@@ -4,8 +4,10 @@ import { PrivacyLevel, UserPrivacySettingsConfig, WipePolicyConfig } from '../ty
  * Typed IPC client for local `rune-daemon` v2 (`crates/rune-proto/src/ipc.rs`).
  *
  * Security invariants:
- * - Bearer token is kept strictly in `sessionStorage` (cleared on tab close),
- *   NEVER persisted in `localStorage` and NEVER sent in URL query strings.
+ * - In native desktop (`Rune.app`), `window.__RUNE_DESKTOP_IPC__` supplies the ephemeral
+ *   loopback URL, random 32-byte Bearer token, and embedded local `rune-node` descriptor.
+ * - In standalone browser mode, the Bearer token is kept strictly in `sessionStorage`
+ *   (cleared on tab close), NEVER in `localStorage` and NEVER in URL query strings.
  * - HTTP calls use `Authorization: Bearer <token>`.
  * - WebSocket calls use `Sec-WebSocket-Protocol: ['rune-ipc.v1', 'rune-bearer.<token>']`
  *   followed by mandatory `Handshake { ipc_version: 1 }`.
@@ -13,6 +15,7 @@ import { PrivacyLevel, UserPrivacySettingsConfig, WipePolicyConfig } from '../ty
 
 export const IPC_PROTOCOL_VERSION = 1;
 export const DEFAULT_DAEMON_URL = 'http://127.0.0.1:17890';
+export const DEFAULT_DM_CHANNEL_ID = '00000000-0000-0000-0000-000000000000';
 
 const SESSION_STORAGE_KEY = 'rune.ipc.session.v1';
 
@@ -21,6 +24,7 @@ export type WireChannelKind = 'Text' | 'Voice';
 export type WireJoinPolicy = 'Private' | 'Knock' | 'Public';
 export type WireHistoryVisibility = 'Strict' | 'Shared';
 export type WireReceiptStatus = 'Delivered' | 'Read';
+export type WireVaultSyncMode = 'Disabled' | 'Manual' | 'Auto' | 'AutoAndManual';
 
 export function toWirePrivacy(level: PrivacyLevel): WirePrivacyLevel {
   switch (level) {
@@ -52,11 +56,54 @@ export function isHex64(value: string): boolean {
   return /^[0-9a-fA-F]{64}$/.test(value);
 }
 
+export function isUuid(value: string): boolean {
+  return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
+    value,
+  );
+}
+
 export interface NodeEndpointWire {
   node_id: string;
   relay_url: string | null;
   api_url: string | null;
   direct_addrs: string[];
+}
+
+export interface DesktopIpcBootstrap {
+  baseUrl: string;
+  token: string;
+  embeddedNode?: NodeEndpointWire;
+  appVersion?: string;
+}
+
+declare global {
+  interface Window {
+    __RUNE_DESKTOP_IPC__?: DesktopIpcBootstrap;
+  }
+}
+
+export function getDesktopBootstrap(): DesktopIpcBootstrap | null {
+  if (typeof window === 'undefined') return null;
+  const boot = window.__RUNE_DESKTOP_IPC__;
+  if (boot && typeof boot.baseUrl === 'string' && typeof boot.token === 'string' && boot.token) {
+    return boot;
+  }
+  return null;
+}
+
+/**
+ * Demo/mockup mode is ONLY enabled when explicitly requested via `?demo=1` in a browser
+ * without a native desktop bootstrap. Production desktop and standard web launches NEVER
+ * load mock accounts, guilds, friends, or messages.
+ */
+export function isDemoMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (getDesktopBootstrap()) return false;
+  try {
+    return new URLSearchParams(window.location.search).get('demo') === '1';
+  } catch {
+    return false;
+  }
 }
 
 export type LargeFileStrategyWire =
@@ -138,6 +185,171 @@ export interface LocalProfileSummaryWire {
   biometric_enabled: boolean;
 }
 
+export interface VaultConfigWire {
+  mode: WireVaultSyncMode;
+  manual_nodes: NodeEndpointWire[];
+  auto_replica_count: number;
+}
+
+export interface DeviceCertificateWire {
+  identity_pubkey: string;
+  device_pubkey: string;
+  device_x25519_pubkey: string;
+  label: string;
+  issued_at: number;
+  signature: string;
+}
+
+export interface FriendRecordWire {
+  rune_id: string;
+  x25519_pubkey: string | null;
+  display_name: string;
+  petname: string | null;
+  routing_hints: NodeEndpointWire[];
+  chat_level: WirePrivacyLevel;
+  pinned: boolean;
+  sort_order: number;
+  added_at: number;
+}
+
+export interface DmChatRecordWire {
+  chat_id: string;
+  peer: string;
+  chat_level: WirePrivacyLevel;
+  title: string | null;
+  local_alias: string | null;
+  pinned: boolean;
+  sort_order: number;
+  created_at: number;
+}
+
+export interface GroupMembershipRecordWire {
+  group_id: string;
+  primary_node: NodeEndpointWire | null;
+  chat_level: WirePrivacyLevel;
+  local_alias: string | null;
+  pinned: boolean;
+  sort_order: number;
+  joined_at: number;
+}
+
+export interface GuildMembershipRecordWire {
+  guild_id: string;
+  primary_node: NodeEndpointWire;
+  backup_nodes: NodeEndpointWire[];
+  local_alias: string | null;
+  pinned: boolean;
+  sort_order: number;
+  joined_at: number;
+}
+
+export interface SocialGraphWire {
+  version: number;
+  display_name: string;
+  bio: string;
+  avatar_ref: unknown | null;
+  friends: Record<string, FriendRecordWire>;
+  dm_chats: Record<string, DmChatRecordWire>;
+  groups: Record<string, GroupMembershipRecordWire>;
+  guilds: Record<string, GuildMembershipRecordWire>;
+  blocked_users: string[];
+  known_nodes: NodeEndpointWire[];
+  vault_config: VaultConfigWire;
+  privacy_settings: UserPrivacySettingsConfig;
+  updated_at: number;
+}
+
+export interface RoleDefWire {
+  id: number;
+  name: string;
+  permissions: number;
+  color: number | null;
+}
+
+export interface ChannelDefWire {
+  id: string;
+  name: string;
+  kind: WireChannelKind;
+  allowed_roles: number[] | null;
+  max_audio_preset: string | null;
+}
+
+export interface GuildMemberSnapshotWire {
+  rune_id: string;
+  role_ids: number[];
+}
+
+export interface GuildSnapshotWire {
+  guild_id: string;
+  name: string;
+  local_alias: string | null;
+  pinned: boolean;
+  version: number;
+  owner_pubkey: string;
+  default_role_id: number;
+  join_policy: WireJoinPolicy;
+  history_visibility: WireHistoryVisibility;
+  primary_node: NodeEndpointWire;
+  backup_nodes: NodeEndpointWire[];
+  auto_failover: boolean;
+  roles: RoleDefWire[];
+  channels: ChannelDefWire[];
+  members: GuildMemberSnapshotWire[];
+}
+
+export interface GroupConfigWire {
+  group_id: string;
+  version: number;
+  prev_hash: string;
+  owner_pubkey: string;
+  name: string;
+  avatar_ref: unknown | null;
+  chat_level: WirePrivacyLevel;
+  primary_node: NodeEndpointWire | null;
+  members: Record<string, number>;
+  updated_at: number;
+  signed_by: string;
+  signature: string;
+}
+
+export interface UserProfileCardWire {
+  rune_id: string;
+  display_name: string;
+  bio: string;
+  avatar_ref: unknown | null;
+  updated_at: number;
+  signature: string;
+}
+
+export interface HydratedMessageWire {
+  msg_id: string;
+  scope_id: string;
+  channel_id: string;
+  privacy_level: WirePrivacyLevel;
+  sender: string;
+  body: string;
+  created_at: number;
+  edited_at: number | null;
+  is_deleted: boolean;
+}
+
+export interface WorkspaceSnapshotWire {
+  profile_id: string;
+  rune_id: string;
+  display_name: string;
+  bio: string;
+  device_cert: DeviceCertificateWire;
+  contact_rune_link: string;
+  p2p_addr_json: string | null;
+  secret_layer_configured: boolean;
+  secret_layer_unlocked: boolean;
+  wipe_policy: WipePolicyConfig;
+  social_graph: SocialGraphWire;
+  guilds: GuildSnapshotWire[];
+  group_configs: GroupConfigWire[];
+  user_profiles: UserProfileCardWire[];
+}
+
 export type ClientCommand =
   | { type: 'handshake'; client_name: string; ipc_version: number }
   | { type: 'list_local_profiles' }
@@ -184,6 +396,8 @@ export type ClientCommand =
   | { type: 'leave_group'; group_id: string }
   | { type: 'downgrade_group_privacy'; group_id: string; new_level: WirePrivacyLevel }
   | { type: 'send_group_message'; group_id: string; body: string; ttl_secs: number | null }
+  | { type: 'register_peer_addr'; peer: string; endpoint_addr_json: string }
+  | { type: 'publish_key_package'; node: NodeEndpointWire }
   | {
       type: 'create_guild';
       name: string;
@@ -240,10 +454,15 @@ export type ClientCommand =
     }
   | { type: 'leave_voice'; room_id: string }
   | { type: 'invite_member'; guild_id: string; member: string; role_id: number }
+  | { type: 'join_public_guild'; guild_id: string; primary_node: NodeEndpointWire }
+  | { type: 'sync_guild'; guild_id: string; after_seq: number }
+  | { type: 'sync_mailbox'; node: NodeEndpointWire; after_seq: number }
+  | { type: 'sync_vault' }
+  | { type: 'drain_p2p_inbox' }
+  | { type: 'drain_p2p_outbox'; peer: string }
   | { type: 'create_channel'; guild_id: string; name: string; kind: WireChannelKind }
   | { type: 'ban_member'; guild_id: string; member: string }
   | { type: 'assign_role'; guild_id: string; member: string; role_id: number }
-  | { type: 'sync_vault' }
   | {
       type: 'send_guild_message';
       guild_id: string;
@@ -283,7 +502,18 @@ export type ClientCommand =
   | { type: 'configure_secret_layer'; secret_password: string }
   | { type: 'unlock_secret_layer'; secret_password: string }
   | { type: 'lock_secret_layer' }
-  | { type: 'close_super_secret_session'; peer: string; burn_for_both: boolean };
+  | { type: 'close_super_secret_session'; peer: string; burn_for_both: boolean }
+  | { type: 'get_workspace_snapshot' }
+  | {
+      type: 'list_messages';
+      scope_id: string;
+      channel_id: string;
+      include_secret: boolean;
+    }
+  | { type: 'set_duress_password'; primary_password: string; duress_password: string }
+  | { type: 'add_known_node'; node: NodeEndpointWire }
+  | { type: 'update_vault_config'; config: VaultConfigWire }
+  | { type: 'export_profile_backup'; backup_password: string };
 
 export type DaemonEvent =
   | {
@@ -300,6 +530,13 @@ export type DaemonEvent =
   | { type: 'contact_rune_generated'; link: string }
   | { type: 'guild_created'; guild_id: string; default_channel_id: string }
   | { type: 'guild_joined'; guild_id: string; default_channel_id: string }
+  | {
+      type: 'guild_welcome_received';
+      sender: string;
+      guild_id: string;
+      primary_node: NodeEndpointWire;
+      welcome_bytes: number[];
+    }
   | {
       type: 'dm_chat_created';
       chat_id: string;
@@ -336,6 +573,7 @@ export type DaemonEvent =
   | { type: 'search_results'; hits: SearchHitWire[] }
   | { type: 'explore_results'; guilds: ExploreGuildEntryWire[] }
   | { type: 'knock_received'; request: KnockRequestWire }
+  | { type: 'profile_updated'; card: UserProfileCardWire }
   | {
       type: 'voice_state_updated';
       state: VoiceStateWire;
@@ -368,6 +606,14 @@ export type DaemonEvent =
       deleted_by: string;
     }
   | { type: 'super_secret_burned'; peer: string }
+  | ({ type: 'workspace_snapshot' } & WorkspaceSnapshotWire)
+  | {
+      type: 'message_history';
+      scope_id: string;
+      channel_id: string;
+      messages: HydratedMessageWire[];
+    }
+  | { type: 'profile_backup_exported'; filename: string; bytes_b64: string }
   | { type: 'error'; code: string; message: string };
 
 export interface IpcHealthResponse {
@@ -386,6 +632,10 @@ export interface DaemonConnectionConfig {
 export type DaemonConnectionStatus = 'preview' | 'connecting' | 'connected' | 'error';
 
 export function loadSessionDaemonConfig(): DaemonConnectionConfig {
+  const desktop = getDesktopBootstrap();
+  if (desktop) {
+    return { baseUrl: desktop.baseUrl, token: desktop.token };
+  }
   try {
     const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
     if (!raw) return { baseUrl: DEFAULT_DAEMON_URL, token: '' };
@@ -403,6 +653,7 @@ export function loadSessionDaemonConfig(): DaemonConnectionConfig {
 }
 
 export function saveSessionDaemonConfig(config: DaemonConnectionConfig): void {
+  if (getDesktopBootstrap()) return;
   try {
     window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(config));
   } catch {
@@ -548,7 +799,7 @@ export class RuneDaemonClient {
     socket.onopen = () => {
       const handshake: ClientCommand = {
         type: 'handshake',
-        client_name: 'rune-web',
+        client_name: getDesktopBootstrap() ? 'rune-desktop' : 'rune-web',
         ipc_version: IPC_PROTOCOL_VERSION,
       };
       socket.send(JSON.stringify(handshake));
@@ -573,7 +824,7 @@ export class RuneDaemonClient {
       if (this.ws === socket) {
         this.ws = null;
         if (this.status === 'connected') {
-          this.setStatus('preview', 'Демон отключён — автономное превью');
+          this.setStatus('preview', 'Демон отключён');
         }
       }
     };

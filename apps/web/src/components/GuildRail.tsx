@@ -7,7 +7,7 @@ import { GuildMark, RuneBrandMark } from './RuneEmblem';
 interface GuildRailProps {
   mode: 'guild' | 'dm' | 'group';
   guilds: Guild[];
-  activeGuildId: string;
+  activeGuildId: string | null;
   dmUnreadTotal: number;
   onSelectDmMode: () => void;
   onSelectGuild: (guildId: string) => void;
