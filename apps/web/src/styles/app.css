@@ -834,11 +834,12 @@
   gap: 6px;
 }
 
-/* Smooth v0-style 3-icon Hover Action Toolbar */
+/* Hover Action Toolbar with Clear Reply & Forward Labels */
 .msg-actions {
   position: absolute;
-  top: -12px;
+  top: -14px;
   right: 10px;
+  z-index: 6;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -861,8 +862,8 @@
 }
 
 .msg-action-btn {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
@@ -871,9 +872,31 @@
   transition: background 0.14s ease, color 0.14s ease, transform 0.12s var(--ease-out);
 }
 
-.msg-action-btn:hover {
+.msg-action-btn.labeled {
+  width: auto;
+  padding: 0 8px;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.msg-actions-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.msg-action-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-strong);
+}
+
+.msg-action-btn.labeled:hover:not(:disabled) {
+  color: var(--gold-hover);
 }
 
 .msg-action-btn.danger:hover {
@@ -881,8 +904,8 @@
   color: #c85850;
 }
 
-.msg-action-btn:active {
-  transform: scale(0.91);
+.msg-action-btn:active:not(:disabled) {
+  transform: scale(0.95);
 }
 
 /* Secret Password Gate */
@@ -2962,6 +2985,10 @@
   background: var(--bg-hover);
 }
 
+.friend-header-row.has-active-collapsed {
+  background: var(--bg-active);
+}
+
 .friend-header-main {
   flex: 1;
   min-width: 0;
@@ -2995,6 +3022,10 @@
   font-size: 10.5px;
   color: var(--text-faint);
   padding-right: 2px;
+}
+
+.friend-chat-count.active {
+  color: var(--gold-hover);
 }
 
 .friend-header-actions {

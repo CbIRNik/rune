@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Check,
-  CornerUpRight,
+  Forward,
   Hash,
   Lock,
   Search,
@@ -411,14 +411,14 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
                 ) : target.icon === 'group' ? (
                   <Users size={13.5} />
                 ) : (
-                  <CornerUpRight size={13.5} />
+                  <Forward size={13.5} />
                 )}
               </span>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="contact-list-name">{target.label}</div>
                 <div className="contact-list-sub">{target.sub}</div>
               </div>
-              <CornerUpRight size={13} color="var(--text-muted)" />
+              <Forward size={13} color="var(--text-muted)" />
             </button>
           ))}
         </div>

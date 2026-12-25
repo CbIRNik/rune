@@ -5,18 +5,18 @@ import {
   Check,
   CheckCheck,
   Clock,
-  CornerUpLeft,
-  CornerUpRight,
   ExternalLink,
   Eye,
   EyeOff,
   FileArchive,
   FileUp,
   Flame,
+  Forward,
   HardDriveUpload,
   Hash,
   KeyRound,
   Lock,
+  MessageSquareReply,
   Mic,
   PanelRight,
   Paperclip,
@@ -811,7 +811,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     <div className="msg-col">
                       {msg.forwardedFrom && (
                         <div className="msg-forwarded-tag">
-                          <CornerUpRight size={11} />
+                          <Forward size={11.5} />
                           <span>
                             {msg.forwardedFrom.senderName
                               ? `${t('forwardedFrom')} ${msg.forwardedFrom.senderName}`
@@ -963,7 +963,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       <div className="msg-actions">
                         <button
                           type="button"
-                          className="msg-action-btn"
+                          className="msg-action-btn labeled"
                           title={t('replyTitle')}
                           onClick={() =>
                             setReplyTo({
@@ -976,15 +976,16 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                             })
                           }
                         >
-                          <CornerUpLeft size={14} strokeWidth={1.7} />
+                          <MessageSquareReply size={13} strokeWidth={1.8} />
+                          <span>{t('replyTitle')}</span>
                         </button>
 
                         <button
                           type="button"
-                          className="msg-action-btn"
+                          className="msg-action-btn labeled"
                           disabled={!forwardAllowed}
                           style={{
-                            opacity: forwardAllowed ? 1 : 0.3,
+                            opacity: forwardAllowed ? 1 : 0.34,
                             cursor: forwardAllowed ? 'pointer' : 'not-allowed',
                           }}
                           title={forwardAllowed ? t('forwardTitle') : t('forwardForbiddenTitle')}
@@ -992,8 +993,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                             if (forwardAllowed) onForwardMessage(msg);
                           }}
                         >
-                          <CornerUpRight size={14} strokeWidth={1.7} />
+                          <Forward size={13.5} strokeWidth={1.8} />
+                          <span>{t('forwardTitle')}</span>
                         </button>
+
+                        <span className="msg-actions-sep" aria-hidden="true" />
 
                         {isOwn && msg.body && (
                           <button

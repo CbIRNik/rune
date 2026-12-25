@@ -530,18 +530,20 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               {visibleFriendsWithChats.map(({ contact, display, chats }) => {
                 const isExpanded = expandedPeers[contact.id] ?? true;
                 const hasMultiple = chats.length > 1;
+                const hasActiveChat = mode === 'dm' && chats.some((c) => c.id === activeDmId);
                 const isMenuOpen = friendMenuId === contact.id;
 
                 return (
                   <div className="friend-tree-group" key={contact.id}>
-                    <div className="friend-header-row">
+                    <div
+                      className={`friend-header-row ${!isExpanded && hasActiveChat ? 'has-active-collapsed' : ''}`}
+                    >
                       <button
                         type="button"
                         className="friend-header-main"
+                        aria-expanded={chats.length > 0 ? isExpanded : undefined}
                         onClick={() => {
-                          if (chats.length === 1) {
-                            onSelectDm(chats[0].id);
-                          } else if (chats.length > 1) {
+                          if (chats.length > 0) {
                             setExpandedPeers((prev) => ({
                               ...prev,
                               [contact.id]: !(prev[contact.id] ?? true),
@@ -581,7 +583,13 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                           )}
                           {display}
                         </span>
-                        {hasMultiple && <span className="friend-chat-count">{chats.length}</span>}
+                        {chats.length > 0 && (!isExpanded || hasMultiple) && (
+                          <span
+                            className={`friend-chat-count ${!isExpanded && hasActiveChat ? 'active' : ''}`}
+                          >
+                            {chats.length}
+                          </span>
+                        )}
                       </button>
 
                       <div className="friend-header-actions">
