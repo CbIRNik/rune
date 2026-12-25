@@ -38,7 +38,7 @@ export const GuildRail: React.FC<GuildRailProps> = ({
           onClick={onSelectDmMode}
           title={t('dmAndGroupsTitle')}
         >
-          <RuneBrandMark size={22} />
+          <RuneBrandMark size={25} />
           {dmUnreadTotal > 0 && (
             <span className="rail-unread-badge">{dmUnreadTotal}</span>
           )}
@@ -60,7 +60,7 @@ export const GuildRail: React.FC<GuildRailProps> = ({
                 onClick={() => onSelectGuild(guild.id)}
                 title={guild.name}
               >
-                <GuildMark seed={guild.runeSeed} size={19} active={isActive} />
+                <GuildMark seed={guild.runeSeed} size={23} active={isActive} />
                 {guild.unreadTotal > 0 && (
                   <span className="rail-unread-badge">{guild.unreadTotal}</span>
                 )}

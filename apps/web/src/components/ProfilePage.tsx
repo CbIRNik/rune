@@ -275,7 +275,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                             }}
                             onClick={() => setSelectedSlot(idx)}
                           >
-                            <CarvedRuneGlyph runeId={dev.runeId} size={18} glowing={active} />
+                            <CarvedRuneGlyph runeId={dev.runeId} size={22} glowing />
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div
                                 style={{
@@ -319,7 +319,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                                 onClick={() => handleAssignDeviceRune(rune.id)}
                                 title={runeName(rune.id)}
                               >
-                                <CarvedRuneGlyph runeId={rune.id} size={17} glowing={active} />
+                                <CarvedRuneGlyph runeId={rune.id} size={22} glowing />
                               </button>
                             );
                           })}
@@ -452,7 +452,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <div key={dev.id} className="device-row-card">
                     <div className="device-row-left">
                       <div className="device-rune-badge">
-                        <CarvedRuneGlyph runeId={dev.runeId} size={20} glowing={dev.activeNow} />
+                        <CarvedRuneGlyph runeId={dev.runeId} size={24} glowing />
                       </div>
                       <div>
                         <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>

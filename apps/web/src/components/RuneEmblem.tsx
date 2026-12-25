@@ -1,5 +1,6 @@
 import React, { useId, useMemo } from 'react';
-import { CARVED_RUNES, CarvedRuneGlyph } from './CarvedRunes';
+import { CARVED_RUNES, getRuneById } from './CarvedRunes';
+import { RuneCrystalIcon } from './RuneCrystalIcon';
 
 function hashSeed(seed: string): number {
   let h = 0x811c9dc5;
@@ -15,35 +16,16 @@ interface RuneBrandMarkProps {
 }
 
 /**
- * Chiseled flagship Rune crest in antique gold (tapered carved strokes, NOT thin sticks).
+ * Flagship 3D `rune-gen` Solar Star brand relic on pitch-black obsidian.
  */
-export const RuneBrandMark: React.FC<RuneBrandMarkProps> = ({ size = 22 }) => {
-  const uid = useId().replace(/:/g, '');
-  const gradId = `brand-gold-${uid}`;
-
+export const RuneBrandMark: React.FC<RuneBrandMarkProps> = ({ size = 26 }) => {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 32 32"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      aria-label="RUNE"
-    >
-      <defs>
-        <linearGradient id={gradId} x1="16" y1="3" x2="16" y2="29" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#DFC47F" />
-          <stop offset="52%" stopColor="#AE8E4A" />
-          <stop offset="100%" stopColor="#6E5726" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M12.6 4.4L16 8.2L19.4 4.4L22.2 7.2L20.7 8.7L19.3 7.3L17.4 9.5L23 15.8L26.2 19.6L24.5 21L21.8 17.8L17.3 19.9V21.7L21.4 24.7L20.1 26.4L17.3 24.3V28.2L16 29.4L14.7 28.2V24.3L11.9 26.4L10.6 24.7L14.7 21.7V19.9L10.2 17.8L7.5 21L5.8 19.6L9 15.8L14.6 9.5L12.7 7.3L11.3 8.7L9.8 7.2L12.6 4.4ZM16 11.4L12.1 15.8L16 17.6L19.9 15.8L16 11.4Z"
-        fill={`url(#${gradId})`}
-        fillRule="evenodd"
-        clipRule="evenodd"
-      />
-    </svg>
+    <RuneCrystalIcon
+      seed="rune-flagship-brand-citrine"
+      cut="solar32"
+      palette="citrine"
+      size={Math.round(size * 1.28)}
+    />
   );
 };
 
@@ -54,31 +36,19 @@ interface GuildMarkProps {
 }
 
 /**
- * Chiseled circular guild rune crest.
+ * Deterministic 3D `rune-gen` crystal emblem unique to each Guild.
  */
 export const GuildMark: React.FC<GuildMarkProps> = ({
   seed,
-  size = 19,
+  size = 24,
   active = false,
 }) => {
-  const rune = CARVED_RUNES[hashSeed(seed) % CARVED_RUNES.length];
-
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      aria-hidden="true"
-    >
-      <path
-        d={rune.chiselPath}
-        fill={active ? '#C4A55E' : 'currentColor'}
-        fillRule="evenodd"
-        clipRule="evenodd"
-      />
-    </svg>
+    <RuneCrystalIcon
+      seed={`guild:${seed}`}
+      size={Math.round(size * 1.38)}
+      dimmed={!active}
+    />
   );
 };
 
@@ -90,7 +60,7 @@ interface AvatarMarkProps {
 }
 
 /**
- * Circular recessed obsidian medallion with a chiseled antique-gold rune carved inside.
+ * Minimalist circular obsidian medallion cradling a real WebGL2-rendered 3D `rune-gen` crystal.
  */
 export const AvatarMark: React.FC<AvatarMarkProps> = ({
   name,
@@ -98,9 +68,10 @@ export const AvatarMark: React.FC<AvatarMarkProps> = ({
   size = 34,
   ringColor,
 }) => {
-  const resolvedRuneId =
-    runeId ?? CARVED_RUNES[hashSeed(name) % CARVED_RUNES.length].id;
-  const glyphSize = Math.round(size * 0.56);
+  const rune = runeId
+    ? getRuneById(runeId)
+    : CARVED_RUNES[hashSeed(name) % CARVED_RUNES.length];
+  const crystalSize = Math.round(size * 0.86);
 
   return (
     <div
@@ -109,21 +80,27 @@ export const AvatarMark: React.FC<AvatarMarkProps> = ({
         height: size,
         borderRadius: '9999px',
         background:
-          'radial-gradient(circle at 32% 28%, rgba(255, 255, 255, 0.055) 0%, rgba(12, 12, 14, 0.96) 72%)',
+          'radial-gradient(circle at 34% 28%, rgba(255, 255, 255, 0.045) 0%, rgba(6, 6, 8, 0.98) 74%)',
         border: ringColor
           ? `1.4px solid ${ringColor}`
           : '1px solid rgba(255, 255, 255, 0.11)',
-        boxShadow: 'inset 0 2px 5px rgba(0, 0, 0, 0.85)',
+        boxShadow: 'inset 0 2px 6px rgba(0, 0, 0, 0.9)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
         flexShrink: 0,
         userSelect: 'none',
+        overflow: 'hidden',
         transition: 'border-color 0.18s ease',
       }}
       aria-hidden="true"
     >
-      <CarvedRuneGlyph runeId={resolvedRuneId} size={glyphSize} glowing={size >= 34} />
+      <RuneCrystalIcon
+        seed={runeId ? `rune-archetype:${rune.id}` : `user:${name}`}
+        cut={runeId ? rune.crystalCut : undefined}
+        palette={runeId ? rune.crystalPalette : undefined}
+        size={crystalSize}
+      />
     </div>
   );
 };
@@ -182,7 +159,6 @@ export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({
     return { dim, cells };
   }, [seedHash]);
 
-  // Coordinate space for the faceted crystal silhouette (tall vertical runic quartz crystal)
   const isCrystal = variant === 'crystal';
   const vbW = isCrystal ? 320 : 244;
   const vbH = isCrystal ? 376 : 244;
@@ -200,7 +176,6 @@ export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({
     const iw = w - innerPad * 2;
     const ic = qrCell * 0.65;
 
-    // Octagonal beveled runic shield outer ring + carved diamond-bevel inner core
     const outerPath = `M ${x + cut} ${y} H ${x + w - cut} L ${x + w} ${y + cut} V ${y + w - cut} L ${x + w - cut} ${y + w} H ${x + cut} L ${x} ${y + w - cut} V ${y + cut} Z`;
     const ix = x + innerPad;
     const iy = y + innerPad;
@@ -269,26 +244,15 @@ export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({
 
       {isCrystal ? (
         <>
-          {/* Ambient glacial + molten gold aura behind the crystal */}
           <ellipse cx="160" cy="188" rx="146" ry="172" fill={`url(#crystalGlow-${uid})`} />
-
-          {/* Outer sculpted hex-diamond crystal silhouette */}
           <polygon
             points="160,10 286,78 302,188 286,298 160,366 34,298 18,188 34,78"
             fill={`url(#crystalBody-${uid})`}
             stroke={`url(#goldEdge-${uid})`}
             strokeWidth="1.6"
           />
-
-          {/* Upper & lower crystal crown facets */}
-          <polygon
-            points="160,10 34,78 64,96 160,44"
-            fill={`url(#facetTopLeft-${uid})`}
-          />
-          <polygon
-            points="160,10 286,78 256,96 160,44"
-            fill={`url(#facetTopRight-${uid})`}
-          />
+          <polygon points="160,10 34,78 64,96 160,44" fill={`url(#facetTopLeft-${uid})`} />
+          <polygon points="160,10 286,78 256,96 160,44" fill={`url(#facetTopRight-${uid})`} />
           <polygon
             points="160,366 34,298 64,280 160,332"
             fill={`url(#facetTopRight-${uid})`}
@@ -299,33 +263,19 @@ export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({
             fill={`url(#facetTopLeft-${uid})`}
             opacity="0.7"
           />
-
-          {/* Internal precision facet ridge lines */}
           <path
             d="M160 10V44M160 332V366M34 78L64 96M286 78L256 96M34 298L64 280M286 298L256 280M18 188H46M302 188H274"
             stroke="rgba(196, 165, 94, 0.34)"
             strokeWidth="1"
           />
-
-          {/* Inner beveled chamber holding the Runic QR */}
           <polygon
             points="160,44 256,96 274,188 256,280 160,332 64,280 46,188 64,96"
             fill="rgba(2, 3, 5, 0.88)"
             stroke="rgba(206, 220, 236, 0.14)"
             strokeWidth="1.1"
           />
-
-          {/* Subtle top & bottom apex diamonds */}
-          <polygon
-            points="160,22 167,30 160,38 153,30"
-            fill={`url(#goldEdge-${uid})`}
-            opacity="0.88"
-          />
-          <polygon
-            points="160,338 167,346 160,354 153,346"
-            fill={`url(#goldEdge-${uid})`}
-            opacity="0.78"
-          />
+          <polygon points="160,22 167,30 160,38 153,30" fill={`url(#goldEdge-${uid})`} opacity="0.88" />
+          <polygon points="160,338 167,346 160,354 153,346" fill={`url(#goldEdge-${uid})`} opacity="0.78" />
         </>
       ) : (
         <polygon
@@ -336,12 +286,10 @@ export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({
         />
       )}
 
-      {/* Faceted Runic Shield Finder Patterns */}
       {renderShieldFinder(0, 0)}
       {renderShieldFinder(grid.dim - 7, 0)}
       {renderShieldFinder(0, grid.dim - 7)}
 
-      {/* Carved Diamond / Rhombus QR Modules (spec §8.2) */}
       {grid.cells.map((row, r) =>
         row.map((active, c) => {
           if (!active) return null;
@@ -360,7 +308,6 @@ export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({
         }),
       )}
 
-      {/* Central Octagonal Crest with Procedural Carved Rune */}
       <g
         transform={`translate(${qrX + 10.5 * qrCell}, ${qrY + 10.5 * qrCell})`}
         filter={`url(#softGlow-${uid})`}
