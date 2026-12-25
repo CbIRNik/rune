@@ -414,6 +414,8 @@ pub enum ClientCommand {
         default_role_permissions: Option<u32>,
         #[serde(default)]
         channel_allowed_roles: Option<(ChannelId, Option<Vec<RoleId>>)>,
+        #[serde(default)]
+        rename_channel: Option<(ChannelId, String)>,
     },
     BanMember {
         guild_id: GuildId,

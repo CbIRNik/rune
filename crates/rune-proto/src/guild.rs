@@ -11,6 +11,8 @@ use crate::{
 pub const DOMAIN_GUILD_CONFIG: &[u8] = b"rune:v1:guild-config:";
 pub const DOMAIN_INVITE_TICKET: &[u8] = b"rune:v1:invite-ticket:";
 pub const DOMAIN_KNOCK_REQUEST: &[u8] = b"rune:v1:knock-request:";
+/// Reserved RoleId range for per-member custom permission overrides (no shared guild role).
+pub const CUSTOM_MEMBER_ROLE_ID_MIN: u32 = 100_000;
 
 bitflags! {
     /// Bitmask of permissions granted to a guild role.
@@ -232,6 +234,16 @@ impl GuildConfig {
             }
             return RolePermissions::empty();
         };
+        // If a member has a dedicated per-member custom permission override (`id >= 100_000`),
+        // apply that exact bitmask directly so admins can both grant extra rights and restrict
+        // baseline rights for an individual without creating a shared guild role.
+        if let Some(custom_role) = role_ids
+            .iter()
+            .filter(|rid| rid.0 >= CUSTOM_MEMBER_ROLE_ID_MIN)
+            .find_map(|rid| self.roles.get(rid))
+        {
+            return custom_role.permissions;
+        }
         let mut perms = self
             .roles
             .get(&self.default_role_id)

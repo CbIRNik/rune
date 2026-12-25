@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-VERSION="${RUNE_VERSION:-0.1.5}"
+VERSION="${RUNE_VERSION:-0.1.6}"
 STAGE_NAME="Rune-${VERSION}-universal"
 STAGE_DIR="$DIST_DIR/${STAGE_NAME}"
 

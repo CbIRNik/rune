@@ -1428,6 +1428,7 @@ async fn dispatch_command_inner(
             roles,
             default_role_permissions,
             channel_allowed_roles,
+            rename_channel,
         } => {
             let saved = eng
                 .update_guild_config(
@@ -1440,6 +1441,7 @@ async fn dispatch_command_inner(
                     roles,
                     default_role_permissions,
                     channel_allowed_roles,
+                    rename_channel,
                 )
                 .await?;
             if include_broadcast {

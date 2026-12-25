@@ -56,12 +56,12 @@ import {
   WipeTargetConfig,
 } from '../types/rune';
 import {
-  compressAvatarFile,
   NotificationSettings,
   playNotificationChime,
   requestOsNotificationPermission,
   showOsNotification,
 } from '../utils/profileMeta';
+import { AvatarCropModal } from './AvatarCropModal';
 import { CARVED_RUNES, CarvedRuneGlyph } from './CarvedRunes';
 import { PrivacyIcon } from './PrivacyIcon';
 import { ProfileCard } from './ProfileCard';
@@ -85,6 +85,7 @@ interface ProfilePageProps {
   activeGuild: Guild | null;
   nodes: NodeDescriptor[];
   blockedContacts: Contact[];
+  privacyModesEnabled: boolean;
   antiSpyDefault: boolean;
   vaultMode: VaultSyncMode;
   daemonStatus: DaemonConnectionStatus;
@@ -96,6 +97,7 @@ interface ProfilePageProps {
   updateBusy: 'idle' | 'checking' | 'downloading' | 'applying';
   notificationSettings: NotificationSettings;
   onUpdateNotificationSettings: (patch: Partial<NotificationSettings>) => void;
+  onTogglePrivacyModes: () => void;
   onClose: () => void;
   onUpdateProfile: (patch: Partial<LocalProfile>) => void;
   onPublishProfileCard: () => void;
@@ -130,6 +132,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   activeGuild,
   nodes,
   blockedContacts,
+  privacyModesEnabled,
   antiSpyDefault,
   vaultMode,
   daemonStatus,
@@ -141,6 +144,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   updateBusy,
   notificationSettings,
   onUpdateNotificationSettings,
+  onTogglePrivacyModes,
   onClose,
   onUpdateProfile,
   onPublishProfileCard,
@@ -174,6 +178,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [showPairQr, setShowPairQr] = useState(false);
   const [newDeviceLabel, setNewDeviceLabel] = useState('');
   const [relicView, setRelicView] = useState<'3d' | 'qr'>('3d');
+  const [cropAvatarFile, setCropAvatarFile] = useState<File | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   // Settings state (unified inside Profile)
@@ -181,7 +186,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.5';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.6';
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
   const [nodeLinkInput, setNodeLinkInput] = useState('');
@@ -400,20 +405,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     onChange={(e) => {
                       const f = e.target.files?.[0];
                       if (f) {
-                        void compressAvatarFile(f)
-                          .then((dataUrl) => {
-                            onUpdateProfile({ avatarUrl: dataUrl });
-                            onNotify(
-                              locale === 'en' ? 'Avatar updated' : 'Аватар обновлён',
-                            );
-                          })
-                          .catch(() => {
-                            onNotify(
-                              locale === 'en'
-                                ? 'Failed to process image'
-                                : 'Не удалось обработать изображение',
-                            );
-                          });
+                        setCropAvatarFile(f);
                       }
                       e.target.value = '';
                     }}
@@ -527,19 +519,19 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
                   <div className="rune-forge-panel">
                     <div className="rune-forge-head">
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                        <Smartphone size={13.5} color="var(--gold)" />
+                      <span className="rune-forge-head-title">
+                        <Smartphone size={13.5} color="var(--gold)" style={{ flexShrink: 0 }} />
                         <span>
-                          {t('pairedDevicesHeading')} ({profile.devices.length} / 5)
+                          {locale === 'en' ? 'Devices' : 'Устройства'} ({profile.devices.length} / 5)
                         </span>
                       </span>
                       <button
                         type="button"
-                        className="lock-link-btn"
+                        className="lock-link-btn rune-forge-head-add"
                         onClick={() => setSection('devices')}
                       >
                         <Plus size={12} />
-                        <span>{t('addDeviceBtn')}</span>
+                        <span>{locale === 'en' ? 'Add' : 'Добавить'}</span>
                       </button>
                     </div>
 
@@ -1081,52 +1073,77 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 </div>
               </div>
 
-              <div className="nav-section-title" style={{ paddingLeft: 0, marginTop: 14, marginBottom: 8 }}>
-                {t('privacyLevelsHeading')}
+              <div className="setting-row">
+                <div style={{ paddingRight: 12 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Chat Privacy Modes' : 'Режимы приватности'}
+                  </div>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
+                    {locale === 'en'
+                      ? 'When off, every friend has a single flat Common E2EE chat and the UI switches to classic Discord-style simplicity.'
+                      : 'Если выключить — у каждого друга 1 общий зашифрованный чат (Common) без списка веток и без выбора приватности сообщений, максимально похоже на Discord.'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={privacyModesEnabled ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 28, fontSize: 12, flexShrink: 0 }}
+                  onClick={onTogglePrivacyModes}
+                >
+                  {privacyModesEnabled ? t('on') : t('off')}
+                </button>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
-                {LEVELS.map((level) => {
-                  const meta = privacyMeta[level];
-                  return (
-                    <div
-                      key={level}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: 10,
-                        padding: '9px 11px',
-                        borderRadius: 10,
-                        border: '1px solid var(--border)',
-                      }}
-                    >
-                      <span
-                        style={{
-                          width: 24,
-                          height: 24,
-                          borderRadius: '9999px',
-                          border: `1px solid ${meta.colorVar}`,
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          flexShrink: 0,
-                          marginTop: 1,
-                        }}
-                      >
-                        <PrivacyIcon level={level} size={12} />
-                      </span>
-                      <div>
-                        <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
-                          {meta.title}
+              {privacyModesEnabled && (
+                <>
+                  <div className="nav-section-title" style={{ paddingLeft: 0, marginTop: 14, marginBottom: 8 }}>
+                    {t('privacyLevelsHeading')}
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
+                    {LEVELS.map((level) => {
+                      const meta = privacyMeta[level];
+                      return (
+                        <div
+                          key={level}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: 10,
+                            padding: '9px 11px',
+                            borderRadius: 10,
+                            border: '1px solid var(--border)',
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 24,
+                              height: 24,
+                              borderRadius: '9999px',
+                              border: `1px solid ${meta.colorVar}`,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexShrink: 0,
+                              marginTop: 1,
+                            }}
+                          >
+                            <PrivacyIcon level={level} size={12} />
+                          </span>
+                          <div>
+                            <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
+                              {meta.title}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 1 }}>
+                              {meta.shortDesc}
+                            </div>
+                          </div>
                         </div>
-                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 1 }}>
-                          {meta.shortDesc}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
 
               <div className="setting-row">
                 <div>
@@ -2183,6 +2200,19 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           )}
         </div>
       </div>
+
+      {cropAvatarFile && (
+        <AvatarCropModal
+          file={cropAvatarFile}
+          title={locale === 'en' ? 'Crop Profile Avatar' : 'Обрезка аватара профиля'}
+          onCancel={() => setCropAvatarFile(null)}
+          onConfirm={(dataUrl) => {
+            setCropAvatarFile(null);
+            onUpdateProfile({ avatarUrl: dataUrl });
+            onNotify(locale === 'en' ? 'Avatar updated' : 'Аватар обновлён');
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -6,8 +6,12 @@ import {
   FileArchive,
   Globe,
   Hash,
+  Lock,
+  MessagesSquare,
   Radio,
   Server,
+  Shield,
+  Trash2,
   UserCheck,
   UserPlus,
   UserX,
@@ -19,6 +23,7 @@ import {
   ChannelKind,
   Contact,
   Guild,
+  GuildChannel,
   LargeFileStrategyChoice,
   NodeDescriptor,
   PrivacyLevel,
@@ -29,6 +34,7 @@ import { AvatarMark, RunicQrSvg } from './RuneEmblem';
 interface CreateChannelModalProps {
   guildName: string;
   initialKind?: ChannelKind;
+  privacyModesEnabled?: boolean;
   onClose: () => void;
   onCreateChannel: (name: string, kind: ChannelKind, privacyType: PrivacyLevel) => void;
 }
@@ -38,10 +44,11 @@ const CHANNEL_PRIVACY_LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 's
 export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
   guildName,
   initialKind = 'text',
+  privacyModesEnabled = true,
   onClose,
   onCreateChannel,
 }) => {
-  const { t, privacyMeta } = useI18n();
+  const { locale, t, privacyMeta } = useI18n();
   const [name, setName] = useState('');
   const [kind, setKind] = useState<ChannelKind>(initialKind);
   const [privacyType, setPrivacyType] = useState<PrivacyLevel>('common');
@@ -54,7 +61,11 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
       .replace(/\s+/g, '-')
       .replace(/[^a-zа-яё0-9_-]/gi, '');
     if (!cleaned) return;
-    onCreateChannel(kind === 'voice' ? name.trim() : cleaned, kind, privacyType);
+    onCreateChannel(
+      kind === 'voice' ? name.trim() : cleaned,
+      kind,
+      privacyModesEnabled ? privacyType : 'common',
+    );
     onClose();
   };
 
@@ -78,22 +89,26 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
             <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
               {t('channelKindLabel')}
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
               <button
                 type="button"
                 className="selectable-row"
                 onClick={() => setKind('text')}
                 style={{
+                  flexDirection: 'column',
+                  alignItems: 'flex-start',
+                  gap: 5,
+                  padding: '10px 11px',
                   borderColor: kind === 'text' ? 'var(--gold-border)' : 'var(--border)',
                   background: kind === 'text' ? 'var(--gold-soft)' : 'var(--bg-canvas)',
                 }}
               >
                 <Hash size={15} color={kind === 'text' ? 'var(--gold-hover)' : 'var(--text-muted)'} />
                 <div>
-                  <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-strong)' }}>
                     {t('kindText')}
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{t('kindTextDesc')}</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t('kindTextDesc')}</div>
                 </div>
               </button>
 
@@ -102,6 +117,10 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
                 className="selectable-row"
                 onClick={() => setKind('voice')}
                 style={{
+                  flexDirection: 'column',
+                  alignItems: 'flex-start',
+                  gap: 5,
+                  padding: '10px 11px',
                   borderColor: kind === 'voice' ? 'var(--gold-border)' : 'var(--border)',
                   background: kind === 'voice' ? 'var(--gold-soft)' : 'var(--bg-canvas)',
                 }}
@@ -111,10 +130,37 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
                   color={kind === 'voice' ? 'var(--gold-hover)' : 'var(--text-muted)'}
                 />
                 <div>
-                  <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-strong)' }}>
                     {t('kindVoice')}
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{t('kindVoiceDesc')}</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t('kindVoiceDesc')}</div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className="selectable-row"
+                onClick={() => setKind('forum')}
+                style={{
+                  flexDirection: 'column',
+                  alignItems: 'flex-start',
+                  gap: 5,
+                  padding: '10px 11px',
+                  borderColor: kind === 'forum' ? 'var(--gold-border)' : 'var(--border)',
+                  background: kind === 'forum' ? 'var(--gold-soft)' : 'var(--bg-canvas)',
+                }}
+              >
+                <MessagesSquare
+                  size={15}
+                  color={kind === 'forum' ? 'var(--gold-hover)' : 'var(--text-muted)'}
+                />
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Forum' : 'Форум'}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    {locale === 'en' ? 'Topics & threads' : 'Темы и ветки'}
+                  </div>
                 </div>
               </button>
             </div>
@@ -128,12 +174,20 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
               className="field-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder={kind === 'text' ? t('channelTextPlaceholder') : t('channelVoicePlaceholder')}
+              placeholder={
+                kind === 'voice'
+                  ? t('channelVoicePlaceholder')
+                  : kind === 'forum'
+                    ? locale === 'en'
+                      ? 'discussions-and-ideas'
+                      : 'обсуждения-и-идеи'
+                    : t('channelTextPlaceholder')
+              }
               autoFocus
             />
           </div>
 
-          {kind === 'text' && (
+          {kind === 'text' && privacyModesEnabled && (
             <div>
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
                 {t('channelPrivacyLabel')}
@@ -172,6 +226,213 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
             <button type="submit" className="btn-primary" disabled={!name.trim()}>
               {t('createChannelBtn')}
             </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+interface ChannelSettingsModalProps {
+  guild: Guild;
+  channel: GuildChannel;
+  onClose: () => void;
+  onSaveChannel: (params: {
+    channelId: string;
+    name: string;
+    allowedRoleIds: string[] | null;
+  }) => Promise<void>;
+  onDeleteChannel: (channelId: string) => Promise<void>;
+}
+
+export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({
+  guild,
+  channel,
+  onClose,
+  onSaveChannel,
+  onDeleteChannel,
+}) => {
+  const { locale, t } = useI18n();
+  const [name, setName] = useState(channel.name);
+  const [restricted, setRestricted] = useState(
+    Boolean(channel.allowedRoleIds && channel.allowedRoleIds.length > 0),
+  );
+  const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>(
+    channel.allowedRoleIds ?? [],
+  );
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const toggleRole = (rid: string) => {
+    setSelectedRoleIds((prev) =>
+      prev.includes(rid) ? prev.filter((x) => x !== rid) : [...prev, rid],
+    );
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || saving) return;
+    setSaving(true);
+    try {
+      await onSaveChannel({
+        channelId: channel.id,
+        name: name.trim(),
+        allowedRoleIds: restricted ? selectedRoleIds : null,
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const kindLabel =
+    channel.kind === 'voice'
+      ? locale === 'en'
+        ? 'Voice channel'
+        : 'Голосовой канал'
+      : channel.kind === 'forum'
+        ? locale === 'en'
+          ? 'Forum channel'
+          : 'Форум'
+        : locale === 'en'
+          ? 'Text channel'
+          : 'Текстовый канал';
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <div>
+            <h2 className="modal-title">
+              {locale === 'en' ? 'Channel Settings' : 'Настройки канала'}
+            </h2>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+              {kindLabel} · {guild.name}
+            </div>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSave(e)} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div>
+            <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
+              {t('nameLabel')}
+            </div>
+            <input
+              className="field-input"
+              value={name}
+              disabled={!guild.isOwner}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </div>
+
+          <div className="security-block" style={{ padding: '11px 12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Lock size={14} color={restricted ? 'var(--gold-hover)' : 'var(--text-muted)'} />
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Private channel access' : 'Ограниченный доступ по ролям'}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    {locale === 'en'
+                      ? 'Only selected roles (and owner) can access this channel'
+                      : 'Доступ только выбранным ролям и владельцу гильдии'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className={restricted ? 'btn-primary' : 'btn-ghost'}
+                style={{ height: 28, fontSize: 12 }}
+                disabled={!guild.isOwner}
+                onClick={() => setRestricted((v) => !v)}
+              >
+                {restricted ? t('on') : t('off')}
+              </button>
+            </div>
+
+            {restricted && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
+                {guild.roles.map((role) => {
+                  const active = selectedRoleIds.includes(role.id);
+                  return (
+                    <button
+                      key={role.id}
+                      type="button"
+                      disabled={!guild.isOwner}
+                      className={`profile-btn ${active ? 'active' : ''}`}
+                      style={{ flex: '0 0 auto', padding: '4px 10px', fontSize: 12, gap: 5 }}
+                      onClick={() => toggleRole(role.id)}
+                    >
+                      <Shield size={11.5} color={active ? 'var(--gold-hover)' : 'var(--text-muted)'} />
+                      <span>{role.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {guild.isOwner && (
+            <div className="security-block" style={{ padding: '10px 12px', borderColor: 'rgba(201, 59, 59, 0.35)' }}>
+              {!confirmDelete ? (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                    {locale === 'en' ? 'Delete this channel permanently' : 'Удалить канал навсегда'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                    onClick={() => setConfirmDelete(true)}
+                  >
+                    <Trash2 size={12.5} />
+                    <span>{t('deleteTitle')}</span>
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <span style={{ fontSize: 12, color: '#f09595' }}>
+                    {locale === 'en' ? `Delete «${channel.name}»?` : `Точно удалить «${channel.name}»?`}
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                      onClick={() => setConfirmDelete(false)}
+                    >
+                      {t('cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                      onClick={() => {
+                        void onDeleteChannel(channel.id).then(onClose);
+                      }}
+                    >
+                      {t('deleteTitle')}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button type="button" className="btn-ghost" onClick={onClose}>
+              {t('cancel')}
+            </button>
+            {guild.isOwner && (
+              <button type="submit" className="btn-primary" disabled={!name.trim() || saving}>
+                <Check size={14} />
+                <span>{t('save')}</span>
+              </button>
+            )}
           </div>
         </form>
       </div>

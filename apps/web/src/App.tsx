@@ -55,19 +55,23 @@ import { Locale, useI18n } from './i18n';
 import {
   ActiveScreenStream,
   AudioQualityPreset,
+  CallLogEvent,
   canDowngradeChatLevel,
   canForwardMessage,
   ChannelKind,
   ChatMessage,
   Contact,
+  CUSTOM_MEMBER_ROLE_ID_MIN,
   DEFAULT_PRIVACY_SETTINGS,
   DEFAULT_UPDATE_SETTINGS,
   DEFAULT_WIPE_POLICY,
   DirectChat,
   ExploreGuildItem,
+  ForumPostMeta,
   GROUP_PERM,
   GroupChat,
   Guild,
+  GuildChannel,
   GuildMember,
   GuildRole,
   LargeFileStrategyChoice,
@@ -112,7 +116,11 @@ import {
   SearchDestination,
   SearchModal,
 } from './components/GroupAndSearchModals';
-import { CreateChannelModal, LargeFileModal } from './components/GuildModals';
+import {
+  ChannelSettingsModal,
+  CreateChannelModal,
+  LargeFileModal,
+} from './components/GuildModals';
 import { GuildRail } from './components/GuildRail';
 import { GuildSettingsPage } from './components/GuildSettingsPage';
 import { InspectorDrawer } from './components/InspectorDrawer';
@@ -129,10 +137,13 @@ import {
 } from './components/VoiceRoomStage';
 import {
   encodeBioWithAvatar,
+  encodeGuildMeta,
   loadNotificationSettings,
+  loadPrivacyModesEnabled,
   NotificationSettings,
   playNotificationChime,
   saveNotificationSettings,
+  savePrivacyModesEnabled,
   showOsNotification,
 } from './utils/profileMeta';
 import {
@@ -194,6 +205,14 @@ function generatePreviewMnemonic(count: 12 | 24, locale: Locale): string {
     [pool[i], pool[j]] = [pool[j], pool[i]];
   }
   return pool.slice(0, count).join(' ');
+}
+
+function customRoleIdForMember(memberId: string): number {
+  let acc = 0;
+  for (let i = 0; i < memberId.length; i += 1) {
+    acc = (acc * 33 + memberId.charCodeAt(i)) >>> 0;
+  }
+  return CUSTOM_MEMBER_ROLE_ID_MIN + (acc % 1_900_000);
 }
 
 function isPrivateNodeMode(relayMode: string, storageMode: string): boolean {
@@ -315,6 +334,9 @@ export const App: React.FC = () => {
 
   const [secretUnlocked, setSecretUnlocked] = useState(false);
   const [antiSpyBlur, setAntiSpyBlur] = useState(true);
+  const [privacyModesEnabled, setPrivacyModesEnabled] = useState<boolean>(() =>
+    loadPrivacyModesEnabled(),
+  );
   const [showMembers, setShowMembers] = useState(true);
   const [vaultMode, setVaultMode] = useState<VaultSyncMode>(demoMode ? 'auto' : 'off');
 
@@ -348,6 +370,15 @@ export const App: React.FC = () => {
   }, [outgoingCall]);
   const [voiceViewMode, setVoiceViewMode] = useState<'room' | 'chat'>('chat');
   const [confirmDeleteChat, setConfirmDeleteChat] = useState<DirectChat | null>(null);
+  const [settingsChannelTarget, setSettingsChannelTarget] = useState<GuildChannel | null>(null);
+  const activeDmCallMetaRef = useRef<{
+    dmId: string;
+    peerRuneId: string;
+    privacyLevel: PrivacyLevel;
+    callerName: string;
+    connectedAtMs: number | null;
+    logged: boolean;
+  } | null>(null);
   const voiceRtcRef = useRef<VoiceRtcManager | null>(null);
   const joinVoiceRoomKeyRef = useRef<(roomKey: string) => Promise<void>>(async () => {});
   const joinedVoiceChannelIdRef = useRef<string | null>(joinedVoiceChannelId);
@@ -409,8 +440,9 @@ export const App: React.FC = () => {
     if (!activeGuild) return null;
     const chId = activeChannelByGuild[activeGuild.id];
     return (
-      activeGuild.channels.find((c) => c.id === chId && c.kind === 'text') ??
-      activeGuild.channels.find((c) => c.kind === 'text') ??
+      activeGuild.channels.find((c) => c.id === chId) ??
+      activeGuild.channels.find((c) => c.kind === 'text' || c.kind === 'forum') ??
+      activeGuild.channels[0] ??
       null
     );
   }, [activeGuild, activeChannelByGuild]);
@@ -780,6 +812,63 @@ export const App: React.FC = () => {
     return `voice:${joinedKey}`;
   }, []);
 
+  const emitDmCallLog = useCallback(
+    (
+      dmId: string,
+      peerRuneId: string,
+      privacyLevel: PrivacyLevel,
+      callEvent: CallLogEvent,
+    ) => {
+      const effectiveLevel: PrivacyLevel = privacyModesEnabled ? privacyLevel : 'common';
+      const payloadBody = encodeRichMessage({ text: '', callEvent });
+      const now = formatNowTime();
+      const preview = previewFromRichBody(payloadBody, t('voiceMessageLabel'));
+
+      setDmChats((prev) =>
+        prev.map((c) =>
+          c.id === dmId ? { ...c, lastMessagePreview: preview, lastActivity: now } : c,
+        ),
+      );
+
+      if (daemonClient.isConnected() && isHex64(peerRuneId)) {
+        void daemonClient
+          .sendCommand(
+            {
+              type: 'send_direct_message',
+              peer: peerRuneId,
+              chat_id: isUuid(dmId) ? dmId : null,
+              privacy_level: toWirePrivacy(effectiveLevel),
+              body: payloadBody,
+              reply_to: null,
+              large_file_strategy: null,
+              voice_meta: null,
+              link_preview: null,
+              ttl_secs: null,
+            },
+            { silent: true },
+          )
+          .catch(() => {});
+        return;
+      }
+
+      const newMsg: ChatMessage = {
+        id: `call-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+        scopeId: dmId,
+        senderId: 'me',
+        senderName: currentUserRef.current.displayName,
+        body: '',
+        createdAt: now,
+        privacyLevel: effectiveLevel,
+        callEvent,
+      };
+      setMessagesByScope((prev) => ({
+        ...prev,
+        [dmId]: [...(prev[dmId] ?? []), newMsg],
+      }));
+    },
+    [privacyModesEnabled, t],
+  );
+
   // Initialize singleton WebRTC mesh manager for audio & live screen sharing
   useEffect(() => {
     const rtc = new VoiceRtcManager({
@@ -825,6 +914,9 @@ export const App: React.FC = () => {
       onCallAccept: (sig) => {
         const pending = outgoingCallRef.current;
         if (!pending || pending.wireRoomId !== sig.roomId) return;
+        if (activeDmCallMetaRef.current && !activeDmCallMetaRef.current.connectedAtMs) {
+          activeDmCallMetaRef.current.connectedAtMs = Date.now();
+        }
         setOutgoingCall(null);
         setVoiceViewMode('room');
         void joinVoiceRoomKeyRef.current(pending.roomKey);
@@ -838,6 +930,15 @@ export const App: React.FC = () => {
         const pending = outgoingCallRef.current;
         if (!pending || pending.wireRoomId !== sig.roomId) return;
         if (!pending.isGroup) {
+          const meta = activeDmCallMetaRef.current;
+          if (meta && !meta.logged) {
+            meta.logged = true;
+            emitDmCallLog(meta.dmId, meta.peerRuneId, meta.privacyLevel, {
+              kind: 'declined',
+              callerName: meta.callerName,
+            });
+          }
+          activeDmCallMetaRef.current = null;
           setOutgoingCall(null);
           setVoiceViewMode('chat');
           notify(
@@ -858,7 +959,7 @@ export const App: React.FC = () => {
       rtc.leaveRoom();
       voiceRtcRef.current = null;
     };
-  }, [locale, notify, toWireVoiceRoomId]);
+  }, [emitDmCallLog, locale, notify, toWireVoiceRoomId]);
 
   const applyGuildVoiceStates = useCallback((guildId: string, states: VoiceStateWire[]) => {
     const selfId = currentUserRef.current.runeId;
@@ -1082,6 +1183,7 @@ export const App: React.FC = () => {
         setMessageTargetMember(null);
         setAddFriendToGroupTarget(null);
         setConfirmDeleteChat(null);
+        setSettingsChannelTarget(null);
         setPendingLargeFile(null);
         setShowScreenShareModal(false);
       }
@@ -1425,6 +1527,8 @@ export const App: React.FC = () => {
                 ? ev.expires_at * 1000
                 : undefined,
             whisperTo: rich.whisperTo,
+            callEvent: rich.callEvent,
+            forumPost: rich.forumPost,
             replyTo: rich.replyTo,
             forwardedFrom: rich.forwardedFrom,
             voiceNote: rich.voiceNote,
@@ -1926,6 +2030,17 @@ export const App: React.FC = () => {
   }, [joinVoiceRoomKey]);
 
   const leaveActiveVoiceRoom = useCallback(() => {
+    const dmCallMeta = activeDmCallMetaRef.current;
+    if (dmCallMeta && dmCallMeta.connectedAtMs && !dmCallMeta.logged) {
+      dmCallMeta.logged = true;
+      const durationSec = Math.max(1, Math.round((Date.now() - dmCallMeta.connectedAtMs) / 1000));
+      emitDmCallLog(dmCallMeta.dmId, dmCallMeta.peerRuneId, dmCallMeta.privacyLevel, {
+        kind: 'completed',
+        durationSec,
+        callerName: dmCallMeta.callerName,
+      });
+    }
+    activeDmCallMetaRef.current = null;
     stopScreenShare(false);
     voiceRtcRef.current?.leaveRoom();
     if (daemonClient.isConnected() && joinedVoiceChannelId) {
@@ -1939,24 +2054,36 @@ export const App: React.FC = () => {
     }
     setJoinedVoiceChannelId(null);
     setVoiceViewMode('chat');
-  }, [joinedVoiceChannelId, stopScreenShare, toWireVoiceRoomId]);
+  }, [emitDmCallLog, joinedVoiceChannelId, stopScreenShare, toWireVoiceRoomId]);
 
-  const cancelOutgoingCall = useCallback(() => {
-    const pending = outgoingCallRef.current;
-    if (pending) {
-      for (const tid of pending.targetIds) {
-        if (isHex64(tid)) {
-          voiceRtcRef.current?.sendCallCancel(
-            tid,
-            pending.wireRoomId,
-            currentUserRef.current.displayName,
-          );
+  const cancelOutgoingCall = useCallback(
+    (reason: 'cancelled' | 'missed' = 'cancelled') => {
+      const pending = outgoingCallRef.current;
+      if (pending) {
+        for (const tid of pending.targetIds) {
+          if (isHex64(tid)) {
+            voiceRtcRef.current?.sendCallCancel(
+              tid,
+              pending.wireRoomId,
+              currentUserRef.current.displayName,
+            );
+          }
         }
       }
-    }
-    setOutgoingCall(null);
-    setVoiceViewMode('chat');
-  }, []);
+      const dmCallMeta = activeDmCallMetaRef.current;
+      if (dmCallMeta && !dmCallMeta.connectedAtMs && !dmCallMeta.logged) {
+        dmCallMeta.logged = true;
+        emitDmCallLog(dmCallMeta.dmId, dmCallMeta.peerRuneId, dmCallMeta.privacyLevel, {
+          kind: reason === 'missed' ? 'missed' : 'cancelled',
+          callerName: dmCallMeta.callerName,
+        });
+      }
+      activeDmCallMetaRef.current = null;
+      setOutgoingCall(null);
+      setVoiceViewMode('chat');
+    },
+    [emitDmCallLog],
+  );
 
   const startOutgoingCall = useCallback(
     (params: {
@@ -1966,14 +2093,32 @@ export const App: React.FC = () => {
       targetAvatarUrl?: string;
       targetCrystalSeed: string;
       isGroup: boolean;
+      dmChat?: DirectChat;
     }) => {
       if (joinedVoiceChannelIdRef.current) {
         leaveActiveVoiceRoom();
       }
       const wireRoom = toWireVoiceRoomId(params.roomKey);
+      if (!params.isGroup && params.dmChat) {
+        activeDmCallMetaRef.current = {
+          dmId: params.dmChat.id,
+          peerRuneId: params.dmChat.peerRuneId ?? params.dmChat.peerId,
+          privacyLevel: params.dmChat.chatType,
+          callerName: currentUserRef.current.displayName,
+          connectedAtMs: null,
+          logged: false,
+        };
+      } else {
+        activeDmCallMetaRef.current = null;
+      }
       const nextCall: OutgoingCallInfo = {
-        ...params,
+        roomKey: params.roomKey,
         wireRoomId: wireRoom,
+        targetIds: params.targetIds,
+        targetName: params.targetName,
+        targetAvatarUrl: params.targetAvatarUrl,
+        targetCrystalSeed: params.targetCrystalSeed,
+        isGroup: params.isGroup,
         startedAt: Date.now(),
       };
       setOutgoingCall(nextCall);
@@ -1990,7 +2135,6 @@ export const App: React.FC = () => {
         }
       }
       if (params.targetIds.filter((id) => isHex64(id)).length === 0) {
-        // Preview/demo fallback when peer has no hex RuneId
         notify(
           locale === 'en'
             ? `Calling ${params.targetName}…`
@@ -2008,7 +2152,7 @@ export const App: React.FC = () => {
       const pending = outgoingCallRef.current;
       if (!pending) return;
       if (Date.now() - pending.startedAt >= 45_000) {
-        cancelOutgoingCall();
+        cancelOutgoingCall('missed');
         notify(locale === 'en' ? 'No answer' : 'Нет ответа');
         return;
       }
@@ -2029,7 +2173,7 @@ export const App: React.FC = () => {
   const handleToggleChatCall = () => {
     if (!activeCallRoomKey) return;
     if (outgoingCall && outgoingCall.roomKey === activeCallRoomKey) {
-      cancelOutgoingCall();
+      cancelOutgoingCall('cancelled');
       notify(locale === 'en' ? 'Call cancelled' : 'Вызов отменён');
       return;
     }
@@ -2047,6 +2191,7 @@ export const App: React.FC = () => {
         targetAvatarUrl: activeDm.peerAvatarUrl,
         targetCrystalSeed: activeDm.peerRuneId || activeDm.peerId,
         isGroup: false,
+        dmChat: activeDm,
       });
     } else if (mode === 'group' && activeGroup) {
       const targetIds = activeGroup.members
@@ -2350,8 +2495,10 @@ export const App: React.FC = () => {
     attachment?: MessageAttachment,
     voiceNote?: VoiceNote,
     ttlSecs?: number | null,
+    forumPost?: ForumPostMeta,
   ) => {
     if (!currentScopeId) return;
+    const effectivePrivacy: PrivacyLevel = privacyModesEnabled ? privacyLevel : 'common';
     const now = formatNowTime();
     const expiresAtMs = ttlSecs ? Date.now() + ttlSecs * 1000 : undefined;
 
@@ -2359,7 +2506,7 @@ export const App: React.FC = () => {
       ? t('voiceMessageLabel')
       : attachment
         ? attachment.filename
-        : body;
+        : forumPost?.title || body;
 
     if (daemonClient.isConnected()) {
       const payloadBody = encodeRichMessage({
@@ -2367,6 +2514,7 @@ export const App: React.FC = () => {
         replyTo,
         voiceNote,
         attachment,
+        forumPost,
       });
       if (mode === 'guild' && activeGuild && activeChannel && isHex64(activeGuild.id) && isUuid(activeChannel.id)) {
         void daemonClient.sendCommand({
@@ -2397,7 +2545,7 @@ export const App: React.FC = () => {
             type: 'send_direct_message',
             peer: activeDm.peerRuneId,
             chat_id: isUuid(activeDm.id) ? activeDm.id : null,
-            privacy_level: toWirePrivacy(privacyLevel),
+            privacy_level: toWirePrivacy(effectivePrivacy),
             body: payloadBody,
             reply_to: null,
             large_file_strategy: attachment?.deliveryMode === 'p2p' ? 'P2POnly' : null,
@@ -2410,9 +2558,9 @@ export const App: React.FC = () => {
           .then((evs) => {
             const err = evs.find((e) => e.type === 'error');
             if (err && err.type === 'error') return;
-            if (privacyLevel === 'shadow' || privacyLevel === 'secret') {
+            if (effectivePrivacy === 'shadow' || effectivePrivacy === 'secret') {
               void daemonClient
-                .sendCommand({ type: 'drain_p2p_outbox', peer: activeDm.peerRuneId! })
+                .sendCommand({ type: 'drain_p2p_outbox', peer: activeDm.peerRuneId! }, { silent: true })
                 .catch(() => {});
             }
           });
@@ -2467,12 +2615,13 @@ export const App: React.FC = () => {
       senderName: currentUser.displayName,
       body,
       createdAt: now,
-      privacyLevel,
+      privacyLevel: effectivePrivacy,
       receiptStatus: currentUser.privacySettings.send_read_receipts ? 'delivered' : 'sent',
       expiresAtMs,
       replyTo,
       attachment,
       voiceNote,
+      forumPost,
       linkPreview,
     };
 
@@ -3082,35 +3231,70 @@ export const App: React.FC = () => {
   ) => {
     if (!activeGuild) return;
     if (daemonClient.isConnected() && isHex64(activeGuild.id)) {
+      const targetGuildId = activeGuild.id;
+      const beforeIds = new Set(activeGuild.channels.map((c) => c.id));
+      const existingForumIds = [...(activeGuild.forumChannelIds ?? [])];
+      const existingDesc = activeGuild.description ?? '';
+      const existingAvatar = activeGuild.avatarUrl;
+      const existingStatuses = activeGuild.memberStatuses ?? {};
+
       void daemonClient
         .sendCommand({
           type: 'create_channel',
-          guild_id: activeGuild.id,
+          guild_id: targetGuildId,
           name,
           kind: kind === 'voice' ? 'Voice' : 'Text',
         })
-        .then(async () => {
+        .then(async (evs) => {
+          if (evs.some((e) => e.type === 'error')) return;
           await hydrateFromDaemon();
+          if (kind === 'forum') {
+            const refreshed = guildsRef.current.find((g) => g.id === targetGuildId);
+            const createdCh = refreshed?.channels.find((c) => !beforeIds.has(c.id));
+            if (createdCh) {
+              const nextForumIds = Array.from(new Set([...existingForumIds, createdCh.id]));
+              const encodedDesc = encodeGuildMeta({
+                text: existingDesc,
+                avatarUrl: existingAvatar,
+                memberStatuses: existingStatuses,
+                forumChannelIds: nextForumIds,
+              });
+              await daemonClient.sendCommand({
+                type: 'update_guild_config',
+                guild_id: targetGuildId,
+                description: encodedDesc,
+              });
+              await hydrateFromDaemon();
+              setActiveChannelByGuild((prev) => ({ ...prev, [targetGuildId]: createdCh.id }));
+            }
+          }
           notify(`${t('toastChannelCreated')}: «${name}»`);
         });
       return;
     }
 
-    const chId = `${kind === 'voice' ? 'vc' : 'ch'}-${Date.now()}`;
+    const chId = `${kind === 'voice' ? 'vc' : kind === 'forum' ? 'fm' : 'ch'}-${Date.now()}`;
     setGuilds((prev) =>
       prev.map((g) =>
         g.id === activeGuild.id
           ? {
               ...g,
+              forumChannelIds:
+                kind === 'forum' ? [...(g.forumChannelIds ?? []), chId] : g.forumChannelIds,
               channels: [
                 ...g.channels,
                 {
                   id: chId,
                   name,
                   kind,
-                  category: kind === 'voice' ? 'Голосовые' : 'Текстовые',
-                  topic: kind === 'text' ? privacyMeta[privacyType].title : undefined,
-                  privacyType: kind === 'text' ? privacyType : undefined,
+                  category:
+                    kind === 'voice'
+                      ? 'Голосовые'
+                      : kind === 'forum'
+                        ? 'Форумы'
+                        : 'Текстовые',
+                  topic: kind !== 'voice' ? privacyMeta[privacyType].title : undefined,
+                  privacyType: kind !== 'voice' ? privacyType : undefined,
                   voicePeers: kind === 'voice' ? [] : undefined,
                 },
               ],
@@ -3118,10 +3302,47 @@ export const App: React.FC = () => {
           : g,
       ),
     );
-    if (kind === 'text') {
+    if (kind !== 'voice') {
       setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }));
     }
     notify(`${t('toastChannelCreated')}: «${name}»`);
+  };
+
+  const handleOpenFlatFriendDm = (contact: Contact) => {
+    const existing =
+      dmChats.find(
+        (c) =>
+          (c.peerId === contact.id || c.peerRuneId === contact.runeId) &&
+          c.chatType === 'common',
+      ) ??
+      dmChats.find((c) => c.peerId === contact.id || c.peerRuneId === contact.runeId);
+    if (existing) {
+      setMode('dm');
+      setActiveDmId(existing.id);
+      setVoiceViewMode('chat');
+      setDmChats((prev) =>
+        prev.map((c) => (c.id === existing.id ? { ...c, unreadCount: 0 } : c)),
+      );
+    } else {
+      handleCreateDmChat(contact, 'common');
+    }
+  };
+
+  const handleTogglePrivacyModes = () => {
+    setPrivacyModesEnabled((prev) => {
+      const next = !prev;
+      savePrivacyModesEnabled(next);
+      notify(
+        next
+          ? locale === 'en'
+            ? 'Privacy modes enabled'
+            : 'Режимы приватности включены'
+          : locale === 'en'
+            ? 'Simplified Discord-like mode enabled (1 Common chat per friend)'
+            : 'Упрощённый режим включён (1 общий чат на друга)',
+      );
+      return next;
+    });
   };
 
   const handleImportContactRune = async (link: string): Promise<Contact | null> => {
@@ -4075,6 +4296,7 @@ export const App: React.FC = () => {
         groups={groups}
         activeGroupId={activeGroupId}
         currentUser={currentUser}
+        privacyModesEnabled={privacyModesEnabled}
         joinedVoiceChannelId={joinedVoiceChannelId}
         activeVoiceLabel={activeVoiceChannelName}
         micMuted={micMuted}
@@ -4100,14 +4322,34 @@ export const App: React.FC = () => {
           setVoiceViewMode('chat');
         }}
         onToggleVoiceChannel={(chId) => {
+          if (activeGuild) {
+            setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }));
+          }
           if (joinedVoiceChannelId === chId) {
             setVoiceViewMode('room');
           } else {
-            if (outgoingCall) cancelOutgoingCall();
+            if (outgoingCall) cancelOutgoingCall('cancelled');
             setVoiceViewMode('room');
             void joinVoiceRoomKey(chId);
           }
         }}
+        onOpenVoiceChannelChat={(chId) => {
+          if (!activeGuild) return;
+          setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }));
+          setVoiceViewMode('chat');
+        }}
+        onInviteToChannel={(ch) => {
+          if (!activeGuild) return;
+          const inviteLink = `rune://guild/${activeGuild.id}@${activeGuild.primaryNode}`;
+          navigator.clipboard?.writeText(inviteLink).catch(() => {});
+          notify(
+            locale === 'en'
+              ? `Invite link for «${ch.name}» copied`
+              : `Ссылка-приглашение в «${ch.name}» скопирована`,
+          );
+          setShowGuildManage(true);
+        }}
+        onOpenChannelSettings={(ch) => setSettingsChannelTarget(ch)}
         onOpenVoiceRoom={() => setVoiceViewMode('room')}
         onLeaveVoice={leaveActiveVoiceRoom}
         onToggleMic={handleToggleMic}
@@ -4120,6 +4362,7 @@ export const App: React.FC = () => {
             prev.map((c) => (c.id === dmId ? { ...c, unreadCount: 0 } : c)),
           );
         }}
+        onOpenFlatFriendDm={handleOpenFlatFriendDm}
         onRenameDmChat={handleRenameDmChat}
         onDeleteDmChat={(chat) => setConfirmDeleteChat(chat)}
         onInspectFriend={(contact) => setInspectedFriend(contact)}
@@ -4212,6 +4455,7 @@ export const App: React.FC = () => {
         dmChat={activeDm}
         groupChat={activeGroup}
         messages={currentMessages}
+        privacyModesEnabled={privacyModesEnabled}
         freshMessageId={freshMessageId}
         secretPinConfigured={Boolean(currentUser.secretPinConfigured)}
         secretUnlocked={secretUnlocked}
@@ -4238,7 +4482,7 @@ export const App: React.FC = () => {
         streamConfig={streamConfig}
         activeVoiceChannelName={activeVoiceChannelName}
         onSetVoiceViewMode={setVoiceViewMode}
-        onCancelOutgoingCall={cancelOutgoingCall}
+        onCancelOutgoingCall={() => cancelOutgoingCall('cancelled')}
         onSelectStreamPresetLive={handleSelectStreamPreset}
         onOpenStreamSettings={() => {
           setStreamError(null);
@@ -4359,8 +4603,8 @@ export const App: React.FC = () => {
           notify(t('toastProfileCopied'));
         }}
         onForwardMessage={(msg) => setForwardMessage(msg)}
-        onSendMessage={(text, lvl, reply, ttl) =>
-          handleSendMessage(text, lvl, reply, undefined, undefined, ttl)
+        onSendMessage={(text, lvl, reply, ttl, forumPost) =>
+          handleSendMessage(text, lvl, reply, undefined, undefined, ttl, forumPost)
         }
         onSendWhisper={handleSendWhisper}
         onSendVoiceNote={(note, lvl, ttl) => {
@@ -4404,6 +4648,7 @@ export const App: React.FC = () => {
           activeGuild={activeGuild}
           nodes={nodes}
           blockedContacts={contacts.filter((c) => c.blocked)}
+          privacyModesEnabled={privacyModesEnabled}
           antiSpyDefault={antiSpyBlur}
           vaultMode={vaultMode}
           daemonStatus={daemonStatus}
@@ -4415,6 +4660,7 @@ export const App: React.FC = () => {
           updateBusy={updateBusy}
           notificationSettings={notificationSettings}
           onUpdateNotificationSettings={handleUpdateNotificationSettings}
+          onTogglePrivacyModes={handleTogglePrivacyModes}
           onClose={() => {
             if (daemonClient.isConnected()) {
               void daemonClient.sendCommand({
@@ -4590,6 +4836,23 @@ export const App: React.FC = () => {
                     className="btn-primary"
                     style={{ width: '100%' }}
                     onClick={() => {
+                      if (!privacyModesEnabled) {
+                        const existingContact = contacts.find(
+                          (c) => c.id === inspectedMember.id || c.runeId === inspectedMember.id,
+                        );
+                        handleOpenFlatFriendDm(
+                          existingContact ?? {
+                            id: inspectedMember.id,
+                            runeId: isHex64(inspectedMember.id) ? inspectedMember.id : undefined,
+                            displayName: inspectedMember.displayName,
+                            avatarUrl: inspectedMember.avatarUrl,
+                            status: inspectedMember.status,
+                            devices: inspectedMember.devices,
+                          },
+                        );
+                        setInspectedMember(null);
+                        return;
+                      }
                       const existingWithPeer = dmChats.filter(
                         (c) => c.peerId === inspectedMember.id || c.peerRuneId === inspectedMember.id,
                       );
@@ -4711,6 +4974,7 @@ export const App: React.FC = () => {
                           targetAvatarUrl: inspectedFriend.avatarUrl,
                           targetCrystalSeed: inspectedFriend.runeId || inspectedFriend.id,
                           isGroup: false,
+                          dmChat: existing,
                         });
                         setInspectedFriend(null);
                       }}
@@ -4935,6 +5199,7 @@ export const App: React.FC = () => {
         <NewChatModal
           contacts={contacts}
           nodes={nodes}
+          privacyModesEnabled={privacyModesEnabled}
           existingDmCountByPeer={existingDmCountByPeer}
           initialPeerId={newChatPeerId ?? undefined}
           onClose={() => setNewChatPeerId(undefined)}
@@ -4947,6 +5212,7 @@ export const App: React.FC = () => {
         <CreateGroupModal
           contacts={contacts}
           nodes={nodes}
+          privacyModesEnabled={privacyModesEnabled}
           initialMemberIds={createGroupInitialMemberIds}
           onClose={() => {
             setShowCreateGroup(false);
@@ -5019,8 +5285,93 @@ export const App: React.FC = () => {
         <CreateChannelModal
           guildName={activeGuild.name}
           initialKind={createChannelKind}
+          privacyModesEnabled={privacyModesEnabled}
           onClose={() => setCreateChannelKind(null)}
           onCreateChannel={handleCreateChannel}
+        />
+      )}
+
+      {settingsChannelTarget && activeGuild && (
+        <ChannelSettingsModal
+          guild={activeGuild}
+          channel={settingsChannelTarget}
+          onClose={() => setSettingsChannelTarget(null)}
+          onSaveChannel={async ({ channelId, name, allowedRoleIds }) => {
+            if (daemonClient.isConnected() && isHex64(activeGuild.id) && isUuid(channelId)) {
+              const wireAllowed =
+                allowedRoleIds === null
+                  ? null
+                  : allowedRoleIds.map((r) => Number(r)).filter((n) => Number.isFinite(n));
+              const evs = await daemonClient.sendCommand({
+                type: 'update_guild_config',
+                guild_id: activeGuild.id,
+                rename_channel: [channelId, name],
+                channel_allowed_roles: [channelId, wireAllowed],
+              });
+              if (!evs.some((e) => e.type === 'error')) {
+                await hydrateFromDaemon();
+                notify(locale === 'en' ? 'Channel updated' : 'Канал обновлён');
+              }
+            } else {
+              setGuilds((prev) =>
+                prev.map((g) =>
+                  g.id === activeGuild.id
+                    ? {
+                        ...g,
+                        channels: g.channels.map((ch) =>
+                          ch.id === channelId
+                            ? {
+                                ...ch,
+                                name,
+                                isPrivate: Boolean(allowedRoleIds && allowedRoleIds.length > 0),
+                                allowedRoleIds: allowedRoleIds ?? undefined,
+                              }
+                            : ch,
+                        ),
+                      }
+                    : g,
+                ),
+              );
+              notify(locale === 'en' ? 'Channel updated' : 'Канал обновлён');
+            }
+          }}
+          onDeleteChannel={async (channelId) => {
+            if (daemonClient.isConnected() && isHex64(activeGuild.id) && isUuid(channelId)) {
+              const evs = await daemonClient.sendCommand({
+                type: 'delete_channel',
+                guild_id: activeGuild.id,
+                channel_id: channelId,
+              });
+              if (!evs.some((e) => e.type === 'error')) {
+                if ((activeGuild.forumChannelIds ?? []).includes(channelId)) {
+                  const nextForums = (activeGuild.forumChannelIds ?? []).filter(
+                    (id) => id !== channelId,
+                  );
+                  await daemonClient.sendCommand({
+                    type: 'update_guild_config',
+                    guild_id: activeGuild.id,
+                    description: encodeGuildMeta({
+                      text: activeGuild.description ?? '',
+                      avatarUrl: activeGuild.avatarUrl,
+                      memberStatuses: activeGuild.memberStatuses ?? {},
+                      forumChannelIds: nextForums,
+                    }),
+                  });
+                }
+                await hydrateFromDaemon();
+                notify(locale === 'en' ? 'Channel deleted' : 'Канал удалён');
+              }
+            } else {
+              setGuilds((prev) =>
+                prev.map((g) =>
+                  g.id === activeGuild.id
+                    ? { ...g, channels: g.channels.filter((ch) => ch.id !== channelId) }
+                    : g,
+                ),
+              );
+              notify(locale === 'en' ? 'Channel deleted' : 'Канал удалён');
+            }
+          }}
         />
       )}
 
@@ -5031,7 +5382,12 @@ export const App: React.FC = () => {
           nodes={nodes}
           onClose={() => setShowGuildManage(false)}
           onSaveOverview={async (patch) => {
-            const encodedDesc = encodeBioWithAvatar(patch.description, patch.avatarUrl);
+            const encodedDesc = encodeGuildMeta({
+              text: patch.description,
+              avatarUrl: patch.avatarUrl,
+              memberStatuses: activeGuild.memberStatuses ?? {},
+              forumChannelIds: activeGuild.forumChannelIds ?? [],
+            });
             if (daemonClient.isConnected() && isHex64(activeGuild.id)) {
               const evs = await daemonClient.sendCommand({
                 type: 'update_guild_config',
@@ -5065,12 +5421,24 @@ export const App: React.FC = () => {
           }}
           onSaveRoles={async (roles: GuildRole[], defaultRolePermissions: number) => {
             if (daemonClient.isConnected() && isHex64(activeGuild.id)) {
-              const wireRoles = roles.map((r) => ({
-                id: Number(r.id) || 1,
-                name: r.name,
-                permissions: r.permissions ?? ROLE_PERM.DEFAULT_MEMBER,
-                color: r.color ?? null,
-              }));
+              // Preserve existing per-member custom override roles (`id >= 100_000`)
+              const existingCustomRoles = activeGuild.members
+                .filter((m) => typeof m.customPermissions === 'number' && m.id !== 'me')
+                .map((m) => ({
+                  id: customRoleIdForMember(m.id),
+                  name: `__custom:${m.id.slice(0, 8)}`,
+                  permissions: m.customPermissions!,
+                  color: null,
+                }));
+              const wireRoles = [
+                ...roles.map((r) => ({
+                  id: Number(r.id) || 1,
+                  name: r.name,
+                  permissions: r.permissions ?? ROLE_PERM.DEFAULT_MEMBER,
+                  color: r.color ?? null,
+                })),
+                ...existingCustomRoles,
+              ];
               const evs = await daemonClient.sendCommand({
                 type: 'update_guild_config',
                 guild_id: activeGuild.id,
@@ -5092,17 +5460,84 @@ export const App: React.FC = () => {
               );
             }
           }}
-          onSetMemberRoles={async (memberId, roleIds) => {
+          onAssignMemberAccess={async ({ memberId, mode: accessMode, roleId, customPermissions }) => {
             if (daemonClient.isConnected() && isHex64(activeGuild.id) && isHex64(memberId)) {
-              const evs = await daemonClient.sendCommand({
-                type: 'set_member_roles',
-                guild_id: activeGuild.id,
-                member: memberId,
-                role_ids: roleIds.map((r) => Number(r)).filter((n) => Number.isFinite(n)),
-              });
-              if (!evs.some((e) => e.type === 'error')) {
-                await hydrateFromDaemon();
-                notify(locale === 'en' ? 'Member roles updated' : 'Роли участника обновлены');
+              const targetCustomId = customRoleIdForMember(memberId);
+              const sharedRolesWire = activeGuild.roles.map((r) => ({
+                id: Number(r.id) || 1,
+                name: r.name,
+                permissions: r.permissions ?? ROLE_PERM.DEFAULT_MEMBER,
+                color: r.color ?? null,
+              }));
+              const otherCustomRoles = activeGuild.members
+                .filter(
+                  (m) =>
+                    m.id !== memberId &&
+                    m.id !== 'me' &&
+                    typeof m.customPermissions === 'number',
+                )
+                .map((m) => ({
+                  id: customRoleIdForMember(m.id),
+                  name: `__custom:${m.id.slice(0, 8)}`,
+                  permissions: m.customPermissions!,
+                  color: null,
+                }));
+
+              if (accessMode === 'custom') {
+                const mask = customPermissions ?? ROLE_PERM.DEFAULT_MEMBER;
+                const wireRoles = [
+                  ...sharedRolesWire,
+                  ...otherCustomRoles,
+                  {
+                    id: targetCustomId,
+                    name: `__custom:${memberId.slice(0, 8)}`,
+                    permissions: mask,
+                    color: null,
+                  },
+                ];
+                const cfgEvs = await daemonClient.sendCommand({
+                  type: 'update_guild_config',
+                  guild_id: activeGuild.id,
+                  roles: wireRoles,
+                });
+                if (cfgEvs.some((e) => e.type === 'error')) return;
+                const roleEvs = await daemonClient.sendCommand({
+                  type: 'set_member_roles',
+                  guild_id: activeGuild.id,
+                  member: memberId,
+                  role_ids: [targetCustomId],
+                });
+                if (!roleEvs.some((e) => e.type === 'error')) {
+                  await hydrateFromDaemon();
+                  notify(
+                    locale === 'en'
+                      ? 'Custom member permissions saved'
+                      : 'Индивидуальные права участника сохранены',
+                  );
+                }
+              } else {
+                const numericRole = Number(roleId ?? activeGuild.defaultRoleId ?? '1');
+                const roleEvs = await daemonClient.sendCommand({
+                  type: 'set_member_roles',
+                  guild_id: activeGuild.id,
+                  member: memberId,
+                  role_ids: Number.isFinite(numericRole) ? [numericRole] : [],
+                });
+                if (!roleEvs.some((e) => e.type === 'error')) {
+                  // Clean up removed custom override role if this member previously had one
+                  const hadCustom = activeGuild.members.some(
+                    (m) => m.id === memberId && typeof m.customPermissions === 'number',
+                  );
+                  if (hadCustom) {
+                    await daemonClient.sendCommand({
+                      type: 'update_guild_config',
+                      guild_id: activeGuild.id,
+                      roles: [...sharedRolesWire, ...otherCustomRoles],
+                    });
+                  }
+                  await hydrateFromDaemon();
+                  notify(locale === 'en' ? 'Member role updated' : 'Роль участника обновлена');
+                }
               }
             } else {
               setGuilds((prev) =>
@@ -5112,18 +5547,69 @@ export const App: React.FC = () => {
                         ...g,
                         members: g.members.map((m) =>
                           m.id === memberId
-                            ? {
-                                ...m,
-                                roleIds,
-                                roleId: roleIds[0] ?? (g.defaultRoleId ?? '1'),
-                              }
+                            ? accessMode === 'custom'
+                              ? {
+                                  ...m,
+                                  roleId: '',
+                                  roleIds: [],
+                                  customPermissions: customPermissions ?? ROLE_PERM.DEFAULT_MEMBER,
+                                }
+                              : {
+                                  ...m,
+                                  roleId: roleId ?? g.defaultRoleId ?? '1',
+                                  roleIds: [roleId ?? g.defaultRoleId ?? '1'],
+                                  customPermissions: undefined,
+                                }
                             : m,
                         ),
                       }
                     : g,
                 ),
               );
-              notify(locale === 'en' ? 'Member roles updated' : 'Роли участника обновлены');
+              notify(locale === 'en' ? 'Member access updated' : 'Права участника обновлены');
+            }
+          }}
+          onSaveMemberStatus={async (memberId, statusText) => {
+            const actualKey = memberId === 'me' ? currentUser.runeId : memberId;
+            const nextStatuses = { ...(activeGuild.memberStatuses ?? {}) };
+            if (statusText.trim()) {
+              nextStatuses[actualKey] = statusText.trim();
+            } else {
+              delete nextStatuses[actualKey];
+            }
+            const encodedDesc = encodeGuildMeta({
+              text: activeGuild.description ?? '',
+              avatarUrl: activeGuild.avatarUrl,
+              memberStatuses: nextStatuses,
+              forumChannelIds: activeGuild.forumChannelIds ?? [],
+            });
+            if (daemonClient.isConnected() && isHex64(activeGuild.id)) {
+              const evs = await daemonClient.sendCommand({
+                type: 'update_guild_config',
+                guild_id: activeGuild.id,
+                description: encodedDesc,
+              });
+              if (!evs.some((e) => e.type === 'error')) {
+                await hydrateFromDaemon();
+                notify(locale === 'en' ? 'Member status saved' : 'Личный статус обновлён');
+              }
+            } else {
+              setGuilds((prev) =>
+                prev.map((g) =>
+                  g.id === activeGuild.id
+                    ? {
+                        ...g,
+                        memberStatuses: nextStatuses,
+                        members: g.members.map((m) =>
+                          m.id === memberId
+                            ? { ...m, guildStatus: statusText.trim() || undefined, title: statusText.trim() || m.title }
+                            : m,
+                        ),
+                      }
+                    : g,
+                ),
+              );
+              notify(locale === 'en' ? 'Member status saved' : 'Личный статус обновлён');
             }
           }}
           onBanMember={(memberId, displayName) => {

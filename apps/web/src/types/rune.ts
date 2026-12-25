@@ -225,7 +225,9 @@ export const TTL_OPTIONS: TtlOption[] = [
   { label: '24 часа', shortLabel: '24ч', secs: 86400 },
 ];
 
-export type ChannelKind = 'text' | 'voice';
+export type ChannelKind = 'text' | 'voice' | 'forum';
+
+export const CUSTOM_MEMBER_ROLE_ID_MIN = 100_000;
 
 export interface GuildChannel {
   id: string;
@@ -235,6 +237,7 @@ export interface GuildChannel {
   topic?: string;
   privacyType?: PrivacyLevel;
   isPrivate?: boolean;
+  allowedRoleIds?: string[];
   unreadCount?: number;
   voicePeers?: string[];
 }
@@ -273,10 +276,14 @@ export interface GuildMember {
   id: string;
   displayName: string;
   title: string;
+  /** Personal guild status/title assigned separately from role/permissions. */
+  guildStatus?: string;
   bio: string;
   avatarUrl?: string;
   roleId: string;
   roleIds?: string[];
+  /** Present when member has no shared guild role and uses custom per-member permissions. */
+  customPermissions?: number;
   status: PresenceStatus;
   /** Devices paired to this member's identity — rendered in ProfileCard rune sockets */
   devices: PairedDevice[];
@@ -297,6 +304,8 @@ export interface Guild {
   name: string;
   description?: string;
   avatarUrl?: string;
+  memberStatuses?: Record<string, string>;
+  forumChannelIds?: string[];
   defaultRoleId?: string;
   localAlias?: string;
   pinned?: boolean;
@@ -428,6 +437,18 @@ export interface WhisperRecipientRef {
   name: string;
 }
 
+export interface CallLogEvent {
+  kind: 'completed' | 'missed' | 'declined' | 'cancelled';
+  durationSec?: number;
+  callerName: string;
+}
+
+export interface ForumPostMeta {
+  threadId: string;
+  title?: string;
+  isThreadRoot?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   scopeId: string;
@@ -443,6 +464,8 @@ export interface ChatMessage {
   expiresAtMs?: number;
   ttlLabel?: string;
   whisperTo?: WhisperRecipientRef[];
+  callEvent?: CallLogEvent;
+  forumPost?: ForumPostMeta;
   forwardedFrom?: {
     senderName: string | null;
     originalTime: string;

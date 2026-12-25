@@ -2227,6 +2227,7 @@ async fn v014_guild_config_chain_jump_live_voice_rooms_whispers_and_roles_e2e() 
             ]),
             default_role_permissions: Some(RolePermissions::SPEAK.bits()),
             channel_allowed_roles: None,
+            rename_channel: None,
         },
     )
     .await;

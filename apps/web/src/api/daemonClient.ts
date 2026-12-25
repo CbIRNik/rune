@@ -497,6 +497,7 @@ export type ClientCommand =
       roles?: RoleDefWire[] | null;
       default_role_permissions?: number | null;
       channel_allowed_roles?: [string, number[] | null] | null;
+      rename_channel?: [string, string] | null;
     }
   | { type: 'ban_member'; guild_id: string; member: string }
   | { type: 'assign_role'; guild_id: string; member: string; role_id: number }

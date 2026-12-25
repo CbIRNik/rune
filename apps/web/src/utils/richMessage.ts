@@ -1,4 +1,10 @@
-import { MessageAttachment, VoiceNote, WhisperRecipientRef } from '../types/rune';
+import {
+  CallLogEvent,
+  ForumPostMeta,
+  MessageAttachment,
+  VoiceNote,
+  WhisperRecipientRef,
+} from '../types/rune';
 
 /**
  * Invisible sentinel prefix embedded inside the E2EE encrypted message body.
@@ -19,6 +25,8 @@ export interface RichMessagePayload {
   voiceNote?: VoiceNote;
   attachment?: MessageAttachment;
   whisperTo?: WhisperRecipientRef[];
+  callEvent?: CallLogEvent;
+  forumPost?: ForumPostMeta;
 }
 
 export interface DecodedRichMessage {
@@ -34,6 +42,8 @@ export interface DecodedRichMessage {
   voiceNote?: VoiceNote;
   attachment?: MessageAttachment;
   whisperTo?: WhisperRecipientRef[];
+  callEvent?: CallLogEvent;
+  forumPost?: ForumPostMeta;
 }
 
 export function encodeRichMessage(payload: RichMessagePayload): string {
@@ -43,7 +53,9 @@ export function encodeRichMessage(payload: RichMessagePayload): string {
       payload.forwardedFrom ||
       payload.voiceNote ||
       payload.attachment ||
-      (payload.whisperTo && payload.whisperTo.length > 0),
+      (payload.whisperTo && payload.whisperTo.length > 0) ||
+      payload.callEvent ||
+      payload.forumPost,
   );
   if (!hasMeta) {
     return text;
@@ -54,6 +66,8 @@ export function encodeRichMessage(payload: RichMessagePayload): string {
   if (payload.voiceNote) compact.v = payload.voiceNote;
   if (payload.attachment) compact.a = payload.attachment;
   if (payload.whisperTo && payload.whisperTo.length > 0) compact.w = payload.whisperTo;
+  if (payload.callEvent) compact.c = payload.callEvent;
+  if (payload.forumPost) compact.p = payload.forumPost;
   return `${RICH_PREFIX}${JSON.stringify(compact)}`;
 }
 
@@ -69,6 +83,8 @@ export function decodeRichMessage(rawBody: string): DecodedRichMessage {
       v?: VoiceNote;
       a?: MessageAttachment;
       w?: Array<{ id?: unknown; name?: unknown }>;
+      c?: CallLogEvent;
+      p?: ForumPostMeta;
     };
     const result: DecodedRichMessage = {
       text: typeof parsed.t === 'string' ? parsed.t : '',
@@ -101,6 +117,12 @@ export function decodeRichMessage(rawBody: string): DecodedRichMessage {
         .map((x) => ({ id: x.id as string, name: x.name as string }));
       if (valid.length > 0) result.whisperTo = valid;
     }
+    if (parsed.c && typeof parsed.c.kind === 'string') {
+      result.callEvent = parsed.c;
+    }
+    if (parsed.p && typeof parsed.p.threadId === 'string') {
+      result.forumPost = parsed.p;
+    }
     return result;
   } catch {
     return { text: rawBody };
@@ -112,6 +134,16 @@ export function previewFromRichBody(
   voiceLabel: string,
 ): string {
   const decoded = decodeRichMessage(rawBody);
+  if (decoded.callEvent) {
+    if (decoded.callEvent.kind === 'completed' && typeof decoded.callEvent.durationSec === 'number') {
+      const s = Math.max(0, Math.floor(decoded.callEvent.durationSec));
+      const m = Math.floor(s / 60);
+      const sec = s % 60;
+      return `📞 ${m}:${String(sec).padStart(2, '0')}`;
+    }
+    return decoded.callEvent.kind === 'declined' ? '📞 Отклонён' : '📞 Пропущенный звонок';
+  }
+  if (decoded.forumPost?.title) return decoded.forumPost.title;
   if (decoded.voiceNote) return voiceLabel;
   if (decoded.attachment) return decoded.attachment.filename;
   return decoded.text;

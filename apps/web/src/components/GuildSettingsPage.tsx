@@ -26,7 +26,7 @@ import {
   NodeDescriptor,
   ROLE_PERM,
 } from '../types/rune';
-import { compressAvatarFile } from '../utils/profileMeta';
+import { AvatarCropModal } from './AvatarCropModal';
 import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark, GuildMark, RunicQrSvg } from './RuneEmblem';
 
@@ -45,7 +45,13 @@ interface GuildSettingsPageProps {
     historyVisibility: 'Strict' | 'Shared';
   }) => Promise<void>;
   onSaveRoles: (roles: GuildRole[], defaultRolePermissions: number) => Promise<void>;
-  onSetMemberRoles: (memberId: string, roleIds: string[]) => Promise<void>;
+  onAssignMemberAccess: (params: {
+    memberId: string;
+    mode: 'role' | 'custom';
+    roleId?: string;
+    customPermissions?: number;
+  }) => Promise<void>;
+  onSaveMemberStatus: (memberId: string, statusText: string) => Promise<void>;
   onBanMember: (memberId: string, displayName: string) => void;
   onInviteContact: (contact: Contact) => void;
   onApproveKnock: (knockId: string) => void;
@@ -64,7 +70,8 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
   onClose,
   onSaveOverview,
   onSaveRoles,
-  onSetMemberRoles,
+  onAssignMemberAccess,
+  onSaveMemberStatus,
   onBanMember,
   onInviteContact,
   onApproveKnock,
@@ -85,7 +92,11 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
     guild.historyVisibility,
   );
   const [savingOverview, setSavingOverview] = useState(false);
+  const [cropAvatarFile, setCropAvatarFile] = useState<File | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const [statusDrafts, setStatusDrafts] = useState<Record<string, string>>({});
+  const [customPermDrafts, setCustomPermDrafts] = useState<Record<string, number>>({});
+  const [expandedCustomMemberId, setExpandedCustomMemberId] = useState<string | null>(null);
 
   // Roles state
   const defaultRoleId = guild.defaultRoleId ?? '1';
@@ -193,13 +204,8 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
   const selectedRole =
     draftRoles.find((r) => r.id === selectedRoleId) ?? draftRoles[0] ?? null;
 
-  const handleAvatarFileChange = async (file: File) => {
-    try {
-      const compressed = await compressAvatarFile(file);
-      setAvatarUrl(compressed);
-    } catch {
-      onNotify(locale === 'en' ? 'Failed to load image' : 'Не удалось обработать изображение');
-    }
+  const handleAvatarFileChange = (file: File) => {
+    setCropAvatarFile(file);
   };
 
   const handleSaveOverviewClick = async () => {
@@ -909,19 +915,38 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
                 <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
                   {t('membersHeading')} ({guild.members.length})
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 12, lineHeight: 1.45 }}>
+                  {locale === 'en'
+                    ? 'Each member has either 1 shared role (with fixed permissions) OR custom individual permissions without a role, plus an optional personal guild status.'
+                    : 'У каждого участника либо 1 общая роль (с фиксированным набором прав), либо «Без роли» с индивидуальным набором прав — а личный статус в гильдии задаётся отдельно.'}
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   {guild.members.map((member) => {
                     const isSelf = member.id === 'me';
-                    const assigned = new Set(member.roleIds ?? [member.roleId]);
+                    const isCustomMode =
+                      typeof member.customPermissions === 'number' ||
+                      expandedCustomMemberId === member.id;
+                    const activeCustomMask =
+                      customPermDrafts[member.id] ??
+                      member.customPermissions ??
+                      ROLE_PERM.DEFAULT_MEMBER;
+                    const activeRoleId = isCustomMode
+                      ? '__custom__'
+                      : (member.roleId || defaultRoleId);
+                    const statusVal =
+                      statusDrafts[member.id] !== undefined
+                        ? statusDrafts[member.id]
+                        : (member.guildStatus ?? '');
+
                     return (
-                      <div key={member.id} className="security-block" style={{ padding: '10px 12px' }}>
+                      <div key={member.id} className="security-block" style={{ padding: '12px 14px' }}>
                         <div
                           style={{
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'space-between',
                             gap: 10,
-                            marginBottom: guild.isOwner && !isSelf ? 8 : 0,
+                            marginBottom: guild.isOwner ? 10 : 0,
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -929,14 +954,19 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
                               name={member.displayName}
                               crystalSeed={member.id}
                               avatarUrl={member.avatarUrl}
-                              size={30}
+                              size={32}
                             />
                             <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
-                                {member.displayName} {isSelf ? `(${t('you')})` : ''}
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                                <span style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                                  {member.displayName} {isSelf ? `(${t('you')})` : ''}
+                                </span>
+                                {member.guildStatus && (
+                                  <span className="member-status-pill">{member.guildStatus}</span>
+                                )}
                               </div>
                               <div style={{ fontSize: 11, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)' }}>
-                                {isSelf ? member.title : `${member.id.slice(0, 12)}…`}
+                                {isSelf ? member.title : `${member.id.slice(0, 14)}…`}
                               </div>
                             </div>
                           </div>
@@ -945,7 +975,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
                             <button
                               type="button"
                               className="btn-danger"
-                              style={{ height: 28, padding: '0 10px', fontSize: 11.5 }}
+                              style={{ height: 28, padding: '0 10px', fontSize: 11.5, flexShrink: 0 }}
                               onClick={() => onBanMember(member.id, member.displayName)}
                             >
                               <UserMinus size={12} />
@@ -954,17 +984,46 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
                           )}
                         </div>
 
+                        {/* Personal Guild Status (available for any member, separate from role/perms) */}
+                        {guild.isOwner && (
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: !isSelf ? 10 : 0 }}>
+                            <input
+                              className="field-input"
+                              style={{ height: 30, fontSize: 12, flex: 1 }}
+                              value={statusVal}
+                              onChange={(e) =>
+                                setStatusDrafts((prev) => ({ ...prev, [member.id]: e.target.value }))
+                              }
+                              placeholder={
+                                locale === 'en'
+                                  ? 'Personal guild status (e.g. Architect, Raid Lead)…'
+                                  : 'Личный статус в гильдии (например, Архитектор, Тимлид)…'
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ height: 30, padding: '0 11px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+                              onClick={() => void onSaveMemberStatus(member.id, statusVal)}
+                            >
+                              <Check size={12} />
+                              <span>{locale === 'en' ? 'Status' : 'Сохранить статус'}</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Single Role OR Custom Individual Permissions */}
                         {guild.isOwner && !isSelf && (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                            {guild.roles
-                              .filter((r) => r.id !== defaultRoleId)
-                              .map((role) => {
-                                const has = assigned.has(role.id);
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                              {guild.roles.map((role) => {
+                                const selected = activeRoleId === role.id;
+                                const isDef = role.id === defaultRoleId;
                                 return (
                                   <button
                                     key={role.id}
                                     type="button"
-                                    className={`profile-btn ${has ? 'active' : ''}`}
+                                    className={`profile-btn ${selected ? 'active' : ''}`}
                                     style={{
                                       flex: '0 0 auto',
                                       padding: '4px 10px',
@@ -972,18 +1031,102 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
                                       gap: 5,
                                     }}
                                     onClick={() => {
-                                      const next = new Set(assigned);
-                                      if (has) next.delete(role.id);
-                                      else next.add(role.id);
-                                      next.delete(defaultRoleId);
-                                      void onSetMemberRoles(member.id, Array.from(next));
+                                      setExpandedCustomMemberId((cur) =>
+                                        cur === member.id ? null : cur,
+                                      );
+                                      void onAssignMemberAccess({
+                                        memberId: member.id,
+                                        mode: 'role',
+                                        roleId: role.id,
+                                      });
                                     }}
                                   >
-                                    {has && <Check size={11} color="var(--gold-hover)" />}
-                                    <span>{role.name}</span>
+                                    {selected && <Check size={11} color="var(--gold-hover)" />}
+                                    <span>
+                                      {isDef
+                                        ? `${role.name} (${locale === 'en' ? 'base' : 'базовая'})`
+                                        : role.name}
+                                    </span>
                                   </button>
                                 );
                               })}
+
+                              <button
+                                type="button"
+                                className={`profile-btn ${isCustomMode ? 'active' : ''}`}
+                                style={{
+                                  flex: '0 0 auto',
+                                  padding: '4px 10px',
+                                  fontSize: 11.5,
+                                  gap: 5,
+                                }}
+                                onClick={() => {
+                                  setExpandedCustomMemberId(member.id);
+                                  if (customPermDrafts[member.id] === undefined) {
+                                    setCustomPermDrafts((prev) => ({
+                                      ...prev,
+                                      [member.id]: member.customPermissions ?? ROLE_PERM.DEFAULT_MEMBER,
+                                    }));
+                                  }
+                                }}
+                              >
+                                <SlidersHorizontal size={11} color="var(--gold-hover)" />
+                                <span>
+                                  {locale === 'en'
+                                    ? 'No role (custom permissions)'
+                                    : 'Без роли (личные права)'}
+                                </span>
+                              </button>
+                            </div>
+
+                            {isCustomMode && (
+                              <div className="custom-perms-box">
+                                <div className="custom-perms-grid">
+                                  {permList.map((perm) => {
+                                    const checked = Boolean(activeCustomMask & perm.bit);
+                                    return (
+                                      <label key={perm.bit} className="checkbox-row" style={{ fontSize: 12 }}>
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() =>
+                                            setCustomPermDrafts((prev) => ({
+                                              ...prev,
+                                              [member.id]:
+                                                (prev[member.id] ??
+                                                  member.customPermissions ??
+                                                  ROLE_PERM.DEFAULT_MEMBER) ^ perm.bit,
+                                            }))
+                                          }
+                                        />
+                                        <span>{perm.label}</span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
+                                  <button
+                                    type="button"
+                                    className="btn-primary"
+                                    style={{ height: 28, padding: '0 12px', fontSize: 11.5 }}
+                                    onClick={() =>
+                                      void onAssignMemberAccess({
+                                        memberId: member.id,
+                                        mode: 'custom',
+                                        customPermissions: activeCustomMask,
+                                      })
+                                    }
+                                  >
+                                    <Check size={12} />
+                                    <span>
+                                      {locale === 'en'
+                                        ? 'Apply custom permissions'
+                                        : 'Применить личные права'}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1084,6 +1227,23 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
           )}
         </div>
       </div>
+
+      {cropAvatarFile && (
+        <AvatarCropModal
+          file={cropAvatarFile}
+          title={locale === 'en' ? 'Crop Guild Avatar' : 'Обрезка аватара гильдии'}
+          onCancel={() => setCropAvatarFile(null)}
+          onConfirm={(dataUrl) => {
+            setCropAvatarFile(null);
+            setAvatarUrl(dataUrl);
+            onNotify(
+              locale === 'en'
+                ? 'Guild avatar adjusted — click Save to apply'
+                : 'Аватар обрезан — нажмите «Сохранить»',
+            );
+          }}
+        />
+      )}
     </div>
   );
 };

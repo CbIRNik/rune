@@ -1,4 +1,5 @@
 import {
+  CUSTOM_MEMBER_ROLE_ID_MIN,
   DEFAULT_PRIVACY_SETTINGS,
   DEFAULT_WIPE_POLICY,
   ChatMessage,
@@ -13,7 +14,7 @@ import {
   ReceiptStatus,
   VaultSyncMode,
 } from '../types/rune';
-import { decodeBioWithAvatar } from '../utils/profileMeta';
+import { decodeBioWithAvatar, decodeGuildMeta } from '../utils/profileMeta';
 import { decodeRichMessage } from '../utils/richMessage';
 import {
   fromWirePrivacy,
@@ -301,9 +302,19 @@ export function hydrateWorkspaceSnapshot(
 
   // Guilds from GuildSnapshot[]
   const guilds: Guild[] = snap.guilds.map((g: GuildSnapshotWire) => {
-    const roles = g.roles
-      .slice()
-      .sort((a, b) => b.permissions - a.permissions)
+    const parsedGuildMeta = decodeGuildMeta(g.description ?? '');
+    const forumSet = new Set(parsedGuildMeta.forumChannelIds);
+
+    const allWireRoles = g.roles.slice().sort((a, b) => b.permissions - a.permissions);
+    const customRoleById = new Map<number, number>();
+    const roles = allWireRoles
+      .filter((r) => {
+        if (r.id >= CUSTOM_MEMBER_ROLE_ID_MIN || r.name.startsWith('__custom:')) {
+          customRoleById.set(r.id, r.permissions);
+          return false;
+        }
+        return true;
+      })
       .map((r) => ({
         id: String(r.id),
         name: r.name,
@@ -316,18 +327,28 @@ export function hydrateWorkspaceSnapshot(
       const card = userProfileMap.get(m.rune_id);
       const contact = contactById.get(m.rune_id);
       const parsedBio = isMe ? selfBioParsed : decodeBioWithAvatar(card?.bio ?? '');
-      const roleIds = m.role_ids.map((r) => String(r));
-      const roleId = roleIds[0] ?? String(g.default_role_id);
+      const customRid = m.role_ids.find((rid) => customRoleById.has(rid));
+      const sharedRoleIds = m.role_ids
+        .filter((rid) => !customRoleById.has(rid))
+        .map((r) => String(r));
+      const roleId = customRid
+        ? ''
+        : (sharedRoleIds[0] ?? String(g.default_role_id));
+      const guildStatus = parsedGuildMeta.memberStatuses[m.rune_id];
       return {
         id: isMe ? 'me' : m.rune_id,
         displayName: isMe
           ? snap.display_name
           : card?.display_name || contact?.displayName || `${m.rune_id.slice(0, 8)}…`,
-        title: m.rune_id === g.owner_pubkey ? (locale === 'en' ? 'Keeper' : 'Хранитель') : 'Rune',
+        title:
+          guildStatus ||
+          (m.rune_id === g.owner_pubkey ? (locale === 'en' ? 'Keeper' : 'Хранитель') : 'Rune'),
+        guildStatus,
         bio: parsedBio.text,
         avatarUrl: parsedBio.avatarUrl ?? contact?.avatarUrl,
         roleId,
-        roleIds,
+        roleIds: customRid ? [String(customRid)] : sharedRoleIds,
+        customPermissions: customRid !== undefined ? customRoleById.get(customRid) : undefined,
         status: 'online' as const,
         devices: isMe
           ? [selfDevice]
@@ -343,24 +364,38 @@ export function hydrateWorkspaceSnapshot(
       };
     });
 
-    const channels = g.channels.map((ch) => ({
-      id: ch.id,
-      name: ch.name,
-      kind: ch.kind === 'Voice' ? ('voice' as const) : ('text' as const),
-      category: ch.kind === 'Voice' ? 'Голосовые' : 'Текстовые',
-      topic: g.name,
-      privacyType: ch.kind === 'Text' ? ('common' as const) : undefined,
-      isPrivate: Boolean(ch.allowed_roles && ch.allowed_roles.length > 0),
-      voicePeers: ch.kind === 'Voice' ? [] : undefined,
-    }));
-
-    const parsedGuildDesc = decodeBioWithAvatar(g.description ?? '');
+    const channels = g.channels.map((ch) => {
+      const kind =
+        ch.kind === 'Voice'
+          ? ('voice' as const)
+          : forumSet.has(ch.id)
+            ? ('forum' as const)
+            : ('text' as const);
+      return {
+        id: ch.id,
+        name: ch.name,
+        kind,
+        category:
+          kind === 'voice'
+            ? 'Голосовые'
+            : kind === 'forum'
+              ? 'Форумы'
+              : 'Текстовые',
+        topic: g.name,
+        privacyType: kind !== 'voice' ? ('common' as const) : undefined,
+        isPrivate: Boolean(ch.allowed_roles && ch.allowed_roles.length > 0),
+        allowedRoleIds: ch.allowed_roles ? ch.allowed_roles.map((r) => String(r)) : undefined,
+        voicePeers: kind === 'voice' ? [] : undefined,
+      };
+    });
 
     return {
       id: g.guild_id,
       name: g.name,
-      description: parsedGuildDesc.text,
-      avatarUrl: parsedGuildDesc.avatarUrl,
+      description: parsedGuildMeta.text,
+      avatarUrl: parsedGuildMeta.avatarUrl,
+      memberStatuses: parsedGuildMeta.memberStatuses,
+      forumChannelIds: parsedGuildMeta.forumChannelIds,
       defaultRoleId: String(g.default_role_id),
       localAlias: g.local_alias ?? undefined,
       pinned: g.pinned,
@@ -496,6 +531,8 @@ export function hydrateMessages(
         receiptStatus,
         expiresAtMs: typeof m.expires_at === 'number' && m.expires_at > 0 ? m.expires_at * 1000 : undefined,
         whisperTo: rich.whisperTo,
+        callEvent: rich.callEvent,
+        forumPost: rich.forumPost,
         replyTo: rich.replyTo,
         forwardedFrom: rich.forwardedFrom,
         voiceNote: rich.voiceNote,

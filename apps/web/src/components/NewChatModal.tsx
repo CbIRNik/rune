@@ -8,6 +8,7 @@ import { AvatarMark } from './RuneEmblem';
 interface NewChatModalProps {
   contacts: Contact[];
   nodes: NodeDescriptor[];
+  privacyModesEnabled?: boolean;
   existingDmCountByPeer?: Record<string, number>;
   initialPeerId?: string;
   onClose: () => void;
@@ -25,6 +26,7 @@ const LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 'super_secret'];
 export const NewChatModal: React.FC<NewChatModalProps> = ({
   contacts,
   nodes,
+  privacyModesEnabled = true,
   existingDmCountByPeer,
   initialPeerId,
   onClose,
@@ -65,11 +67,12 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
   const handleCreate = () => {
     if (!selectedContact) return;
+    const effectiveType: PrivacyLevel = privacyModesEnabled ? chatType : 'common';
     onCreateChat(
       selectedContact,
-      chatType,
-      chatTitle.trim() || suggestedTitle,
-      chatType === 'common' ? selectedNodeId || undefined : undefined,
+      effectiveType,
+      privacyModesEnabled ? chatTitle.trim() || suggestedTitle : undefined,
+      effectiveType === 'common' ? selectedNodeId || undefined : undefined,
     );
     onClose();
   };
@@ -195,70 +198,74 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
           )}
         </div>
 
-        <div style={{ marginTop: 14 }}>
-          <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
-            {t('chatBranchLabel')}
-          </div>
-          <input
-            className="field-input"
-            style={{ height: 34, fontSize: 13 }}
-            value={chatTitle}
-            onChange={(e) => setChatTitle(e.target.value)}
-            placeholder={suggestedTitle}
-          />
-        </div>
+        {privacyModesEnabled && (
+          <>
+            <div style={{ marginTop: 14 }}>
+              <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
+                {t('chatBranchLabel')}
+              </div>
+              <input
+                className="field-input"
+                style={{ height: 34, fontSize: 13 }}
+                value={chatTitle}
+                onChange={(e) => setChatTitle(e.target.value)}
+                placeholder={suggestedTitle}
+              />
+            </div>
 
-        <div className="nav-section-title" style={{ paddingLeft: 2, marginTop: 14, marginBottom: 8 }}>
-          {t('chatPrivacyHeading')}
-        </div>
+            <div className="nav-section-title" style={{ paddingLeft: 2, marginTop: 14, marginBottom: 8 }}>
+              {t('chatPrivacyHeading')}
+            </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-          {LEVELS.map((level) => {
-            const meta = privacyMeta[level];
-            const selected = chatType === level;
-            const disabledOfflineSuper =
-              level === 'super_secret' && selectedContact?.status === 'offline';
-            return (
-              <button
-                type="button"
-                key={level}
-                className="selectable-row"
-                onClick={() => setChatType(level)}
-                style={{
-                  padding: '9px 12px',
-                  borderColor: selected ? meta.colorVar : 'var(--border)',
-                  background: selected ? 'var(--bg-active)' : 'var(--bg-canvas)',
-                  opacity: disabledOfflineSuper ? 0.65 : 1,
-                }}
-              >
-                <span
-                  style={{
-                    width: 28,
-                    height: 28,
-                    borderRadius: '9999px',
-                    border: `1px solid ${meta.colorVar}`,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                  }}
-                >
-                  <PrivacyIcon level={level} size={13} />
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                    {meta.title}
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
-                    {disabledOfflineSuper ? t('offlineSuperDesc') : meta.shortDesc}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+              {LEVELS.map((level) => {
+                const meta = privacyMeta[level];
+                const selected = chatType === level;
+                const disabledOfflineSuper =
+                  level === 'super_secret' && selectedContact?.status === 'offline';
+                return (
+                  <button
+                    type="button"
+                    key={level}
+                    className="selectable-row"
+                    onClick={() => setChatType(level)}
+                    style={{
+                      padding: '9px 12px',
+                      borderColor: selected ? meta.colorVar : 'var(--border)',
+                      background: selected ? 'var(--bg-active)' : 'var(--bg-canvas)',
+                      opacity: disabledOfflineSuper ? 0.65 : 1,
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 28,
+                        height: 28,
+                        borderRadius: '9999px',
+                        border: `1px solid ${meta.colorVar}`,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <PrivacyIcon level={level} size={13} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                        {meta.title}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
+                        {disabledOfflineSuper ? t('offlineSuperDesc') : meta.shortDesc}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
 
-        {chatType === 'common' && nodes.length > 0 && (
+        {(chatType === 'common' || !privacyModesEnabled) && nodes.length > 0 && (
           <div style={{ marginTop: 12 }}>
             <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
               {locale === 'en' ? 'Delivery & History Node' : 'Нода доставки и истории ЛС'}

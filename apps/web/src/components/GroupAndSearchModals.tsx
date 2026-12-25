@@ -25,6 +25,7 @@ import { AvatarMark } from './RuneEmblem';
 interface CreateGroupModalProps {
   contacts: Contact[];
   nodes: NodeDescriptor[];
+  privacyModesEnabled?: boolean;
   initialMemberIds?: string[];
   onClose: () => void;
   onCreateGroup: (
@@ -44,6 +45,7 @@ const GROUP_LEVELS: Array<Exclude<PrivacyLevel, 'super_secret'>> = [
 export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   contacts,
   nodes,
+  privacyModesEnabled = true,
   initialMemberIds,
   onClose,
   onCreateGroup,
@@ -70,11 +72,12 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
     e.preventDefault();
     const chosen = available.filter((c) => selectedIds.includes(c.id));
     if (!name.trim() || chosen.length === 0) return;
+    const effectiveType = privacyModesEnabled ? chatType : 'common';
     onCreateGroup(
       name.trim(),
       chosen,
-      chatType,
-      chatType === 'common' ? selectedNodeId || undefined : undefined,
+      effectiveType,
+      effectiveType === 'common' ? selectedNodeId || undefined : undefined,
     );
     onClose();
   };
@@ -139,42 +142,44 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
             </div>
           </div>
 
-          <div>
-            <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 7 }}>
-              {t('groupPrivacyLabel')}
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-              {GROUP_LEVELS.map((lvl) => {
-                const meta = privacyMeta[lvl];
-                const active = chatType === lvl;
-                return (
-                  <button
-                    type="button"
-                    key={lvl}
-                    className="selectable-row"
-                    style={{
-                      padding: '8px 11px',
-                      borderColor: active ? meta.colorVar : 'var(--border)',
-                      background: active ? 'var(--bg-active)' : 'var(--bg-canvas)',
-                    }}
-                    onClick={() => setChatType(lvl)}
-                  >
-                    <PrivacyIcon level={lvl} size={13.5} />
-                    <div>
-                      <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
-                        {meta.title}
+          {privacyModesEnabled && (
+            <div>
+              <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 7 }}>
+                {t('groupPrivacyLabel')}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                {GROUP_LEVELS.map((lvl) => {
+                  const meta = privacyMeta[lvl];
+                  const active = chatType === lvl;
+                  return (
+                    <button
+                      type="button"
+                      key={lvl}
+                      className="selectable-row"
+                      style={{
+                        padding: '8px 11px',
+                        borderColor: active ? meta.colorVar : 'var(--border)',
+                        background: active ? 'var(--bg-active)' : 'var(--bg-canvas)',
+                      }}
+                      onClick={() => setChatType(lvl)}
+                    >
+                      <PrivacyIcon level={lvl} size={13.5} />
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
+                          {meta.title}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {meta.shortDesc}
+                        </div>
                       </div>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {meta.shortDesc}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
+          )}
 
-          {chatType === 'common' && nodes.length > 0 && (
+          {(chatType === 'common' || !privacyModesEnabled) && nodes.length > 0 && (
             <div>
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
                 {locale === 'en' ? 'Group Storage Node' : 'Нода хранения группы'}

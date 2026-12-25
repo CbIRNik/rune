@@ -5,7 +5,104 @@
  */
 
 const AVATAR_SENTINEL = '\u2063RUNE_AV\u2063';
+const GUILD_META_SENTINEL = '\u2063RUNE_GM\u2063';
 const NOTIF_STORAGE_KEY = 'rune.notifications.v1';
+const PRIVACY_MODES_STORAGE_KEY = 'rune.privacy_modes_enabled.v1';
+
+export function loadPrivacyModesEnabled(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = window.localStorage.getItem(PRIVACY_MODES_STORAGE_KEY);
+    if (raw === null) return true;
+    return raw !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function savePrivacyModesEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PRIVACY_MODES_STORAGE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage quota issues.
+  }
+}
+
+export interface GuildExtendedMeta {
+  text: string;
+  avatarUrl?: string;
+  memberStatuses: Record<string, string>;
+  forumChannelIds: string[];
+}
+
+export function decodeGuildMeta(raw: string | null | undefined): GuildExtendedMeta {
+  if (!raw) {
+    return { text: '', memberStatuses: {}, forumChannelIds: [] };
+  }
+  const gmIdx = raw.indexOf(GUILD_META_SENTINEL);
+  if (gmIdx >= 0) {
+    const text = raw.slice(0, gmIdx).trimEnd();
+    try {
+      const parsed = JSON.parse(raw.slice(gmIdx + GUILD_META_SENTINEL.length)) as {
+        av?: unknown;
+        ms?: Record<string, unknown>;
+        fc?: unknown[];
+      };
+      const avatarUrl =
+        typeof parsed.av === 'string' && parsed.av.startsWith('data:image/')
+          ? parsed.av
+          : undefined;
+      const memberStatuses: Record<string, string> = {};
+      if (parsed.ms && typeof parsed.ms === 'object') {
+        for (const [k, v] of Object.entries(parsed.ms)) {
+          if (typeof v === 'string' && v.trim()) memberStatuses[k] = v.trim();
+        }
+      }
+      const forumChannelIds = Array.isArray(parsed.fc)
+        ? parsed.fc.filter((id): id is string => typeof id === 'string' && id.length > 0)
+        : [];
+      return { text, avatarUrl, memberStatuses, forumChannelIds };
+    } catch {
+      return { text, memberStatuses: {}, forumChannelIds: [] };
+    }
+  }
+  // Backwards-compatible decode of older `RUNE_AV` guild descriptions
+  const legacy = decodeBioWithAvatar(raw);
+  return {
+    text: legacy.text,
+    avatarUrl: legacy.avatarUrl,
+    memberStatuses: {},
+    forumChannelIds: [],
+  };
+}
+
+export function encodeGuildMeta(meta: GuildExtendedMeta): string {
+  const cleanText = meta.text
+    .split(GUILD_META_SENTINEL)[0]
+    .split(AVATAR_SENTINEL)[0]
+    .trimEnd();
+  const payload: Record<string, unknown> = {};
+  if (meta.avatarUrl && meta.avatarUrl.startsWith('data:image/')) {
+    payload.av = meta.avatarUrl;
+  }
+  const cleanedStatuses: Record<string, string> = {};
+  for (const [k, v] of Object.entries(meta.memberStatuses ?? {})) {
+    const trimmed = v.trim();
+    if (trimmed) cleanedStatuses[k] = trimmed;
+  }
+  if (Object.keys(cleanedStatuses).length > 0) {
+    payload.ms = cleanedStatuses;
+  }
+  const uniqueForums = Array.from(new Set((meta.forumChannelIds ?? []).filter(Boolean)));
+  if (uniqueForums.length > 0) {
+    payload.fc = uniqueForums;
+  }
+  if (Object.keys(payload).length === 0) {
+    return cleanText;
+  }
+  return `${cleanText}${GUILD_META_SENTINEL}${JSON.stringify(payload)}`;
+}
 
 export interface NotificationSettings {
   enabled: boolean;

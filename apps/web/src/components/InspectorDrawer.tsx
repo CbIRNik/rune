@@ -217,7 +217,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
         <div className="members-scroll">
           {guild.roles.map((role) => {
-            const membersInRole = guild.members.filter((m) => m.roleId === role.id);
+            const membersInRole = guild.members.filter(
+              (m) => typeof m.customPermissions !== 'number' && m.roleId === role.id,
+            );
             if (membersInRole.length === 0) return null;
 
             return (
@@ -245,7 +247,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         avatarUrl={member.avatarUrl}
                         size={26}
                       />
-                      <span className="member-name">{member.displayName}</span>
+                      <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
+                        <div className="member-name">{member.displayName}</div>
+                        {member.guildStatus && (
+                          <div className="member-guild-status-sub">{member.guildStatus}</div>
+                        )}
+                      </div>
                       {isSelf && <span className="member-you-tag">{t('you')}</span>}
                     </button>
                   );
@@ -253,6 +260,49 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               </div>
             );
           })}
+
+          {(() => {
+            const customMembers = guild.members.filter(
+              (m) => typeof m.customPermissions === 'number' || !guild.roles.some((r) => r.id === m.roleId),
+            );
+            if (customMembers.length === 0) return null;
+            return (
+              <div className="member-group" key="__custom_members__">
+                <div className="nav-section-title">Индивидуальные права</div>
+                {customMembers.map((member) => {
+                  const isSelf = member.id === 'me';
+                  return (
+                    <button
+                      type="button"
+                      className={`member-row ${member.status === 'offline' ? 'offline' : ''}`}
+                      key={member.id}
+                      onClick={() => onSelectMember(member)}
+                      title={`${t('profileCardTitlePrefix')} ${member.displayName}`}
+                    >
+                      {isSelf ? (
+                        <span style={{ width: 7, flexShrink: 0 }} />
+                      ) : (
+                        <span className={`inline-status-dot ${member.status}`} />
+                      )}
+                      <AvatarMark
+                        name={member.displayName}
+                        crystalSeed={isSelf ? selfRuneId : member.id}
+                        avatarUrl={member.avatarUrl}
+                        size={26}
+                      />
+                      <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
+                        <div className="member-name">{member.displayName}</div>
+                        {member.guildStatus && (
+                          <div className="member-guild-status-sub">{member.guildStatus}</div>
+                        )}
+                      </div>
+                      {isSelf && <span className="member-you-tag">{t('you')}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
         </div>
       </div>
     </aside>

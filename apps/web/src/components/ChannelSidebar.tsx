@@ -10,7 +10,9 @@ import {
   Headphones,
   Lock,
   LogOut,
+  MessageCircle,
   MessageSquare,
+  MessagesSquare,
   Mic,
   MicOff,
   MonitorUp,
@@ -38,6 +40,7 @@ import {
   DirectChat,
   GroupChat,
   Guild,
+  GuildChannel,
   LocalProfile,
   ScreenStreamConfig,
   StreamQualityPreset,
@@ -57,6 +60,7 @@ interface ChannelSidebarProps {
   groups: GroupChat[];
   activeGroupId: string | null;
   currentUser: LocalProfile;
+  privacyModesEnabled: boolean;
   joinedVoiceChannelId: string | null;
   activeVoiceLabel?: string;
   micMuted: boolean;
@@ -72,11 +76,15 @@ interface ChannelSidebarProps {
   onTransferVoiceToThisDevice: () => void;
   onSelectChannel: (channelId: string) => void;
   onToggleVoiceChannel: (channelId: string) => void;
+  onOpenVoiceChannelChat: (channelId: string) => void;
+  onInviteToChannel: (channel: GuildChannel) => void;
+  onOpenChannelSettings: (channel: GuildChannel) => void;
   onOpenVoiceRoom: () => void;
   onLeaveVoice: () => void;
   onToggleMic: () => void;
   onToggleDeafen: () => void;
   onSelectDm: (dmId: string) => void;
+  onOpenFlatFriendDm: (contact: Contact) => void;
   onRenameDmChat: (chat: DirectChat) => void;
   onDeleteDmChat: (chat: DirectChat) => void;
   onInspectFriend: (contact: Contact) => void;
@@ -106,6 +114,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   groups,
   activeGroupId,
   currentUser,
+  privacyModesEnabled,
   joinedVoiceChannelId,
   activeVoiceLabel,
   micMuted,
@@ -121,11 +130,15 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onTransferVoiceToThisDevice,
   onSelectChannel,
   onToggleVoiceChannel,
+  onOpenVoiceChannelChat,
+  onInviteToChannel,
+  onOpenChannelSettings,
   onOpenVoiceRoom,
   onLeaveVoice,
   onToggleMic,
   onToggleDeafen,
   onSelectDm,
+  onOpenFlatFriendDm,
   onRenameDmChat,
   onDeleteDmChat,
   onInspectFriend,
@@ -150,6 +163,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   const [volumePeerId, setVolumePeerId] = useState<string | null>(null);
   const [friendMenuId, setFriendMenuId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
   const [expandedPeers, setExpandedPeers] = useState<Record<string, boolean>>({
     tormund: true,
     freya: true,
@@ -173,12 +187,14 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
 
   const groupedChannels = useMemo(() => {
     const textChs = (guild?.channels ?? []).filter((c) => c.kind === 'text');
+    const forumChs = (guild?.channels ?? []).filter((c) => c.kind === 'forum');
     const voiceChs = (guild?.channels ?? []).filter((c) => c.kind === 'voice');
     return [
-      ['Текстовые', textChs] as const,
-      ['Голосовые', voiceChs] as const,
+      { key: 'text' as ChannelKind, label: locale === 'en' ? 'Text Channels' : 'Текстовые каналы', channels: textChs },
+      { key: 'forum' as ChannelKind, label: locale === 'en' ? 'Forums' : 'Форумы', channels: forumChs },
+      { key: 'voice' as ChannelKind, label: locale === 'en' ? 'Voice Channels' : 'Голосовые каналы', channels: voiceChs },
     ];
-  }, [guild]);
+  }, [guild, locale]);
 
   const visibleFriendsWithChats = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -245,19 +261,24 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           </div>
 
           <div className="sidebar-scroll" key={`guild-${guild.id}`}>
-            {groupedChannels.map(([category, channels]) => {
-              const sectionKind: ChannelKind =
-                channels[0]?.kind === 'voice' || category.toLowerCase().includes('голос')
-                  ? 'voice'
-                  : 'text';
-              const localizedCat = sectionKind === 'voice' ? t('catVoice') : t('catText');
+            {groupedChannels.map(({ key: sectionKind, label: localizedCat, channels }) => {
+              const isCollapsed = Boolean(collapsedCats[sectionKind]);
 
               return (
-                <div className="nav-section" key={category}>
+                <div className="nav-section" key={sectionKind}>
                   <div className="nav-section-head">
-                    <span className="nav-section-title" style={{ paddingBottom: 0 }}>
-                      {localizedCat}
-                    </span>
+                    <button
+                      type="button"
+                      className="nav-section-collapse-btn"
+                      onClick={() =>
+                        setCollapsedCats((prev) => ({ ...prev, [sectionKind]: !prev[sectionKind] }))
+                      }
+                    >
+                      <span className="nav-section-title" style={{ padding: 0 }}>
+                        {localizedCat}
+                      </span>
+                      {isCollapsed ? <ChevronRight size={12.5} /> : <ChevronDown size={12.5} />}
+                    </button>
                     <button
                       type="button"
                       className="nav-section-add prominent"
@@ -265,173 +286,263 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                       title={
                         sectionKind === 'voice'
                           ? t('createVoiceChannelTitle')
-                          : t('createTextChannelTitle')
+                          : sectionKind === 'forum'
+                            ? locale === 'en'
+                              ? 'Create forum channel'
+                              : 'Создать форум'
+                            : t('createTextChannelTitle')
                       }
                     >
                       <Plus size={15} strokeWidth={2.2} />
                     </button>
                   </div>
 
-                  {channels.map((ch) => {
-                    if (ch.kind === 'text') {
-                      const isActive = activeChannelId === ch.id;
-                      const chPrivacy = ch.privacyType ?? 'common';
-                      const chColor = privacyMeta[chPrivacy].colorVar;
-                      return (
-                        <button
-                          type="button"
-                          key={ch.id}
-                          className={`nav-row ${isActive ? 'active' : ''}`}
-                          onClick={() => onSelectChannel(ch.id)}
-                        >
-                          {isActive && (
-                            <span
-                              className="nav-row-accent"
-                              style={{
-                                backgroundColor:
-                                  chPrivacy === 'common' ? 'var(--gold)' : chColor,
-                              }}
-                            />
-                          )}
-                          <span className="nav-row-icon" style={{ color: chColor }}>
-                            <Hash size={14} strokeWidth={1.9} />
-                          </span>
-                          <span className="nav-row-label">{ch.name}</span>
-                          {ch.isPrivate && <Lock size={11.5} color="var(--text-faint)" />}
-                          {ch.unreadCount && ch.unreadCount > 0 ? (
-                            <span className="nav-unread">{ch.unreadCount}</span>
-                          ) : null}
-                        </button>
-                      );
-                    }
-
-                    const isJoined = joinedVoiceChannelId === ch.id;
-                    const peersInVoice = [
-                      ...(ch.voicePeers ?? []),
-                      ...(isJoined && !(ch.voicePeers ?? []).includes('me') ? ['me'] : []),
-                    ];
-
-                    return (
-                      <div key={ch.id}>
-                        <button
-                          type="button"
-                          className={`nav-row ${isJoined ? 'active' : ''}`}
-                          onClick={() => onToggleVoiceChannel(ch.id)}
-                        >
-                          {isJoined && (
-                            <span
-                              className="nav-row-accent"
-                              style={{ backgroundColor: 'var(--gold)' }}
-                            />
-                          )}
-                          <span
-                            className="nav-row-icon"
-                            style={{ color: isJoined ? 'var(--gold)' : 'var(--text-muted)' }}
+                  {!isCollapsed &&
+                    channels.map((ch) => {
+                      if (ch.kind === 'text' || ch.kind === 'forum') {
+                        const isActive = activeChannelId === ch.id;
+                        const chPrivacy = privacyModesEnabled ? (ch.privacyType ?? 'common') : 'common';
+                        const chColor =
+                          chPrivacy === 'common'
+                            ? isActive
+                              ? 'var(--text-strong)'
+                              : 'var(--text-muted)'
+                            : privacyMeta[chPrivacy].colorVar;
+                        return (
+                          <div
+                            key={ch.id}
+                            className={`channel-row-shell ${isActive ? 'active' : ''}`}
                           >
-                            <Volume2 size={14} />
-                          </span>
-                          <span className="nav-row-label">{ch.name}</span>
-                          {peersInVoice.length > 0 && (
-                            <span className="nav-unread" style={{ color: 'var(--text-muted)' }}>
-                              {peersInVoice.length}
-                            </span>
-                          )}
-                        </button>
+                            <button
+                              type="button"
+                              className={`nav-row channel-row-main ${isActive ? 'active' : ''}`}
+                              onClick={() => onSelectChannel(ch.id)}
+                            >
+                              {isActive && (
+                                <span
+                                  className="nav-row-accent"
+                                  style={{
+                                    backgroundColor:
+                                      chPrivacy === 'common' ? 'var(--gold)' : chColor,
+                                  }}
+                                />
+                              )}
+                              <span className="nav-row-icon" style={{ color: chColor }}>
+                                {ch.kind === 'forum' ? (
+                                  <MessagesSquare size={14.5} strokeWidth={1.85} />
+                                ) : (
+                                  <Hash size={14.5} strokeWidth={1.9} />
+                                )}
+                              </span>
+                              <span className="nav-row-label">{ch.name}</span>
+                              {ch.isPrivate && <Lock size={11.5} color="var(--text-faint)" />}
+                              {ch.unreadCount && ch.unreadCount > 0 ? (
+                                <span className="nav-unread">{ch.unreadCount}</span>
+                              ) : null}
+                            </button>
 
-                        {peersInVoice.length > 0 && (
-                          <div className="voice-members">
-                            {peersInVoice.map((memberId) => {
-                              const member = memberMap.get(memberId);
-                              if (!member) return null;
-                              const isSelf = memberId === 'me';
-                              const isMemberMuted = member.muted || (isSelf && effectiveMicMuted);
-                              const isSpeaking = !isMemberMuted && (member.speaking || isSelf);
-                              const vol = peerVolumes[memberId] ?? 100;
-                              const showVol = !isSelf && volumePeerId === memberId;
-
-                              return (
-                                <div key={memberId} style={{ position: 'relative' }}>
-                                  <div
-                                    className="voice-member-row"
-                                    style={{ cursor: isSelf ? 'default' : 'pointer' }}
-                                    onClick={() => {
-                                      if (!isSelf) {
-                                        setVolumePeerId((curr) =>
-                                          curr === memberId ? null : memberId,
-                                        );
-                                      }
-                                    }}
-                                    title={
-                                      isSelf
-                                        ? t('inVoiceSelfTitle')
-                                        : `${t('adjustVolumeTitle')} (${vol}%)`
-                                    }
-                                  >
-                                    <div className={isSpeaking ? 'voice-speaking-wrap' : undefined}>
-                                      <AvatarMark
-                                        name={member.displayName}
-                                        crystalSeed={isSelf ? currentUser.runeId : member.id}
-                                        avatarUrl={isSelf ? currentUser.avatarUrl : member.avatarUrl}
-                                        size={21}
-                                        ringColor={isSpeaking ? 'var(--gold)' : undefined}
-                                      />
-                                    </div>
-                                    <span
-                                      style={{
-                                        flex: 1,
-                                        color: isSpeaking ? 'var(--text-strong)' : undefined,
-                                        overflow: 'hidden',
-                                        textOverflow: 'ellipsis',
-                                        whiteSpace: 'nowrap',
-                                      }}
-                                    >
-                                      {member.displayName}
-                                    </span>
-                                    {!isSelf && vol !== 100 && (
-                                      <span className="vol-tiny-tag">{vol}%</span>
-                                    )}
-                                    {isSelf && screenSharing && (
-                                      <MonitorUp size={11.5} color="var(--gold-hover)" />
-                                    )}
-                                    {isSelf && deafened ? (
-                                      <HeadphoneOff size={12} color="var(--status-dnd)" />
-                                    ) : isMemberMuted ? (
-                                      <MicOff size={12} color="var(--text-muted)" />
-                                    ) : null}
-                                  </div>
-
-                                  {showVol && (
-                                    <div
-                                      className="peer-volume-inline"
-                                      onClick={(e) => e.stopPropagation()}
-                                    >
-                                      <div className="peer-volume-head">
-                                        <span>{t('volumeLabel')}</span>
-                                        <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--gold-hover)' }}>
-                                          {vol}%
-                                        </span>
-                                      </div>
-                                      <input
-                                        type="range"
-                                        min={0}
-                                        max={200}
-                                        step={5}
-                                        value={vol}
-                                        onChange={(e) =>
-                                          onSetPeerVolume(memberId, Number(e.target.value))
-                                        }
-                                        className="rune-slider"
-                                      />
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })}
+                            <div className="channel-row-actions">
+                              <button
+                                type="button"
+                                className="channel-action-icon"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onInviteToChannel(ch);
+                                }}
+                                title={locale === 'en' ? 'Invite to channel' : 'Пригласить в канал'}
+                              >
+                                <UserPlus size={13.5} />
+                              </button>
+                              <button
+                                type="button"
+                                className="channel-action-icon"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenChannelSettings(ch);
+                                }}
+                                title={locale === 'en' ? 'Channel settings' : 'Настройки канала'}
+                              >
+                                <Settings size={13.5} />
+                              </button>
+                            </div>
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                        );
+                      }
+
+                      const isJoined = joinedVoiceChannelId === ch.id;
+                      const isViewingChat = activeChannelId === ch.id;
+                      const peersInVoice = [
+                        ...(ch.voicePeers ?? []),
+                        ...(isJoined && !(ch.voicePeers ?? []).includes('me') ? ['me'] : []),
+                      ];
+
+                      return (
+                        <div key={ch.id}>
+                          <div
+                            className={`channel-row-shell ${isJoined || isViewingChat ? 'active' : ''}`}
+                          >
+                            <button
+                              type="button"
+                              className={`nav-row channel-row-main ${isJoined || isViewingChat ? 'active' : ''}`}
+                              onClick={() => onToggleVoiceChannel(ch.id)}
+                            >
+                              {isJoined && (
+                                <span
+                                  className="nav-row-accent"
+                                  style={{ backgroundColor: 'var(--gold)' }}
+                                />
+                              )}
+                              <span
+                                className="nav-row-icon"
+                                style={{
+                                  color: isJoined
+                                    ? 'var(--gold)'
+                                    : isViewingChat
+                                      ? 'var(--text-strong)'
+                                      : 'var(--text-muted)',
+                                }}
+                              >
+                                <Volume2 size={15} />
+                              </span>
+                              <span className="nav-row-label">{ch.name}</span>
+                              {peersInVoice.length > 0 && (
+                                <span className="nav-unread" style={{ color: 'var(--text-muted)' }}>
+                                  {peersInVoice.length}
+                                </span>
+                              )}
+                            </button>
+
+                            <div className="channel-row-actions">
+                              <button
+                                type="button"
+                                className="channel-action-icon"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenVoiceChannelChat(ch.id);
+                                }}
+                                title={locale === 'en' ? 'Open channel chat' : 'Открыть чат канала'}
+                              >
+                                <MessageCircle size={13.5} />
+                              </button>
+                              <button
+                                type="button"
+                                className="channel-action-icon"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onInviteToChannel(ch);
+                                }}
+                                title={locale === 'en' ? 'Invite to voice channel' : 'Пригласить в канал'}
+                              >
+                                <UserPlus size={13.5} />
+                              </button>
+                              <button
+                                type="button"
+                                className="channel-action-icon"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenChannelSettings(ch);
+                                }}
+                                title={locale === 'en' ? 'Channel settings' : 'Настройки канала'}
+                              >
+                                <Settings size={13.5} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {peersInVoice.length > 0 && (
+                            <div className="voice-members">
+                              {peersInVoice.map((memberId) => {
+                                const member = memberMap.get(memberId);
+                                if (!member) return null;
+                                const isSelf = memberId === 'me';
+                                const isMemberMuted = member.muted || (isSelf && effectiveMicMuted);
+                                const isSpeaking = !isMemberMuted && (member.speaking || isSelf);
+                                const vol = peerVolumes[memberId] ?? 100;
+                                const showVol = !isSelf && volumePeerId === memberId;
+
+                                return (
+                                  <div key={memberId} style={{ position: 'relative' }}>
+                                    <div
+                                      className="voice-member-row"
+                                      style={{ cursor: isSelf ? 'default' : 'pointer' }}
+                                      onClick={() => {
+                                        if (!isSelf) {
+                                          setVolumePeerId((curr) =>
+                                            curr === memberId ? null : memberId,
+                                          );
+                                        }
+                                      }}
+                                      title={
+                                        isSelf
+                                          ? t('inVoiceSelfTitle')
+                                          : `${t('adjustVolumeTitle')} (${vol}%)`
+                                      }
+                                    >
+                                      <div className={isSpeaking ? 'voice-speaking-wrap' : undefined}>
+                                        <AvatarMark
+                                          name={member.displayName}
+                                          crystalSeed={isSelf ? currentUser.runeId : member.id}
+                                          avatarUrl={isSelf ? currentUser.avatarUrl : member.avatarUrl}
+                                          size={21}
+                                          ringColor={isSpeaking ? 'var(--gold)' : undefined}
+                                        />
+                                      </div>
+                                      <span
+                                        style={{
+                                          flex: 1,
+                                          color: isSpeaking ? 'var(--text-strong)' : undefined,
+                                          overflow: 'hidden',
+                                          textOverflow: 'ellipsis',
+                                          whiteSpace: 'nowrap',
+                                        }}
+                                      >
+                                        {member.displayName}
+                                      </span>
+                                      {!isSelf && vol !== 100 && (
+                                        <span className="vol-tiny-tag">{vol}%</span>
+                                      )}
+                                      {isSelf && screenSharing && (
+                                        <MonitorUp size={11.5} color="var(--gold-hover)" />
+                                      )}
+                                      {isSelf && deafened ? (
+                                        <HeadphoneOff size={12} color="var(--status-dnd)" />
+                                      ) : isMemberMuted ? (
+                                        <MicOff size={12} color="var(--text-muted)" />
+                                      ) : null}
+                                    </div>
+
+                                    {showVol && (
+                                      <div
+                                        className="peer-volume-inline"
+                                        onClick={(e) => e.stopPropagation()}
+                                      >
+                                        <div className="peer-volume-head">
+                                          <span>{t('volumeLabel')}</span>
+                                          <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--gold-hover)' }}>
+                                            {vol}%
+                                          </span>
+                                        </div>
+                                        <input
+                                          type="range"
+                                          min={0}
+                                          max={200}
+                                          step={5}
+                                          value={vol}
+                                          onChange={(e) =>
+                                            onSetPeerVolume(memberId, Number(e.target.value))
+                                          }
+                                          className="rune-slider"
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
               );
             })}
@@ -526,20 +637,26 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
 
                 {visibleGroups.map((grp) => {
                   const isActive = mode === 'group' && activeGroupId === grp.id;
-                  const color = privacyMeta[grp.chatType].colorVar;
+                  const color = privacyModesEnabled
+                    ? privacyMeta[grp.chatType].colorVar
+                    : 'var(--border-strong)';
                   return (
                     <div key={grp.id} className="group-row-wrap">
                       <button
                         type="button"
                         className={`dm-row ${isActive ? 'active' : ''}`}
-                        style={{
-                          borderColor: isActive
-                            ? color
-                            : `color-mix(in srgb, ${color} 40%, transparent)`,
-                          boxShadow: isActive
-                            ? `0 0 0 1px color-mix(in srgb, ${color} 22%, transparent)`
-                            : undefined,
-                        }}
+                        style={
+                          privacyModesEnabled
+                            ? {
+                                borderColor: isActive
+                                  ? color
+                                  : `color-mix(in srgb, ${color} 40%, transparent)`,
+                                boxShadow: isActive
+                                  ? `0 0 0 1px color-mix(in srgb, ${color} 22%, transparent)`
+                                  : undefined,
+                              }
+                            : undefined
+                        }
                         onClick={() => onSelectGroup(grp.id)}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -649,6 +766,109 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               )}
 
               {visibleFriendsWithChats.map(({ contact, display, chats }) => {
+                // Simplified Discord-like flat DM mode when privacy modes are disabled:
+                // strictly 1 flat Common chat per friend without nested expandable subchat tree!
+                if (!privacyModesEnabled) {
+                  const commonChat =
+                    chats.find((c) => c.chatType === 'common') ?? chats[0] ?? null;
+                  const isActive = Boolean(
+                    mode === 'dm' && commonChat && commonChat.id === activeDmId,
+                  );
+                  return (
+                    <button
+                      key={contact.id}
+                      type="button"
+                      className={`dm-row flat-discord-dm ${isActive ? 'active' : ''}`}
+                      onClick={() => onOpenFlatFriendDm(contact)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        const items = [
+                          {
+                            id: 'profile-f',
+                            label: locale === 'en' ? 'View profile' : 'Профиль друга',
+                            icon: <User size={13} color="var(--gold-hover)" />,
+                            onClick: () => onInspectFriend(contact),
+                          },
+                          {
+                            id: 'pin-f',
+                            label: contact.pinned ? t('unpin') : t('pinTop'),
+                            icon: <Pin size={13} />,
+                            onClick: () => onPinFriend(contact.id),
+                          },
+                          {
+                            id: 'rename-f',
+                            label: t('renameLocal'),
+                            icon: <Edit3 size={13} />,
+                            onClick: () => onRenameFriendLocal(contact.id, display),
+                          },
+                          ...(commonChat
+                            ? [
+                                {
+                                  id: 'del-dm',
+                                  label: locale === 'en' ? 'Delete chat' : 'Удалить чат',
+                                  icon: <Trash2 size={13} />,
+                                  danger: true,
+                                  dividerBefore: true,
+                                  onClick: () => onDeleteDmChat(commonChat),
+                                },
+                              ]
+                            : []),
+                          {
+                            id: 'block-f',
+                            label: t('addToBlacklist'),
+                            icon: <Ban size={13} />,
+                            danger: true,
+                            dividerBefore: !commonChat,
+                            onClick: () => onBlockFriend(contact.id),
+                          },
+                          {
+                            id: 'remove-f',
+                            label: t('removeFriend'),
+                            icon: <UserMinus size={13} />,
+                            danger: true,
+                            onClick: () => onRemoveFriend(contact.id),
+                          },
+                        ];
+                        setCtxMenu({ x: e.clientX, y: e.clientY, items });
+                      }}
+                    >
+                      <div className="avatar-wrap">
+                        <AvatarMark
+                          name={contact.displayName}
+                          crystalSeed={contact.runeId || contact.id}
+                          avatarUrl={contact.avatarUrl}
+                          size={30}
+                        />
+                        <span
+                          className={`status-dot ${contact.status}`}
+                          style={{ width: 9, height: 9 }}
+                        />
+                      </div>
+                      <div className="dm-row-body">
+                        <div className="dm-row-top">
+                          <span className="dm-row-name">
+                            {contact.pinned && (
+                              <Pin
+                                size={10}
+                                color="var(--gold)"
+                                style={{ marginRight: 4, verticalAlign: '-1px' }}
+                              />
+                            )}
+                            {display}
+                          </span>
+                          {commonChat?.lastActivity && (
+                            <span className="dm-row-time">{commonChat.lastActivity}</span>
+                          )}
+                        </div>
+                        <div className="dm-row-preview">
+                          {commonChat?.lastMessagePreview ||
+                            (locale === 'en' ? 'Start a conversation' : 'Написать сообщение')}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                }
+
                 const isExpanded = expandedPeers[contact.id] ?? true;
                 const hasMultiple = chats.length > 1;
                 const hasActiveChat = mode === 'dm' && chats.some((c) => c.id === activeDmId);

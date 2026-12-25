@@ -3681,6 +3681,7 @@ impl DaemonEngine {
         roles: Option<Vec<RoleDef>>,
         default_role_permissions: Option<u32>,
         channel_allowed_roles: Option<(ChannelId, Option<Vec<RoleId>>)>,
+        rename_channel: Option<(ChannelId, String)>,
     ) -> Result<GuildConfig, DaemonError> {
         let _ = self.refresh_latest_guild_config(guild_id).await;
         let pid = self
@@ -3757,6 +3758,14 @@ impl DaemonEngine {
             && let Some(ch) = next_draft.channels.get_mut(&cid)
         {
             ch.allowed_roles = allowed.map(|v| v.into_iter().collect());
+        }
+        if let Some((cid, new_ch_name)) = rename_channel
+            && let Some(ch) = next_draft.channels.get_mut(&cid)
+        {
+            let trimmed = new_ch_name.trim().to_string();
+            if !trimmed.is_empty() {
+                ch.name = trimmed;
+            }
         }
 
         let next_cfg = {

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownRight,
+  ArrowLeft,
   ArrowUp,
   Check,
   CheckCheck,
@@ -20,12 +21,15 @@ import {
   KeyRound,
   Lock,
   MessageSquareReply,
+  MessagesSquare,
   Mic,
   PanelRight,
   Paperclip,
   Pause,
   Pencil,
   Phone,
+  PhoneCall,
+  PhoneMissed,
   PhoneOff,
   Play,
   Plus,
@@ -49,6 +53,7 @@ import {
   ChatMessage,
   Contact,
   DirectChat,
+  ForumPostMeta,
   GroupChat,
   GuildChannel,
   LocalProfile,
@@ -97,6 +102,7 @@ interface ChatHallProps {
   dmChat: DirectChat | null;
   groupChat: GroupChat | null;
   messages: ChatMessage[];
+  privacyModesEnabled: boolean;
   freshMessageId: string | null;
   secretPinConfigured: boolean;
   secretUnlocked: boolean;
@@ -155,6 +161,7 @@ interface ChatHallProps {
     privacyLevel: PrivacyLevel,
     replyTo?: { senderName: string; excerpt: string },
     ttlSecs?: number | null,
+    forumPost?: ForumPostMeta,
   ) => void;
   onSendWhisper: (
     recipients: WhisperRecipientRef[],
@@ -193,6 +200,21 @@ function formatDuration(sec: number): string {
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatCallDurationHuman(sec: number, locale: 'ru' | 'en'): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (locale === 'en') {
+    if (h > 0) return `${h}h ${m}m ${s}s`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+  if (h > 0) return `${h} ч ${m} мин`;
+  if (m > 0) return `${m} мин ${s} сек`;
+  return `${s} сек`;
 }
 
 const ALL_LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 'super_secret'];
@@ -722,6 +744,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   dmChat,
   groupChat,
   messages,
+  privacyModesEnabled,
   freshMessageId,
   secretPinConfigured,
   secretUnlocked,
@@ -799,6 +822,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [whisperRecipients, setWhisperRecipients] = useState<WhisperRecipientRef[]>([]);
   const [whisperPickerOpen, setWhisperPickerOpen] = useState(false);
+  const [forumActiveThreadId, setForumActiveThreadId] = useState<string | null>(null);
+  const [forumSearch, setForumSearch] = useState('');
+  const [showNewThreadForm, setShowNewThreadForm] = useState(false);
+  const [newThreadTitle, setNewThreadTitle] = useState('');
+  const [newThreadBody, setNewThreadBody] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
@@ -894,8 +922,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     };
   }, []);
 
-  const chatFloor: PrivacyLevel =
-    mode === 'guild'
+  const chatFloor: PrivacyLevel = !privacyModesEnabled
+    ? 'common'
+    : mode === 'guild'
       ? (channel?.privacyType ?? 'common')
       : mode === 'group' && groupChat
         ? groupChat.chatType
@@ -920,6 +949,10 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     setMsgContextMenu(null);
     setWhisperRecipients([]);
     setWhisperPickerOpen(false);
+    setForumActiveThreadId(null);
+    setShowNewThreadForm(false);
+    setNewThreadTitle('');
+    setNewThreadBody('');
     clearPendingAttachments();
     setIsDraggingOver(false);
     dragCounterRef.current = 0;
@@ -1386,9 +1419,83 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       setDraft('');
       return;
     }
-    onSendMessage(trimmed, selectedMsgType, replyTo ?? undefined, ttlSecs);
+    onSendMessage(
+      trimmed,
+      privacyModesEnabled ? selectedMsgType : 'common',
+      replyTo ?? undefined,
+      ttlSecs,
+      isForumChannel && forumActiveThreadId
+        ? { threadId: forumActiveThreadId }
+        : undefined,
+    );
     setDraft('');
     setReplyTo(null);
+  };
+
+  const isForumChannel = mode === 'guild' && channel?.kind === 'forum';
+
+  const forumThreads = useMemo(() => {
+    if (!isForumChannel) return [];
+    const byId = new Map<
+      string,
+      { threadId: string; title: string; rootMsg: ChatMessage; replies: ChatMessage[] }
+    >();
+    for (const m of messages) {
+      const tid = m.forumPost?.threadId ?? m.id;
+      const existing = byId.get(tid);
+      if (!existing) {
+        const fallbackTitle =
+          m.forumPost?.title ||
+          (m.body.length > 60 ? `${m.body.slice(0, 60)}…` : m.body || (locale === 'en' ? 'Untitled topic' : 'Без названия'));
+        byId.set(tid, {
+          threadId: tid,
+          title: fallbackTitle,
+          rootMsg: m,
+          replies: [],
+        });
+      } else {
+        existing.replies.push(m);
+      }
+    }
+    const q = forumSearch.trim().toLowerCase();
+    return Array.from(byId.values())
+      .reverse()
+      .filter((th) => {
+        if (!q) return true;
+        return (
+          th.title.toLowerCase().includes(q) ||
+          th.rootMsg.body.toLowerCase().includes(q) ||
+          th.rootMsg.senderName.toLowerCase().includes(q)
+        );
+      });
+  }, [isForumChannel, messages, forumSearch, locale]);
+
+  const activeForumThread = useMemo(
+    () => (forumActiveThreadId ? forumThreads.find((th) => th.threadId === forumActiveThreadId) ?? null : null),
+    [forumActiveThreadId, forumThreads],
+  );
+
+  const visibleMessages = useMemo(() => {
+    if (!isForumChannel) return messages;
+    if (!activeForumThread) return [];
+    return [activeForumThread.rootMsg, ...activeForumThread.replies];
+  }, [isForumChannel, activeForumThread, messages]);
+
+  const handleCreateForumThread = (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = newThreadTitle.trim();
+    const body = newThreadBody.trim();
+    if (!title || !body) return;
+    const threadId = `th-${Date.now()}-${Math.random().toString(16).slice(2, 7)}`;
+    onSendMessage(body, 'common', undefined, null, {
+      threadId,
+      title,
+      isThreadRoot: true,
+    });
+    setNewThreadTitle('');
+    setNewThreadBody('');
+    setShowNewThreadForm(false);
+    setForumActiveThreadId(threadId);
   };
 
   const handleBurn = (burnForBoth: boolean) => {
@@ -1522,15 +1629,19 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   }
 
   const isSecretLocked =
+    privacyModesEnabled &&
     ((mode === 'dm' && dmChat?.chatType === 'secret') ||
       (mode === 'group' && groupChat?.chatType === 'secret')) &&
     !secretUnlocked;
   const isBlurredRoom =
-    (chatFloor === 'secret' || chatFloor === 'super_secret') && antiSpyBlur;
+    privacyModesEnabled &&
+    (chatFloor === 'secret' || chatFloor === 'super_secret') &&
+    antiSpyBlur;
 
   const activeColor = privacyMeta[chatFloor].colorVar;
   const canShowChatDowngrade =
-    mode === 'dm' || (mode === 'group' && Boolean(groupChat) && canDowngradeActiveGroup);
+    privacyModesEnabled &&
+    (mode === 'dm' || (mode === 'group' && Boolean(groupChat) && canDowngradeActiveGroup));
   const downgradeTargets = ALL_LEVELS.filter((lvl) => canDowngradeChatLevel(chatFloor, lvl));
   const activeTtlMeta = ttlOptions.find((opt) => opt.secs === ttlSecs) ?? ttlOptions[0];
 
@@ -1602,7 +1713,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       <header
         className="chat-topbar"
         style={
-          chatFloor !== 'common'
+          privacyModesEnabled && chatFloor !== 'common'
             ? { boxShadow: `inset 0 -1px 0 ${activeColor}40` }
             : undefined
         }
@@ -1610,11 +1721,35 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         <div className="chat-topbar-left">
           {mode === 'guild' && channel ? (
             <>
-              <span style={{ color: activeColor, display: 'inline-flex' }}>
-                <Hash size={15} strokeWidth={1.9} />
+              {isForumChannel && activeForumThread && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 28, height: 28, marginRight: 2 }}
+                  onClick={() => setForumActiveThreadId(null)}
+                  title={locale === 'en' ? 'Back to topics' : 'Все темы форума'}
+                >
+                  <ArrowLeft size={14.5} />
+                </button>
+              )}
+              <span
+                style={{
+                  color: privacyModesEnabled && chatFloor !== 'common' ? activeColor : 'var(--text-muted)',
+                  display: 'inline-flex',
+                }}
+              >
+                {channel.kind === 'voice' ? (
+                  <Volume2 size={15} strokeWidth={1.9} />
+                ) : channel.kind === 'forum' ? (
+                  <MessagesSquare size={15} strokeWidth={1.9} />
+                ) : (
+                  <Hash size={15} strokeWidth={1.9} />
+                )}
               </span>
-              <h1 className="chat-topbar-title">{channel.name}</h1>
-              {channel.topic && (
+              <h1 className="chat-topbar-title">
+                {isForumChannel && activeForumThread ? activeForumThread.title : channel.name}
+              </h1>
+              {channel.topic && !activeForumThread && (
                 <>
                   <span className="chat-topbar-sep" />
                   <span className="chat-topbar-topic">{channel.topic}</span>
@@ -1758,29 +1893,34 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </button>
           )}
 
-          {(chatFloor === 'secret' || chatFloor === 'super_secret') && !isSecretLocked && (
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={onToggleAntiSpyBlur}
-              title={antiSpyBlur ? t('showTextTitle') : t('hideTextTitle')}
-            >
-              {antiSpyBlur ? <EyeOff size={15} /> : <Eye size={15} />}
-            </button>
-          )}
+          {privacyModesEnabled &&
+            (chatFloor === 'secret' || chatFloor === 'super_secret') &&
+            !isSecretLocked && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onToggleAntiSpyBlur}
+                title={antiSpyBlur ? t('showTextTitle') : t('hideTextTitle')}
+              >
+                {antiSpyBlur ? <EyeOff size={15} /> : <Eye size={15} />}
+              </button>
+            )}
 
-          {(mode === 'dm' || mode === 'group') && chatFloor === 'secret' && secretUnlocked && (
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={onLockSecretLayer}
-              title={t('lockSecretTitle')}
-            >
-              <Lock size={14} />
-            </button>
-          )}
+          {privacyModesEnabled &&
+            (mode === 'dm' || mode === 'group') &&
+            chatFloor === 'secret' &&
+            secretUnlocked && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onLockSecretLayer}
+                title={t('lockSecretTitle')}
+              >
+                <Lock size={14} />
+              </button>
+            )}
 
-          {chatFloor === 'super_secret' && (
+          {privacyModesEnabled && chatFloor === 'super_secret' && (
             <div className="topbar-popover-anchor" ref={burnMenuRef}>
               <button
                 type="button"
@@ -1908,11 +2048,115 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </button>
           </form>
         </div>
+      ) : isForumChannel && !activeForumThread ? (
+        <div className="forum-board-scroll">
+          <div className="forum-board-inner">
+            <div className="forum-board-toolbar">
+              <div className="sidebar-search" style={{ flex: 1, height: 36 }}>
+                <Search size={13.5} />
+                <input
+                  value={forumSearch}
+                  onChange={(e) => setForumSearch(e.target.value)}
+                  placeholder={locale === 'en' ? 'Search forum topics…' : 'Поиск по темам форума…'}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ height: 36, padding: '0 14px', fontSize: 12.5, whiteSpace: 'nowrap' }}
+                onClick={() => setShowNewThreadForm((v) => !v)}
+              >
+                <Plus size={14} />
+                <span>{locale === 'en' ? 'New topic' : 'Новая тема'}</span>
+              </button>
+            </div>
+
+            {showNewThreadForm && (
+              <form onSubmit={handleCreateForumThread} className="forum-new-thread-card">
+                <input
+                  className="field-input"
+                  value={newThreadTitle}
+                  onChange={(e) => setNewThreadTitle(e.target.value)}
+                  placeholder={locale === 'en' ? 'Topic title…' : 'Заголовок темы…'}
+                  autoFocus
+                />
+                <textarea
+                  className="field-textarea"
+                  rows={3}
+                  value={newThreadBody}
+                  onChange={(e) => setNewThreadBody(e.target.value)}
+                  placeholder={
+                    locale === 'en'
+                      ? 'Write the opening message for this discussion…'
+                      : 'Напишите первое сообщение темы…'
+                  }
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ height: 32, fontSize: 12 }}
+                    onClick={() => setShowNewThreadForm(false)}
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn-primary"
+                    style={{ height: 32, fontSize: 12 }}
+                    disabled={!newThreadTitle.trim() || !newThreadBody.trim()}
+                  >
+                    <span>{locale === 'en' ? 'Publish topic' : 'Опубликовать тему'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {forumThreads.length === 0 ? (
+              <div style={{ padding: '56px 0', textAlign: 'center', fontSize: 13, color: 'var(--text-faint)' }}>
+                {locale === 'en'
+                  ? 'No forum topics yet. Create the first topic above!'
+                  : 'Тем пока нет — создайте первое обсуждение кнопкой «Новая тема».'}
+              </div>
+            ) : (
+              <div className="forum-thread-list">
+                {forumThreads.map((th) => (
+                  <button
+                    key={th.threadId}
+                    type="button"
+                    className="forum-thread-card"
+                    onClick={() => setForumActiveThreadId(th.threadId)}
+                  >
+                    <div className="forum-thread-head">
+                      <span className="forum-thread-title">{th.title}</span>
+                      <span className="forum-thread-replies">
+                        <MessagesSquare size={12} />
+                        <span>{th.replies.length}</span>
+                      </span>
+                    </div>
+                    <p className="forum-thread-excerpt">{th.rootMsg.body}</p>
+                    <div className="forum-thread-meta">
+                      <AvatarMark
+                        name={th.rootMsg.senderName}
+                        crystalSeed={th.rootMsg.senderId === 'me' ? currentUser.runeId : th.rootMsg.senderId}
+                        avatarUrl={th.rootMsg.senderId === 'me' ? currentUser.avatarUrl : th.rootMsg.senderAvatarUrl}
+                        size={18}
+                      />
+                      <span>{th.rootMsg.senderName}</span>
+                      <span>·</span>
+                      <span>{th.rootMsg.createdAt}</span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       ) : (
         <>
           <div ref={scrollRef} className={`messages-scroll ${isBurning ? 'burning' : ''}`}>
-            <div className="messages-inner" key={scopeKey}>
-              {messages.length === 0 && (
+            <div className="messages-inner" key={`${scopeKey}-${forumActiveThreadId ?? 'root'}`}>
+              {visibleMessages.length === 0 && (
                 <div
                   style={{
                     padding: '64px 0',
@@ -1925,11 +2169,61 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 </div>
               )}
 
-              {messages.map((msg) => {
+              {visibleMessages.map((msg) => {
+                if (msg.callEvent) {
+                  const ce = msg.callEvent;
+                  const isCompleted = ce.kind === 'completed';
+                  const isDeclined = ce.kind === 'declined';
+                  const title = isCompleted
+                    ? locale === 'en'
+                      ? 'Voice call'
+                      : 'Голосовой звонок'
+                    : isDeclined
+                      ? locale === 'en'
+                        ? 'Call declined'
+                        : 'Звонок отклонён'
+                      : locale === 'en'
+                        ? 'Missed call'
+                        : 'Пропущенный звонок';
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`call-log-card ${isCompleted ? 'completed' : 'missed'}`}
+                    >
+                      <span className={`call-log-icon ${isCompleted ? 'completed' : 'missed'}`}>
+                        {isCompleted ? (
+                          <PhoneCall size={14} />
+                        ) : isDeclined ? (
+                          <PhoneOff size={14} />
+                        ) : (
+                          <PhoneMissed size={14} />
+                        )}
+                      </span>
+                      <div className="call-log-info">
+                        <span className="call-log-title">{title}</span>
+                        <span className="call-log-sub">
+                          {ce.callerName}
+                          {isCompleted && typeof ce.durationSec === 'number'
+                            ? ` · ${formatCallDurationHuman(ce.durationSec, locale)}`
+                            : ''}
+                        </span>
+                      </div>
+                      <div className="call-log-right">
+                        {privacyModesEnabled && (
+                          <span title={privacyMeta[msg.privacyLevel].title}>
+                            <PrivacyIcon level={msg.privacyLevel} size={11.5} />
+                          </span>
+                        )}
+                        <span className="msg-time">{msg.createdAt}</span>
+                      </div>
+                    </div>
+                  );
+                }
+
                 if (msg.isSystem) {
                   return (
                     <div key={msg.id} className="msg-system-line">
-                      <PrivacyIcon level={msg.privacyLevel} size={12} />
+                      {privacyModesEnabled && <PrivacyIcon level={msg.privacyLevel} size={12} />}
                       <span>{msg.body}</span>
                       <span className="msg-time">{msg.createdAt}</span>
                     </div>
@@ -2060,12 +2354,14 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       <div className="msg-head">
                         <span className="msg-author">{msg.senderName}</span>
                         <span className="msg-time">{msg.createdAt}</span>
-                        <span
-                          className="msg-type-icon"
-                          title={privacyMeta[msg.privacyLevel].title}
-                        >
-                          <PrivacyIcon level={msg.privacyLevel} size={11.5} />
-                        </span>
+                        {privacyModesEnabled && (
+                          <span
+                            className="msg-type-icon"
+                            title={privacyMeta[msg.privacyLevel].title}
+                          >
+                            <PrivacyIcon level={msg.privacyLevel} size={11.5} />
+                          </span>
+                        )}
                         {msg.expiresAtMs && (
                           <span className="msg-ttl-pill" title={t('ttlBadgeTitle')}>
                             <Clock size={10} />
@@ -2536,92 +2832,94 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       )}
                     </div>
 
-                    <div className="msg-type-picker" ref={pickerRef}>
-                      <button
-                        type="button"
-                        className={`msg-type-trigger ${showTypeMenu ? 'open' : ''}`}
-                        onClick={() => setShowTypeMenu((v) => !v)}
-                        title={`${t('msgLevelHeading')}: ${privacyMeta[selectedMsgType].title}`}
-                      >
-                        <PrivacyIcon level={selectedMsgType} size={14} />
-                      </button>
+                    {privacyModesEnabled && (
+                      <div className="msg-type-picker" ref={pickerRef}>
+                        <button
+                          type="button"
+                          className={`msg-type-trigger ${showTypeMenu ? 'open' : ''}`}
+                          onClick={() => setShowTypeMenu((v) => !v)}
+                          title={`${t('msgLevelHeading')}: ${privacyMeta[selectedMsgType].title}`}
+                        >
+                          <PrivacyIcon level={selectedMsgType} size={14} />
+                        </button>
 
-                      {showTypeMenu && (
-                        <div className="msg-type-popup" style={{ minWidth: 274 }} role="menu">
-                          <div className="msg-type-popup-title">{t('msgLevelHeading')}</div>
-                          {ALL_LEVELS.map((lvl) => {
-                            const lockedTier = PRIVACY_RANK[lvl] < PRIVACY_RANK[chatFloor];
-                            const selected = selectedMsgType === lvl;
-                            const meta = privacyMeta[lvl];
-                            return (
-                              <button
-                                type="button"
-                                key={lvl}
-                                disabled={lockedTier}
-                                className={`msg-type-item ${selected ? 'selected' : ''} ${lockedTier ? 'locked' : ''}`}
-                                onClick={() => {
-                                  if (lockedTier) return;
-                                  setSelectedMsgType(lvl);
-                                  setShowTypeMenu(false);
-                                }}
-                                title={lockedTier ? t('msgLevelLockedTitle') : meta.shortDesc}
-                              >
-                                <span className="msg-type-item-icon">
-                                  <PrivacyIcon level={lvl} size={13.5} />
-                                </span>
-                                <span className="msg-type-item-label">{meta.title}</span>
-                                {lockedTier ? (
-                                  <Lock size={11.5} color="var(--text-faint)" />
-                                ) : selected ? (
-                                  <Check size={12.5} color="var(--gold-hover)" />
-                                ) : null}
-                              </button>
-                            );
-                          })}
+                        {showTypeMenu && (
+                          <div className="msg-type-popup" style={{ minWidth: 274 }} role="menu">
+                            <div className="msg-type-popup-title">{t('msgLevelHeading')}</div>
+                            {ALL_LEVELS.map((lvl) => {
+                              const lockedTier = PRIVACY_RANK[lvl] < PRIVACY_RANK[chatFloor];
+                              const selected = selectedMsgType === lvl;
+                              const meta = privacyMeta[lvl];
+                              return (
+                                <button
+                                  type="button"
+                                  key={lvl}
+                                  disabled={lockedTier}
+                                  className={`msg-type-item ${selected ? 'selected' : ''} ${lockedTier ? 'locked' : ''}`}
+                                  onClick={() => {
+                                    if (lockedTier) return;
+                                    setSelectedMsgType(lvl);
+                                    setShowTypeMenu(false);
+                                  }}
+                                  title={lockedTier ? t('msgLevelLockedTitle') : meta.shortDesc}
+                                >
+                                  <span className="msg-type-item-icon">
+                                    <PrivacyIcon level={lvl} size={13.5} />
+                                  </span>
+                                  <span className="msg-type-item-label">{meta.title}</span>
+                                  {lockedTier ? (
+                                    <Lock size={11.5} color="var(--text-faint)" />
+                                  ) : selected ? (
+                                    <Check size={12.5} color="var(--gold-hover)" />
+                                  ) : null}
+                                </button>
+                              );
+                            })}
 
-                          {canShowChatDowngrade && (
-                            <>
-                              <div className="popup-divider" />
-                              <div className="msg-type-popup-title">
-                                {t('chatLevelHeading')} · {privacyMeta[chatFloor].title}
-                              </div>
+                            {canShowChatDowngrade && (
+                              <>
+                                <div className="popup-divider" />
+                                <div className="msg-type-popup-title">
+                                  {t('chatLevelHeading')} · {privacyMeta[chatFloor].title}
+                                </div>
 
-                              {chatFloor === 'super_secret' ? (
-                                <div className="popup-caption">{t('ephemeralImmutableNote')}</div>
-                              ) : downgradeTargets.length > 0 ? (
-                                <>
-                                  {downgradeTargets.map((lvl) => (
-                                    <button
-                                      type="button"
-                                      key={`down-${lvl}`}
-                                      className="msg-type-item"
-                                      onClick={() => {
-                                        onDowngradeChatPrivacy(lvl);
-                                        setShowTypeMenu(false);
-                                      }}
-                                    >
-                                      <span className="msg-type-item-icon">
-                                        <PrivacyIcon level={lvl} size={13.5} />
-                                      </span>
-                                      <span className="msg-type-item-label">
-                                        {t('downgradeChatTo')}{' '}
-                                        {locale === 'ru'
-                                          ? `«${privacyMeta[lvl].title}»`
-                                          : privacyMeta[lvl].title}
-                                      </span>
-                                      <ArrowDownRight size={12.5} color="var(--gold-hover)" />
-                                    </button>
-                                  ))}
-                                  <div className="popup-caption">{t('downgradeImmediateNote')}</div>
-                                </>
-                              ) : (
-                                <div className="popup-caption">{t('raiseForbiddenNote')}</div>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </div>
+                                {chatFloor === 'super_secret' ? (
+                                  <div className="popup-caption">{t('ephemeralImmutableNote')}</div>
+                                ) : downgradeTargets.length > 0 ? (
+                                  <>
+                                    {downgradeTargets.map((lvl) => (
+                                      <button
+                                        type="button"
+                                        key={`down-${lvl}`}
+                                        className="msg-type-item"
+                                        onClick={() => {
+                                          onDowngradeChatPrivacy(lvl);
+                                          setShowTypeMenu(false);
+                                        }}
+                                      >
+                                        <span className="msg-type-item-icon">
+                                          <PrivacyIcon level={lvl} size={13.5} />
+                                        </span>
+                                        <span className="msg-type-item-label">
+                                          {t('downgradeChatTo')}{' '}
+                                          {locale === 'ru'
+                                            ? `«${privacyMeta[lvl].title}»`
+                                            : privacyMeta[lvl].title}
+                                        </span>
+                                        <ArrowDownRight size={12.5} color="var(--gold-hover)" />
+                                      </button>
+                                    ))}
+                                    <div className="popup-caption">{t('downgradeImmediateNote')}</div>
+                                  </>
+                                ) : (
+                                  <div className="popup-caption">{t('raiseForbiddenNote')}</div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     <input
                       ref={composerInputRef}
