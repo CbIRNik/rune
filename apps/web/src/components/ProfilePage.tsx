@@ -385,8 +385,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     <div className="crystal-qr-viewport">
                       <RunicQrSvg
                         value={`rune://user/${profile.runeId}`}
-                        size={236}
-                        variant="crystal"
+                        size={264}
                         emblemRuneId={profile.devices[0]?.runeId}
                       />
                     </div>
