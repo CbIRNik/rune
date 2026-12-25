@@ -746,7 +746,25 @@ export function getCrystalSnapshotUrl(
     // Deterministic sculptural camera angle per crystal
     const yaw = 0.25 + ((gem.pubkey[0] / 255) - 0.5) * 0.9;
     const pitch = 0.18 + ((gem.pubkey[1] / 255) - 0.5) * 0.35;
-    const dist = 6.95; // Fills ~90% of the icon frame cleanly!
+    let maxR = 1.1;
+    const scanMesh = (positions: ArrayLike<number>): number => {
+      let m2 = 0;
+      for (let i = 0; i < positions.length; i += 3) {
+        const r2 =
+          positions[i] * positions[i] +
+          positions[i + 1] * positions[i + 1] +
+          positions[i + 2] * positions[i + 2];
+        if (r2 > m2) m2 = r2;
+      }
+      return Math.sqrt(m2);
+    };
+    maxR = Math.max(maxR, scanMesh(gem.outerMesh.positions));
+    for (const sh of gem.floatingShards) {
+      const aR = Math.hypot(sh.anchor[0], sh.anchor[1], sh.anchor[2]);
+      const sR = scanMesh(sh.mesh.positions);
+      maxR = Math.max(maxR, aR + sR);
+    }
+    const dist = Math.max(6.95, (maxR + 0.1) / Math.sin((38 * Math.PI) / 360));
     const ringPhase = 1.4 + (gem.pubkey[2] / 255) * 4.0;
     const t = 2.2;
 

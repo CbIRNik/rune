@@ -380,7 +380,13 @@ export type ClientCommand =
     }
   | { type: 'generate_contact_rune'; routing_hints: NodeEndpointWire[] }
   | { type: 'import_rune_link'; link: string }
-  | { type: 'create_dm_chat'; peer: string; chat_level: WirePrivacyLevel; title: string | null }
+  | {
+      type: 'create_dm_chat';
+      peer: string;
+      chat_level: WirePrivacyLevel;
+      title: string | null;
+      primary_node?: NodeEndpointWire | null;
+    }
   | { type: 'downgrade_dm_chat'; chat_id: string; peer: string; new_level: WirePrivacyLevel }
   | {
       type: 'create_group';
@@ -454,6 +460,12 @@ export type ClientCommand =
     }
   | { type: 'leave_voice'; room_id: string }
   | { type: 'invite_member'; guild_id: string; member: string; role_id: number }
+  | {
+      type: 'join_guild_welcome';
+      guild_id: string;
+      primary_node: NodeEndpointWire;
+      welcome_bytes: number[];
+    }
   | { type: 'join_public_guild'; guild_id: string; primary_node: NodeEndpointWire }
   | { type: 'sync_guild'; guild_id: string; after_seq: number }
   | { type: 'sync_mailbox'; node: NodeEndpointWire; after_seq: number }
@@ -512,6 +524,9 @@ export type ClientCommand =
     }
   | { type: 'set_duress_password'; primary_password: string; duress_password: string }
   | { type: 'add_known_node'; node: NodeEndpointWire }
+  | { type: 'set_primary_node'; node_id: string }
+  | { type: 'remove_known_node'; node_id: string }
+  | { type: 'check_node_info'; node: NodeEndpointWire }
   | { type: 'update_vault_config'; config: VaultConfigWire }
   | { type: 'export_profile_backup'; backup_password: string };
 
@@ -614,6 +629,20 @@ export type DaemonEvent =
       messages: HydratedMessageWire[];
     }
   | { type: 'profile_backup_exported'; filename: string; bytes_b64: string }
+  | {
+      type: 'node_info';
+      node_id: string;
+      reachable: boolean;
+      ping_ms: number | null;
+      max_blob_bytes: number;
+      allow_public_vaults: boolean;
+      accepting_new_guilds: boolean;
+      relay_mode: string;
+      storage_mode: string;
+      current_guilds: number;
+      max_guilds: number;
+      rune_link: string;
+    }
   | { type: 'error'; code: string; message: string };
 
 export interface IpcHealthResponse {

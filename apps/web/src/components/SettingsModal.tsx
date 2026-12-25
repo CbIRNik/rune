@@ -7,6 +7,7 @@ import {
   KeyRound,
   Plug,
   RefreshCw,
+  Server,
   ShieldAlert,
   Trash2,
   X,
@@ -54,6 +55,7 @@ interface SettingsModalProps {
   onConnectDaemon: (config: DaemonConnectionConfig) => Promise<void>;
   onDisconnectDaemon: () => void;
   onAddNodeLink?: (link: string) => Promise<void>;
+  onOpenNodes?: () => void;
   onClose: () => void;
   onNotify: (msg: string) => void;
 }
@@ -83,6 +85,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onConnectDaemon,
   onDisconnectDaemon,
   onAddNodeLink,
+  onOpenNodes,
   onClose,
   onNotify,
 }) => {
@@ -853,8 +856,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <div style={{ marginTop: 14 }}>
-              <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
-                {t('knownNodesHeading')} ({nodes.length})
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 8,
+                }}
+              >
+                <div className="nav-section-title" style={{ paddingLeft: 0, margin: 0 }}>
+                  {t('knownNodesHeading')} ({nodes.length})
+                </div>
+                {onOpenNodes && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                    onClick={() => {
+                      onClose();
+                      onOpenNodes();
+                    }}
+                  >
+                    <Server size={12} />
+                    <span>{locale === 'en' ? 'Manage Nodes' : 'Управление нодами'}</span>
+                  </button>
+                )}
               </div>
               {onAddNodeLink && (
                 <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
@@ -898,6 +924,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span style={{ color: 'var(--text-strong)', fontWeight: 500 }}>
                         {node.name}
                       </span>
+                      {node.isHome && (
+                        <span
+                          style={{
+                            marginLeft: 6,
+                            fontSize: 10,
+                            padding: '1px 6px',
+                            borderRadius: 9999,
+                            border: '1px solid var(--gold-border)',
+                            color: 'var(--gold-hover)',
+                          }}
+                        >
+                          {locale === 'en' ? 'Primary' : 'Основная'}
+                        </span>
+                      )}
                       <span
                         style={{
                           fontFamily: 'var(--font-mono)',

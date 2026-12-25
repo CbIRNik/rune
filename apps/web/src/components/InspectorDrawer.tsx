@@ -96,7 +96,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       setShowInvitePicker(false);
                     }}
                   >
-                    <AvatarMark name={c.displayName} runeId={c.devices[0]?.runeId} size={22} />
+                    <AvatarMark name={c.displayName} crystalSeed={c.runeId || c.id} size={22} />
                     <span className="member-name">{c.petname || c.displayName}</span>
                     <UserPlus size={12} color="var(--gold-hover)" />
                   </button>
@@ -127,7 +127,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     )}
                     <AvatarMark
                       name={member.displayName}
-                      runeId={isSelf ? selfRuneId : member.devices[0]?.runeId}
+                      crystalSeed={isSelf ? selfRuneId : member.id}
                       size={26}
                     />
                     <span className="member-name">{member.displayName}</span>
@@ -235,7 +235,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       )}
                       <AvatarMark
                         name={member.displayName}
-                        runeId={isSelf ? selfRuneId : member.devices[0]?.runeId}
+                        crystalSeed={isSelf ? selfRuneId : member.id}
                         size={26}
                       />
                       <span className="member-name">{member.displayName}</span>

@@ -54,6 +54,8 @@ export const GuildMark: React.FC<GuildMarkProps> = ({
 
 interface AvatarMarkProps {
   name: string;
+  /** User's personal identity seed / RuneId — renders the exact generated personal 3D crystal. */
+  crystalSeed?: string;
   runeId?: string;
   size?: number;
   ringColor?: string;
@@ -64,6 +66,7 @@ interface AvatarMarkProps {
  */
 export const AvatarMark: React.FC<AvatarMarkProps> = ({
   name,
+  crystalSeed,
   runeId,
   size = 34,
   ringColor,
@@ -71,7 +74,8 @@ export const AvatarMark: React.FC<AvatarMarkProps> = ({
   const rune = runeId
     ? getRuneById(runeId)
     : CARVED_RUNES[hashSeed(name) % CARVED_RUNES.length];
-  const crystalSize = Math.round(size * 0.86);
+  const crystalSize = Math.round(size * 0.88);
+  const usePersonalSeed = Boolean(crystalSeed && crystalSeed.trim().length > 0);
 
   return (
     <div
@@ -95,12 +99,16 @@ export const AvatarMark: React.FC<AvatarMarkProps> = ({
       }}
       aria-hidden="true"
     >
-      <RuneCrystalIcon
-        seed={runeId ? `rune-archetype:${rune.id}` : `user:${name}`}
-        cut={runeId ? rune.crystalCut : undefined}
-        palette={runeId ? rune.crystalPalette : undefined}
-        size={crystalSize}
-      />
+      {usePersonalSeed ? (
+        <RuneCrystalIcon seed={crystalSeed!} size={crystalSize} />
+      ) : (
+        <RuneCrystalIcon
+          seed={runeId ? `rune-archetype:${rune.id}` : `user:${name}`}
+          cut={runeId ? rune.crystalCut : undefined}
+          palette={runeId ? rune.crystalPalette : undefined}
+          size={crystalSize}
+        />
+      )}
     </div>
   );
 };

@@ -2911,6 +2911,15 @@
   background: var(--gold-hover);
 }
 
+@keyframes runeSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.spin {
+  animation: runeSpin 0.9s linear infinite;
+}
+
 .vol-tiny-tag {
   font-family: var(--font-mono);
   font-size: 10px;

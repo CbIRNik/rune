@@ -847,8 +847,11 @@ async fn dispatch_command_inner(
             peer,
             chat_level,
             title,
+            primary_node,
         } => {
-            let rec = eng.create_dm_chat(&peer, chat_level, title).await?;
+            let rec = eng
+                .create_dm_chat_with_node(&peer, chat_level, title, primary_node)
+                .await?;
             if include_broadcast {
                 Ok(vec![DaemonEvent::DmChatCreated {
                     chat_id: rec.chat_id,
@@ -1645,6 +1648,66 @@ async fn dispatch_command_inner(
                 command: "add_known_node".into(),
             }])
         }
+        ClientCommand::SetPrimaryNode { node_id } => {
+            eng.set_primary_node(node_id).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "set_primary_node".into(),
+            }])
+        }
+        ClientCommand::RemoveKnownNode { node_id } => {
+            eng.remove_known_node(node_id).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "remove_known_node".into(),
+            }])
+        }
+        ClientCommand::CheckNodeInfo { node } => {
+            match eng.check_node_info(&node).await {
+                Ok((info, ping_ms)) => {
+                    let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
+                        endpoint: node.clone(),
+                        is_public: info.storage_mode == "public",
+                        access_ticket: None,
+                    })
+                    .encode()
+                    .unwrap_or_default();
+                    Ok(vec![DaemonEvent::NodeInfo {
+                        node_id: node.node_id,
+                        reachable: true,
+                        ping_ms: Some(ping_ms),
+                        max_blob_bytes: info.max_stored_blob_bytes,
+                        allow_public_vaults: info.allow_public_vaults,
+                        accepting_new_guilds: info.accepting_new_guilds,
+                        relay_mode: info.relay_mode,
+                        storage_mode: info.storage_mode,
+                        current_guilds: info.current_guilds,
+                        max_guilds: info.max_guilds,
+                        rune_link,
+                    }])
+                }
+                Err(_) => {
+                    let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
+                        endpoint: node.clone(),
+                        is_public: true,
+                        access_ticket: None,
+                    })
+                    .encode()
+                    .unwrap_or_default();
+                    Ok(vec![DaemonEvent::NodeInfo {
+                        node_id: node.node_id,
+                        reachable: false,
+                        ping_ms: None,
+                        max_blob_bytes: 0,
+                        allow_public_vaults: false,
+                        accepting_new_guilds: false,
+                        relay_mode: String::new(),
+                        storage_mode: String::new(),
+                        current_guilds: 0,
+                        max_guilds: 0,
+                        rune_link,
+                    }])
+                }
+            }
+        }
         ClientCommand::UpdateVaultConfig { config } => {
             let now = unix_now();
             {
@@ -1804,8 +1867,19 @@ async fn build_workspace_snapshot(eng: &DaemonEngine) -> Result<WorkspaceSnapsho
         }
     }
 
+    let external_hints: Vec<_> = social_graph
+        .known_nodes
+        .iter()
+        .filter(|n| !crate::engine::is_loopback_node(n))
+        .cloned()
+        .collect();
+    let routing_hints = if !external_hints.is_empty() {
+        external_hints
+    } else {
+        social_graph.known_nodes.clone()
+    };
     let contact_rune_link = eng
-        .generate_contact_rune(social_graph.known_nodes.clone())
+        .generate_contact_rune(routing_hints)
         .unwrap_or_else(|_| format!("rune://user/{}", rune_id.to_hex()));
     let p2p_addr_json = eng
         .p2p_addr()

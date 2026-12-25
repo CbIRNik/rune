@@ -299,7 +299,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                           <AvatarMark
                             name={contact.displayName}
-                            runeId={contact.devices[0]?.runeId}
+                            crystalSeed={contact.runeId || contact.id}
                             size={28}
                           />
                           <span style={{ fontSize: 13, color: 'var(--text-strong)' }}>

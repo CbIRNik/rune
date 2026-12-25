@@ -25,6 +25,7 @@ import {
   guildWireScopeId,
   hydrateMessages,
   hydrateWorkspaceSnapshot,
+  isLoopbackEndpoint,
   toWireJoinPolicy,
   toWireVaultMode,
 } from './api/hydrator';
@@ -95,6 +96,7 @@ import { GuildRail } from './components/GuildRail';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { LockScreen } from './components/LockScreen';
 import { NewChatModal } from './components/NewChatModal';
+import { NodesModal } from './components/NodesModal';
 import { ProfileCard } from './components/ProfileCard';
 import { ProfilePage } from './components/ProfilePage';
 import { ScreenShareModal } from './components/ScreenShareModal';
@@ -243,6 +245,7 @@ export const App: React.FC = () => {
   const [forwardMessage, setForwardMessage] = useState<ChatMessage | null>(null);
   const [showProfilePage, setShowProfilePage] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showNodesModal, setShowNodesModal] = useState(false);
   const [showGuildManage, setShowGuildManage] = useState(false);
   const [createChannelKind, setCreateChannelKind] = useState<ChannelKind | null>(null);
   const [inspectedMember, setInspectedMember] = useState<GuildMember | null>(null);
@@ -311,11 +314,26 @@ export const App: React.FC = () => {
   const currentUserRef = useRef(currentUser);
   const contactsRef = useRef(contacts);
   const guildsRef = useRef(guilds);
+  const nodesRef = useRef(nodes);
+  const dmChatsRef = useRef(dmChats);
+  const groupsRef = useRef(groups);
+  const publishedKpNodesRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     currentUserRef.current = currentUser;
     contactsRef.current = contacts;
     guildsRef.current = guilds;
-  }, [currentUser, contacts, guilds]);
+    nodesRef.current = nodes;
+    dmChatsRef.current = dmChats;
+    groupsRef.current = groups;
+  }, [currentUser, contacts, guilds, nodes, dmChats, groups]);
+
+  const externalNodesCount = useMemo(
+    () =>
+      nodes.filter(
+        (n) => !n.isEmbedded && (!n.nodeEndpoint || !isLoopbackEndpoint(n.nodeEndpoint)),
+      ).length,
+    [nodes],
+  );
 
   /** Fetches the full unlocked workspace state from `rune-daemon` and updates React state. */
   const hydrateFromDaemon = useCallback(async () => {
@@ -348,9 +366,42 @@ export const App: React.FC = () => {
     setContacts(hydrated.contacts);
     setDmChats(hydrated.dmChats);
     setGroups(hydrated.groups);
-    setNodes(hydrated.nodes);
+    setNodes((prev) => {
+      const prevById = new Map(prev.map((n) => [n.id, n]));
+      return hydrated.nodes.map((n) => {
+        const old = prevById.get(n.id);
+        if (!old) return n;
+        return {
+          ...n,
+          reachable: old.reachable ?? n.reachable,
+          pingMs: old.reachable === true ? old.pingMs : n.pingMs,
+          maxBlobMb: old.reachable === true ? old.maxBlobMb : n.maxBlobMb,
+          currentGuilds: old.currentGuilds ?? n.currentGuilds,
+          maxGuilds: old.maxGuilds ?? n.maxGuilds,
+          runeLink: old.runeLink ?? n.runeLink,
+          mode: old.reachable === true ? old.mode : n.mode,
+        };
+      });
+    });
     setVaultMode(hydrated.vaultMode);
     setSecretUnlocked(hydrated.secretUnlocked);
+
+    // Ensure a pool of MLS KeyPackages is published on every connected external node so friends
+    // can invite us to multiple guilds & groups without exhausting single-use packages
+    for (const ep of snapEv.social_graph.known_nodes) {
+      if (!isLoopbackEndpoint(ep) && !publishedKpNodesRef.current.has(ep.node_id)) {
+        publishedKpNodesRef.current.add(ep.node_id);
+        void (async () => {
+          try {
+            for (let i = 0; i < 4; i += 1) {
+              await daemonClient.sendCommand({ type: 'publish_key_package', node: ep });
+            }
+          } catch {
+            publishedKpNodesRef.current.delete(ep.node_id);
+          }
+        })();
+      }
+    }
 
     setActiveGuildId((prev) => {
       if (prev && hydrated.guilds.some((g) => g.id === prev)) return prev;
@@ -509,19 +560,37 @@ export const App: React.FC = () => {
     };
   }, [locked, mode, activeGuild, activeChannel, activeDm, activeGroup, secretUnlocked, daemonStatus]);
 
-  // Periodic background P2P inbox & active guild sync
+  // Periodic background P2P inbox, external node mailbox, and active guild sync
   useEffect(() => {
     if (locked || !daemonClient.isConnected()) return;
     const syncTick = () => {
       if (!daemonClient.isConnected()) return;
       void daemonClient.sendCommand({ type: 'drain_p2p_inbox' }).catch(() => {});
+
+      const externalNodes = nodesRef.current.filter(
+        (n) => n.nodeEndpoint && !isLoopbackEndpoint(n.nodeEndpoint),
+      );
+      const mailboxTargets =
+        externalNodes.length > 0
+          ? externalNodes
+          : nodesRef.current.filter((n) => n.isHome && n.nodeEndpoint).slice(0, 1);
+
+      for (const n of mailboxTargets) {
+        if (n.nodeEndpoint) {
+          void daemonClient
+            .sendCommand({ type: 'sync_mailbox', node: n.nodeEndpoint, after_seq: 0 })
+            .catch(() => {});
+        }
+      }
+
       if (mode === 'guild' && activeGuild && isHex64(activeGuild.id)) {
         void daemonClient
           .sendCommand({ type: 'sync_guild', guild_id: activeGuild.id, after_seq: 0 })
           .catch(() => {});
       }
     };
-    const timer = window.setInterval(syncTick, 6000);
+    syncTick();
+    const timer = window.setInterval(syncTick, 3000);
     return () => window.clearInterval(timer);
   }, [locked, mode, activeGuild, daemonStatus]);
 
@@ -537,6 +606,7 @@ export const App: React.FC = () => {
         setShowSearchModal(false);
         setForwardMessage(null);
         setShowSettings(false);
+        setShowNodesModal(false);
         setShowGuildManage(false);
         setCreateChannelKind(null);
         setInspectedMember(null);
@@ -701,14 +771,67 @@ export const App: React.FC = () => {
     const offEvents = daemonClient.onEvent((ev: DaemonEvent) => {
       switch (ev.type) {
         case 'profile_locked':
+          publishedKpNodesRef.current.clear();
           setSecretUnlocked(false);
           setLocked(true);
           break;
         case 'account_wiped':
+          publishedKpNodesRef.current.clear();
           setSecretUnlocked(false);
           setLocked(true);
           notify(ev.reason);
           break;
+        case 'guild_welcome_received': {
+          if (daemonClient.isConnected()) {
+            void daemonClient
+              .sendCommand({
+                type: 'join_guild_welcome',
+                guild_id: ev.guild_id,
+                primary_node: ev.primary_node,
+                welcome_bytes: ev.welcome_bytes,
+              })
+              .then(async (evs) => {
+                if (!evs.some((e) => e.type === 'error')) {
+                  // Replenish a single-use KeyPackage on the node
+                  void daemonClient
+                    .sendCommand({ type: 'publish_key_package', node: ev.primary_node })
+                    .catch(() => {});
+                  await hydrateFromDaemon();
+                  notify(
+                    locale === 'en'
+                      ? 'Joined guild via encrypted invitation'
+                      : 'Вы присоединились к гильдии по зашифрованному приглашению',
+                  );
+                }
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+        case 'node_info': {
+          setNodes((prev) =>
+            prev.map((n) => {
+              if (n.id !== ev.node_id) return n;
+              const isPrivate =
+                ev.relay_mode === 'Private' || ev.storage_mode === 'Private' || n.isEmbedded;
+              return {
+                ...n,
+                reachable: ev.reachable,
+                pingMs: ev.ping_ms ?? n.pingMs,
+                maxBlobMb:
+                  ev.max_blob_bytes > 0
+                    ? Math.max(1, Math.round(ev.max_blob_bytes / (1024 * 1024)))
+                    : n.maxBlobMb,
+                currentGuilds: ev.current_guilds,
+                maxGuilds: ev.max_guilds,
+                mode: isPrivate ? 'private' : 'public',
+                runeLink: ev.rune_link || n.runeLink,
+                uptime: ev.reachable ? '100%' : 'offline',
+              };
+            }),
+          );
+          break;
+        }
         case 'message_received': {
           const uiKey = wireScopeToUiKey(ev.scope_id, ev.channel_id);
           const isMe = ev.sender === currentUserRef.current.runeId;
@@ -733,6 +856,12 @@ export const App: React.FC = () => {
             return { ...prev, [uiKey]: [...list, msg] };
           });
           setFreshMessageId(msg.id);
+          if (
+            (ev.scope_id.startsWith('dm:') && !dmChatsRef.current.some((c) => c.id === uiKey)) ||
+            (ev.scope_id.startsWith('group:') && !groupsRef.current.some((g) => g.id === uiKey))
+          ) {
+            void hydrateFromDaemon();
+          }
           break;
         }
         case 'message_edited': {
@@ -774,6 +903,11 @@ export const App: React.FC = () => {
               ...prev,
             ];
           });
+          break;
+        }
+        case 'group_created':
+        case 'group_updated': {
+          void hydrateFromDaemon();
           break;
         }
         case 'chat_privacy_changed': {
@@ -828,7 +962,7 @@ export const App: React.FC = () => {
       offStatus();
       offEvents();
     };
-  }, [notify, privacyMeta, t]);
+  }, [hydrateFromDaemon, locale, notify, privacyMeta, t]);
 
   const currentMessages = currentScopeId ? (messagesByScope[currentScopeId] ?? []) : [];
   const homeNodeLimitMb = nodes.find((n) => n.isHome)?.maxBlobMb ?? 100;
@@ -1002,6 +1136,14 @@ export const App: React.FC = () => {
   const getPrimaryNodeEndpoint = (): NodeEndpointWire | null => {
     const home = nodes.find((n) => n.isHome)?.nodeEndpoint ?? nodes[0]?.nodeEndpoint;
     return home ?? getDesktopBootstrap()?.embeddedNode ?? null;
+  };
+
+  const resolveNodeEndpoint = (selectedNodeId?: string): NodeEndpointWire | null => {
+    if (selectedNodeId) {
+      const picked = nodes.find((n) => n.id === selectedNodeId)?.nodeEndpoint;
+      if (picked) return picked;
+    }
+    return getPrimaryNodeEndpoint();
   };
 
   const handleSendMessage = (
@@ -1404,14 +1546,15 @@ export const App: React.FC = () => {
     joinPolicy: Guild['joinPolicy'],
     historyVisibility: 'Strict' | 'Shared',
     autoFailover: boolean,
+    selectedNodeId?: string,
   ) => {
     if (daemonClient.isConnected()) {
-      const primaryNode = getPrimaryNodeEndpoint();
+      const primaryNode = resolveNodeEndpoint(selectedNodeId);
       if (!primaryNode) {
         notify(
           locale === 'en'
-            ? 'Add a rune-node first in Settings → Advanced'
-            : 'Сначала добавьте rune-node в Настройки → Расширенные',
+            ? 'Connect a rune-node first in Connected Nodes'
+            : 'Сначала подключите rune-node в разделе «Ноды»',
         );
         return;
       }
@@ -1622,16 +1765,16 @@ export const App: React.FC = () => {
     notify(`${t('toastChannelCreated')}: «${name}»`);
   };
 
-  const handleImportContactRune = (link: string): Contact | null => {
+  const handleImportContactRune = async (link: string): Promise<Contact | null> => {
     const cleaned = link.trim();
     if (!cleaned) return null;
     if (daemonClient.isConnected() && cleaned.startsWith('rune://')) {
-      void daemonClient.sendCommand({ type: 'import_rune_link', link: cleaned }).then(async (evs) => {
-        if (!evs.some((e) => e.type === 'error')) {
-          await hydrateFromDaemon();
-          notify(t('toastContactAdded'));
-        }
-      });
+      const evs = await daemonClient.sendCommand({ type: 'import_rune_link', link: cleaned });
+      if (!evs.some((e) => e.type === 'error')) {
+        await hydrateFromDaemon();
+        notify(t('toastContactAdded'));
+        return contactsRef.current[0] ?? null;
+      }
       return null;
     }
     const labelRaw = cleaned
@@ -1667,14 +1810,18 @@ export const App: React.FC = () => {
     contact: Contact,
     chatType: PrivacyLevel,
     title?: string,
+    selectedNodeId?: string,
   ) => {
     if (daemonClient.isConnected() && contact.runeId && isHex64(contact.runeId)) {
+      const chosenNode =
+        chatType === 'common' ? resolveNodeEndpoint(selectedNodeId) : null;
       void daemonClient
         .sendCommand({
           type: 'create_dm_chat',
           peer: contact.runeId,
           chat_level: toWirePrivacy(chatType),
           title: title ?? null,
+          primary_node: chosenNode,
         })
         .then(async (evs) => {
           const created = evs.find((e) => e.type === 'dm_chat_created');
@@ -1712,6 +1859,7 @@ export const App: React.FC = () => {
     name: string,
     members: Contact[],
     chatType: Exclude<PrivacyLevel, 'super_secret'>,
+    selectedNodeId?: string,
   ) => {
     if (daemonClient.isConnected()) {
       const peerIds = members
@@ -1723,7 +1871,7 @@ export const App: React.FC = () => {
           name,
           members: peerIds,
           chat_level: toWirePrivacy(chatType),
-          primary_node: chatType === 'common' ? getPrimaryNodeEndpoint() : null,
+          primary_node: chatType === 'common' ? resolveNodeEndpoint(selectedNodeId) : null,
         })
         .then(async (evs) => {
           const created = evs.find((e) => e.type === 'group_created');
@@ -2256,12 +2404,76 @@ export const App: React.FC = () => {
     notify(t('toastBackupExported'));
   };
 
+  const handleProbeAllNodes = useCallback(async () => {
+    if (!daemonClient.isConnected()) return;
+    const list = nodesRef.current;
+    await Promise.all(
+      list
+        .filter((n) => n.nodeEndpoint)
+        .map((n) =>
+          daemonClient
+            .sendCommand({ type: 'check_node_info', node: n.nodeEndpoint! })
+            .catch(() => []),
+        ),
+    );
+  }, []);
+
+  const handleSyncAllNow = useCallback(async () => {
+    if (!daemonClient.isConnected()) return;
+    await daemonClient.sendCommand({ type: 'drain_p2p_inbox' }).catch(() => []);
+    for (const n of nodesRef.current) {
+      if (n.nodeEndpoint) {
+        await daemonClient
+          .sendCommand({ type: 'sync_mailbox', node: n.nodeEndpoint, after_seq: 0 })
+          .catch(() => []);
+      }
+    }
+    for (const g of guildsRef.current) {
+      if (isHex64(g.id)) {
+        await daemonClient
+          .sendCommand({ type: 'sync_guild', guild_id: g.id, after_seq: 0 })
+          .catch(() => []);
+      }
+    }
+    await hydrateFromDaemon();
+    notify(locale === 'en' ? 'Synchronized with connected nodes' : 'Синхронизация с нодами завершена');
+  }, [hydrateFromDaemon, locale, notify]);
+
   const handleAddNodeLink = async (link: string) => {
     if (!daemonClient.isConnected()) return;
     const evs = await daemonClient.sendCommand({ type: 'import_rune_link', link });
     if (!evs.some((e) => e.type === 'error')) {
       await hydrateFromDaemon();
-      notify(locale === 'en' ? 'Node added' : 'Нода добавлена');
+      await handleProbeAllNodes();
+      await handleSyncAllNow();
+      notify(locale === 'en' ? 'Node connected' : 'Нода подключена');
+    }
+  };
+
+  const handleSetPrimaryNode = async (nodeId: string) => {
+    if (!daemonClient.isConnected()) {
+      setNodes((prev) => prev.map((n) => ({ ...n, isHome: n.id === nodeId })));
+      notify(locale === 'en' ? 'Primary node updated' : 'Основная нода обновлена');
+      return;
+    }
+    const evs = await daemonClient.sendCommand({ type: 'set_primary_node', node_id: nodeId });
+    if (!evs.some((e) => e.type === 'error')) {
+      await hydrateFromDaemon();
+      notify(locale === 'en' ? 'Primary node updated' : 'Основная нода обновлена');
+    }
+  };
+
+  const handleRemoveNode = async (nodeId: string) => {
+    if (!daemonClient.isConnected()) {
+      setNodes((prev) => prev.filter((n) => n.id !== nodeId));
+      notify(locale === 'en' ? 'Node disconnected' : 'Нода отключена');
+      return;
+    }
+    const evs = await daemonClient.sendCommand({ type: 'remove_known_node', node_id: nodeId });
+    if (!evs.some((e) => e.type === 'error')) {
+      publishedKpNodesRef.current.delete(nodeId);
+      await hydrateFromDaemon();
+      notify(locale === 'en' ? 'Node disconnected' : 'Нода отключена');
     }
   };
 
@@ -2289,6 +2501,7 @@ export const App: React.FC = () => {
         guilds={guilds}
         activeGuildId={activeGuild?.id ?? null}
         dmUnreadTotal={dmUnreadTotal}
+        externalNodesCount={externalNodesCount}
         onSelectDmMode={() => setMode('dm')}
         onSelectGuild={(guildId) => {
           setMode('guild');
@@ -2300,6 +2513,7 @@ export const App: React.FC = () => {
           }
           setShowAddServer(true);
         }}
+        onOpenNodes={() => setShowNodesModal(true)}
         onLockApp={() => {
           stopScreenShare(false);
           if (daemonClient.isConnected()) {
@@ -2471,7 +2685,7 @@ export const App: React.FC = () => {
         secretUnlocked={secretUnlocked}
         antiSpyBlur={antiSpyBlur}
         showMembers={showMembers}
-        selfRuneId={currentUser.devices[0]?.runeId}
+        selfRuneId={currentUser.runeId}
         nodeLimitMb={homeNodeLimitMb}
         mentionCandidates={mentionCandidates}
         canDowngradeActiveGroup={canDowngradeActiveGroup}
@@ -2523,6 +2737,7 @@ export const App: React.FC = () => {
         onOpenSearch={() => setShowSearchModal(true)}
         onOpenAddServer={() => setShowAddServer(true)}
         onOpenNewChat={() => setNewChatPeerId(null)}
+        onOpenNodes={() => setShowNodesModal(true)}
         onCopyContactRune={() => {
           const link = currentUser.contactRuneLink || `rune://user/${currentUser.runeId}`;
           navigator.clipboard?.writeText(link).catch(() => {});
@@ -2548,7 +2763,7 @@ export const App: React.FC = () => {
           groupChat={activeGroup}
           contacts={contacts}
           open={showMembers}
-          selfRuneId={currentUser.devices[0]?.runeId}
+          selfRuneId={currentUser.runeId}
           onSelectMember={(member) => {
             if (member.id === 'me') {
               setShowProfilePage(true);
@@ -2623,7 +2838,7 @@ export const App: React.FC = () => {
               bio={inspectedMember.bio}
               status={inspectedMember.status}
               devices={inspectedMember.devices}
-              crystalSeed={`member:${inspectedMember.id}:${inspectedMember.displayName}`}
+              crystalSeed={inspectedMember.id}
               footerAction={
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <button
@@ -2681,6 +2896,7 @@ export const App: React.FC = () => {
       {newChatPeerId !== undefined && (
         <NewChatModal
           contacts={contacts}
+          nodes={nodes}
           initialPeerId={newChatPeerId ?? undefined}
           onClose={() => setNewChatPeerId(undefined)}
           onCreateChat={handleCreateDmChat}
@@ -2691,6 +2907,7 @@ export const App: React.FC = () => {
       {showCreateGroup && (
         <CreateGroupModal
           contacts={contacts}
+          nodes={nodes}
           onClose={() => setShowCreateGroup(false)}
           onCreateGroup={handleCreateGroup}
         />
@@ -2720,6 +2937,7 @@ export const App: React.FC = () => {
       {showAddServer && (
         <AddServerModal
           exploreGuilds={exploreGuilds}
+          nodes={nodes}
           onClose={() => setShowAddServer(false)}
           onCreateServer={handleCreateServer}
           onJoinInvite={(code) => {
@@ -2935,7 +3153,21 @@ export const App: React.FC = () => {
           onConnectDaemon={(cfg) => handleConnectDaemon(cfg, false)}
           onDisconnectDaemon={handleDisconnectDaemon}
           onAddNodeLink={handleAddNodeLink}
+          onOpenNodes={() => setShowNodesModal(true)}
           onClose={() => setShowSettings(false)}
+          onNotify={notify}
+        />
+      )}
+
+      {showNodesModal && (
+        <NodesModal
+          nodes={nodes}
+          onConnectNode={handleAddNodeLink}
+          onSetPrimaryNode={handleSetPrimaryNode}
+          onRemoveNode={handleRemoveNode}
+          onProbeAllNodes={handleProbeAllNodes}
+          onSyncNow={handleSyncAllNow}
+          onClose={() => setShowNodesModal(false)}
           onNotify={notify}
         />
       )}

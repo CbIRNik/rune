@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import { Compass, QrCode, Search, Send, Users, X } from 'lucide-react';
+import { Compass, QrCode, Search, Send, Server, Users, X } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { ExploreGuildItem, Guild } from '../types/rune';
+import { ExploreGuildItem, Guild, NodeDescriptor } from '../types/rune';
 import { GuildMark } from './RuneEmblem';
 
 interface AddServerModalProps {
   exploreGuilds: ExploreGuildItem[];
+  nodes: NodeDescriptor[];
   onClose: () => void;
   onCreateServer: (
     name: string,
@@ -13,6 +14,7 @@ interface AddServerModalProps {
     joinPolicy: Guild['joinPolicy'],
     historyVisibility: 'Strict' | 'Shared',
     autoFailover: boolean,
+    selectedNodeId?: string,
   ) => void;
   onJoinInvite: (inviteCode: string) => void;
   onJoinExploreGuild: (item: ExploreGuildItem) => void;
@@ -30,19 +32,23 @@ const POLICIES: Guild['joinPolicy'][] = ['Закрытая', 'По заявке'
 
 export const AddServerModal: React.FC<AddServerModalProps> = ({
   exploreGuilds,
+  nodes,
   onClose,
   onCreateServer,
   onJoinInvite,
   onJoinExploreGuild,
   onSubmitKnock,
 }) => {
-  const { t, policyLabel } = useI18n();
+  const { locale, t, policyLabel } = useI18n();
   const [tab, setTab] = useState<'create' | 'join' | 'explore'>('create');
   const [serverName, setServerName] = useState('');
   const [sigilSeed, setSigilSeed] = useState(SIGIL_SEEDS[0]);
   const [joinPolicy, setJoinPolicy] = useState<Guild['joinPolicy']>('Закрытая');
   const [historyVisibility, setHistoryVisibility] = useState<'Strict' | 'Shared'>('Strict');
   const [autoFailover, setAutoFailover] = useState(true);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(
+    nodes.find((n) => n.isHome)?.id ?? nodes[0]?.id ?? '',
+  );
   const [inviteInput, setInviteInput] = useState('');
 
   const [exploreQuery, setExploreQuery] = useState('');
@@ -64,7 +70,14 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
     e.preventDefault();
     const trimmed = serverName.trim();
     if (!trimmed) return;
-    onCreateServer(trimmed, sigilSeed, joinPolicy, historyVisibility, autoFailover);
+    onCreateServer(
+      trimmed,
+      sigilSeed,
+      joinPolicy,
+      historyVisibility,
+      autoFailover,
+      selectedNodeId || undefined,
+    );
     onClose();
   };
 
@@ -188,6 +201,43 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                 </button>
               </div>
             </div>
+
+            {nodes.length > 0 && (
+              <div>
+                <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
+                  {locale === 'en' ? 'Hosting Node' : 'Нода хранения гильдии'}
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {nodes.map((node) => {
+                    const active = node.id === selectedNodeId;
+                    return (
+                      <button
+                        type="button"
+                        key={node.id}
+                        className="selectable-row"
+                        style={{
+                          padding: '7px 11px',
+                          borderColor: active ? 'var(--gold-border)' : 'var(--border)',
+                          background: active ? 'var(--gold-soft)' : 'var(--bg-canvas)',
+                        }}
+                        onClick={() => setSelectedNodeId(node.id)}
+                      >
+                        <Server size={13} color={active ? 'var(--gold-hover)' : 'var(--text-muted)'} />
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontSize: 12.5, color: 'var(--text-strong)', fontWeight: 500 }}>
+                            {node.name}
+                            {node.isHome ? (locale === 'en' ? ' · Primary' : ' · Основная') : ''}
+                          </div>
+                          <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                            {node.address}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <label className="checkbox-row">
               <input

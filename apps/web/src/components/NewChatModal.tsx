@@ -1,28 +1,35 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Link2, Plus, Search, X } from 'lucide-react';
+import { Check, Link2, Plus, Search, Server, X } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { Contact, PrivacyLevel } from '../types/rune';
+import { Contact, NodeDescriptor, PrivacyLevel } from '../types/rune';
 import { PrivacyIcon } from './PrivacyIcon';
 import { AvatarMark } from './RuneEmblem';
 
 interface NewChatModalProps {
   contacts: Contact[];
+  nodes: NodeDescriptor[];
   initialPeerId?: string;
   onClose: () => void;
-  onCreateChat: (contact: Contact, chatType: PrivacyLevel, title?: string) => void;
-  onImportContactRune: (link: string) => Contact | null;
+  onCreateChat: (
+    contact: Contact,
+    chatType: PrivacyLevel,
+    title?: string,
+    selectedNodeId?: string,
+  ) => void;
+  onImportContactRune: (link: string) => Promise<Contact | null> | Contact | null;
 }
 
 const LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 'super_secret'];
 
 export const NewChatModal: React.FC<NewChatModalProps> = ({
   contacts,
+  nodes,
   initialPeerId,
   onClose,
   onCreateChat,
   onImportContactRune,
 }) => {
-  const { t, privacyMeta, statusLabel } = useI18n();
+  const { locale, t, privacyMeta, statusLabel } = useI18n();
   const availableContacts = useMemo(() => contacts.filter((c) => !c.blocked), [contacts]);
   const [selectedContactId, setSelectedContactId] = useState(
     initialPeerId ?? availableContacts[0]?.id ?? '',
@@ -30,8 +37,12 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   const [contactSearch, setContactSearch] = useState('');
   const [chatType, setChatType] = useState<PrivacyLevel>('common');
   const [chatTitle, setChatTitle] = useState('');
-  const [showImportRune, setShowImportRune] = useState(false);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(
+    nodes.find((n) => n.isHome)?.id ?? nodes[0]?.id ?? '',
+  );
+  const [showImportRune, setShowImportRune] = useState(availableContacts.length === 0);
   const [runeLinkInput, setRuneLinkInput] = useState('');
+  const [importing, setImporting] = useState(false);
 
   const filteredContacts = useMemo(() => {
     const q = contactSearch.trim().toLowerCase();
@@ -46,19 +57,29 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
   const handleCreate = () => {
     if (!selectedContact) return;
-    onCreateChat(selectedContact, chatType, chatTitle.trim() || undefined);
+    onCreateChat(
+      selectedContact,
+      chatType,
+      chatTitle.trim() || undefined,
+      chatType === 'common' ? selectedNodeId || undefined : undefined,
+    );
     onClose();
   };
 
-  const handleAddContact = (e: React.FormEvent) => {
+  const handleAddContact = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = runeLinkInput.trim();
-    if (!trimmed) return;
-    const added = onImportContactRune(trimmed);
-    if (added) {
-      setSelectedContactId(added.id);
+    if (!trimmed || importing) return;
+    setImporting(true);
+    try {
+      const added = await onImportContactRune(trimmed);
       setRuneLinkInput('');
-      setShowImportRune(false);
+      if (added) {
+        setSelectedContactId(added.id);
+        setShowImportRune(false);
+      }
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -95,7 +116,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
         {showImportRune && (
           <form
-            onSubmit={handleAddContact}
+            onSubmit={(e) => void handleAddContact(e)}
             style={{ display: 'flex', gap: 6, marginBottom: 10, animation: 'slideDown 0.16s var(--ease-out)' }}
           >
             <input
@@ -110,7 +131,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
               type="submit"
               className="btn-primary"
               style={{ height: 34, padding: '0 12px', fontSize: 12 }}
-              disabled={!runeLinkInput.trim()}
+              disabled={importing || !runeLinkInput.trim()}
             >
               <Plus size={13} />
               <span>{t('add')}</span>
@@ -145,7 +166,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                 <div className="avatar-wrap">
                   <AvatarMark
                     name={contact.displayName}
-                    runeId={contact.devices[0]?.runeId}
+                    crystalSeed={contact.runeId || contact.id}
                     size={28}
                   />
                   <span className={`status-dot ${contact.status}`} style={{ width: 8.5, height: 8.5 }} />
@@ -227,6 +248,40 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             );
           })}
         </div>
+
+        {chatType === 'common' && nodes.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
+              {locale === 'en' ? 'Delivery & History Node' : 'Нода доставки и истории ЛС'}
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {nodes.map((node) => {
+                const active = node.id === selectedNodeId;
+                return (
+                  <button
+                    type="button"
+                    key={node.id}
+                    className="selectable-row"
+                    style={{
+                      padding: '6px 10px',
+                      borderColor: active ? 'var(--gold-border)' : 'var(--border)',
+                      background: active ? 'var(--gold-soft)' : 'var(--bg-canvas)',
+                    }}
+                    onClick={() => setSelectedNodeId(node.id)}
+                  >
+                    <Server size={12.5} color={active ? 'var(--gold-hover)' : 'var(--text-muted)'} />
+                    <span style={{ fontSize: 12, color: 'var(--text-strong)', flex: 1 }}>
+                      {node.name}
+                    </span>
+                    <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                      {node.address}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <p style={{ margin: '10px 0 0', fontSize: 11.5, color: 'var(--text-muted)' }}>
           {t('newDmFooterHint')}

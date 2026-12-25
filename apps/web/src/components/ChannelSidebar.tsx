@@ -353,11 +353,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                                     <div className={isSpeaking ? 'voice-speaking-wrap' : undefined}>
                                       <AvatarMark
                                         name={member.displayName}
-                                        runeId={
-                                          isSelf
-                                            ? currentUser.devices[0]?.runeId
-                                            : member.devices[0]?.runeId
-                                        }
+                                        crystalSeed={isSelf ? currentUser.runeId : member.id}
                                         size={21}
                                         ringColor={isSpeaking ? 'var(--gold)' : undefined}
                                       />
@@ -643,7 +639,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                         <div className="avatar-wrap">
                           <AvatarMark
                             name={contact.displayName}
-                            runeId={contact.devices[0]?.runeId}
+                            crystalSeed={contact.runeId || contact.id}
                             size={26}
                           />
                           <span
@@ -998,7 +994,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           <div className="avatar-wrap">
             <AvatarMark
               name={currentUser.displayName}
-              runeId={currentUser.devices[0]?.runeId}
+              crystalSeed={currentUser.runeId}
               size={34}
             />
             <span className={`status-dot ${currentUser.status}`} />

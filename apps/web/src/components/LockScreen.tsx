@@ -272,7 +272,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                     >
                       <AvatarMark
                         name={profile.displayName}
-                        runeId={profile.devices[0]?.runeId}
+                        crystalSeed={profile.runeId}
                         size={26}
                       />
                       <span

@@ -27,6 +27,7 @@ import {
   Plus,
   Radio,
   Search,
+  Server,
   ShieldAlert,
   Trash2,
   UserPlus,
@@ -86,6 +87,7 @@ interface ChatHallProps {
   onOpenSearch: () => void;
   onOpenAddServer: () => void;
   onOpenNewChat: () => void;
+  onOpenNodes?: () => void;
   onCopyContactRune: () => void;
   onForwardMessage: (msg: ChatMessage) => void;
   onSendMessage: (
@@ -371,6 +373,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onOpenSearch,
   onOpenAddServer,
   onOpenNewChat,
+  onOpenNodes,
   onCopyContactRune,
   onForwardMessage,
   onSendMessage,
@@ -592,10 +595,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             gap: 18,
           }}
         >
-          <div style={{ width: 220, height: 220 }}>
+          <div style={{ width: 'min(360px, 44vh)', height: 'min(360px, 44vh)', maxWidth: '80vw' }}>
             <RuneCrystal3D
               seed={currentUser.runeId}
-              cameraDistance={9.2}
+              cameraDistance={10.8}
+              minDistance={8.6}
               interactive
               ariaLabel={currentUser.displayName}
             />
@@ -650,6 +654,12 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               <UserPlus size={14} />
               <span>{t('addByRuneBtn')}</span>
             </button>
+            {onOpenNodes && (
+              <button type="button" className="btn-ghost" onClick={onOpenNodes}>
+                <Server size={14} />
+                <span>{locale === 'en' ? 'Connect Node' : 'Подключить ноду'}</span>
+              </button>
+            )}
           </div>
         </div>
       </main>
@@ -930,6 +940,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                   >
                     <AvatarMark
                       name={msg.senderName}
+                      crystalSeed={isOwn ? currentUser.runeId : msg.senderId !== 'system' ? msg.senderId : undefined}
                       runeId={isOwn ? selfRuneId : undefined}
                       size={36}
                     />

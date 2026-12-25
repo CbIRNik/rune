@@ -536,6 +536,17 @@ impl DaemonEngine {
         control: PeerChatControlKind,
         allow_mailbox_fallback: bool,
     ) {
+        self.send_peer_control_or_mailbox_via(peer, control, allow_mailbox_fallback, None)
+            .await;
+    }
+
+    async fn send_peer_control_or_mailbox_via(
+        &mut self,
+        peer: &RuneId,
+        control: PeerChatControlKind,
+        allow_mailbox_fallback: bool,
+        preferred_node: Option<&NodeEndpoint>,
+    ) {
         if self.send_peer_chat_control(peer, control.clone()).await.is_ok() {
             return;
         }
@@ -544,7 +555,8 @@ impl DaemonEngine {
         }
         let target_opt = self.profiles.active_session().and_then(|s| {
             let f = s.social_graph.friends.get(peer)?;
-            Some((f.routing_hints.first()?.clone(), f.x25519_pubkey?))
+            let node = resolve_peer_mailbox_node(&s.social_graph, peer, preferred_node)?;
+            Some((node, f.x25519_pubkey?))
         });
         if let Some((node, x25519)) = target_opt {
             let payload = MailboxWirePayload::PeerControl { control };
@@ -572,6 +584,18 @@ impl DaemonEngine {
         peer: &RuneId,
         chat_level: PrivacyLevel,
         title: Option<String>,
+    ) -> Result<DmChatRecord, DaemonError> {
+        self.create_dm_chat_with_node(peer, chat_level, title, None)
+            .await
+    }
+
+    /// Creates a new DM chat under `peer` optionally binding a chosen `primary_node` for `Common` mailbox delivery.
+    pub async fn create_dm_chat_with_node(
+        &mut self,
+        peer: &RuneId,
+        chat_level: PrivacyLevel,
+        title: Option<String>,
+        primary_node: Option<NodeEndpoint>,
     ) -> Result<DmChatRecord, DaemonError> {
         let now = unix_now();
         {
@@ -615,12 +639,18 @@ impl DaemonEngine {
                     .active_session_mut()
                     .ok_or(DaemonError::ProfileLocked)?;
                 s.social_graph.dm_chats.insert(chat_id, record.clone());
+                if let Some(ref chosen) = primary_node
+                    && let Some(friend) = s.social_graph.friends.get_mut(peer)
+                {
+                    friend.routing_hints.retain(|n| n.node_id != chosen.node_id);
+                    friend.routing_hints.insert(0, chosen.clone());
+                }
             }
             self.profiles.save_active_social_graph(now).await?;
         }
 
         let allow_mb = chat_level == PrivacyLevel::Common;
-        self.send_peer_control_or_mailbox(
+        self.send_peer_control_or_mailbox_via(
             peer,
             PeerChatControlKind::CreateDmChat {
                 chat_id,
@@ -628,6 +658,7 @@ impl DaemonEngine {
                 title: title.clone(),
             },
             allow_mb,
+            primary_node.as_ref(),
         )
         .await;
 
@@ -850,7 +881,7 @@ impl DaemonEngine {
 
         let allow_mb = chat_level == PrivacyLevel::Common;
         for (peer, welcome_bytes) in welcomes_by_peer {
-            self.send_peer_control_or_mailbox(
+            self.send_peer_control_or_mailbox_via(
                 &peer,
                 PeerChatControlKind::GroupConfigUpdate {
                     config: Box::new(cfg.clone()),
@@ -858,6 +889,7 @@ impl DaemonEngine {
                     commit_bytes: None,
                 },
                 allow_mb,
+                cfg.primary_node.as_ref(),
             )
             .await;
         }
@@ -1302,7 +1334,7 @@ impl DaemonEngine {
             if *peer == my_id {
                 continue;
             }
-            self.send_peer_control_or_mailbox(
+            self.send_peer_control_or_mailbox_via(
                 peer,
                 PeerChatControlKind::GroupEnvelope {
                     group_id: *group_id,
@@ -1312,6 +1344,7 @@ impl DaemonEngine {
                     expires_at,
                 },
                 allow_mb,
+                cfg.primary_node.as_ref(),
             )
             .await;
         }
@@ -1889,16 +1922,65 @@ impl DaemonEngine {
                 .profiles
                 .active_session_mut()
                 .ok_or(DaemonError::ProfileLocked)?;
-            if !s
+            let external = !is_loopback_node(&node);
+            if let Some(pos) = s
                 .social_graph
                 .known_nodes
                 .iter()
-                .any(|n| n.node_id == node.node_id)
+                .position(|n| n.node_id == node.node_id)
             {
+                s.social_graph.known_nodes[pos] = node;
+                if external && pos > 0 {
+                    let ep = s.social_graph.known_nodes.remove(pos);
+                    s.social_graph.known_nodes.insert(0, ep);
+                }
+            } else if external {
+                // External/private nodes automatically become primary ahead of embedded loopback.
+                s.social_graph.known_nodes.insert(0, node);
+            } else {
                 s.social_graph.known_nodes.push(node);
             }
         }
         self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn set_primary_node(&mut self, node_id: rune_proto::NodeId) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let pos = s
+                .social_graph
+                .known_nodes
+                .iter()
+                .position(|n| n.node_id == node_id)
+                .ok_or_else(|| DaemonError::InvalidState("node not found in known_nodes".into()))?;
+            let ep = s.social_graph.known_nodes.remove(pos);
+            s.social_graph.known_nodes.insert(0, ep);
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn remove_known_node(&mut self, node_id: rune_proto::NodeId) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph.known_nodes.retain(|n| n.node_id != node_id);
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn check_node_info(
+        &self,
+        node: &NodeEndpoint,
+    ) -> Result<(crate::node_client::RemoteNodeInfo, u32), DaemonError> {
+        let start = std::time::Instant::now();
+        let info = self.node_client.get_info(node).await?;
+        let ping_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        Ok((info, ping_ms))
     }
 
     pub async fn sync_vault_to_node(&mut self, node: &NodeEndpoint) -> Result<(), DaemonError> {
@@ -3647,7 +3729,7 @@ impl DaemonEngine {
             let x = friend
                 .x25519_pubkey
                 .ok_or_else(|| DaemonError::InvalidState("friend missing X25519 pubkey".into()))?;
-            let node = friend.routing_hints.first().cloned();
+            let node = resolve_peer_mailbox_node(&s.social_graph, peer, None);
             let resolved_level = if let Some(cid) = chat_id {
                 if self.ephemeral_super_secret_chats.get(&cid) == Some(peer) {
                     PrivacyLevel::SuperSecret
@@ -4820,8 +4902,9 @@ impl DaemonEngine {
                         continue;
                     }
                     // Reject Common DMs from strangers & enforce shared chat_level!
+                    let mut created_chat_event = None;
                     let chat_level = {
-                        let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
+                        let s = self.profiles.active_session_mut().ok_or(DaemonError::ProfileLocked)?;
                         let is_friend = s.social_graph.friends.contains_key(&item.sender_pubkey)
                             || item.sender_pubkey == s.identity.rune_id();
                         if !is_friend {
@@ -4831,6 +4914,25 @@ impl DaemonEngine {
                             if let Some(rec) = s.social_graph.dm_chats.get(&cid) {
                                 rec.chat_level
                             } else {
+                                s.social_graph.dm_chats.insert(
+                                    cid,
+                                    DmChatRecord {
+                                        chat_id: cid,
+                                        peer: item.sender_pubkey,
+                                        chat_level: PrivacyLevel::Common,
+                                        title: None,
+                                        local_alias: None,
+                                        pinned: false,
+                                        sort_order: 0,
+                                        created_at,
+                                    },
+                                );
+                                created_chat_event = Some(DaemonEvent::DmChatCreated {
+                                    chat_id: cid,
+                                    peer: item.sender_pubkey,
+                                    chat_level: PrivacyLevel::Common,
+                                    title: None,
+                                });
                                 PrivacyLevel::Common
                             }
                         } else if let Some(f) = s.social_graph.friends.get(&item.sender_pubkey) {
@@ -4839,6 +4941,10 @@ impl DaemonEngine {
                             PrivacyLevel::Common
                         }
                     };
+                    if let Some(ev) = created_chat_event {
+                        let _ = self.profiles.save_active_social_graph(unix_now()).await;
+                        let _ = self.events_tx.send(ev);
+                    }
                     if validate_message_level(chat_level, PrivacyLevel::Common).is_err() {
                         continue;
                     }
@@ -4881,6 +4987,43 @@ impl DaemonEngine {
 
         Ok((dms, welcomes))
     }
+}
+
+pub fn is_loopback_node(ep: &NodeEndpoint) -> bool {
+    if let Some(url) = ep.api_url.as_deref() {
+        let lower = url.to_ascii_lowercase();
+        if lower.contains("://127.0.0.1")
+            || lower.contains("://localhost")
+            || lower.contains("://[::1]")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_peer_mailbox_node(
+    graph: &rune_proto::SocialGraph,
+    peer: &RuneId,
+    preferred: Option<&NodeEndpoint>,
+) -> Option<NodeEndpoint> {
+    if let Some(pref) = preferred {
+        return Some(pref.clone());
+    }
+    if let Some(friend) = graph.friends.get(peer)
+        && let Some(ext) = friend.routing_hints.iter().find(|n| !is_loopback_node(n))
+    {
+        return Some(ext.clone());
+    }
+    if let Some(ext) = graph.known_nodes.iter().find(|n| !is_loopback_node(n)) {
+        return Some(ext.clone());
+    }
+    if let Some(friend) = graph.friends.get(peer)
+        && let Some(any_hint) = friend.routing_hints.first()
+    {
+        return Some(any_hint.clone());
+    }
+    graph.known_nodes.first().cloned()
 }
 
 fn verify_guild_config_chain_or_genesis(cfg: &GuildConfig) -> Result<(), DaemonError> {

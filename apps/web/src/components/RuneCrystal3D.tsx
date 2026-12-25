@@ -30,8 +30,12 @@ interface RuneCrystal3DProps {
   overrides?: CrystalOpticalOverrides;
   /** Enable pointer drag orbit & wheel zoom. Default `true`. */
   interactive?: boolean;
-  /** Camera distance (`8.2..10.5`). Default `9.4`. */
+  /** Initial camera distance (`9.5..12.0`). Default `10.6`. */
   cameraDistance?: number;
+  /** Minimum zoom distance to prevent clipping floating shards. Default `8.4`. */
+  minDistance?: number;
+  /** Maximum zoom-out distance. Default `14.5`. */
+  maxDistance?: number;
   /** Optional CSS class for sizing/framing. */
   className?: string;
   style?: React.CSSProperties;
@@ -117,6 +121,30 @@ function mat3TransposeMulVec(m: Float32Array, x: number, y: number, z: number): 
     m[4] * x + m[5] * y + m[6] * z,
     m[8] * x + m[9] * y + m[10] * z,
   ];
+}
+
+function computeMeshMaxRadius(positions: ArrayLike<number>): number {
+  let maxR2 = 0;
+  for (let i = 0; i < positions.length; i += 3) {
+    const x = positions[i];
+    const y = positions[i + 1];
+    const z = positions[i + 2];
+    const r2 = x * x + y * y + z * z;
+    if (r2 > maxR2) maxR2 = r2;
+  }
+  return Math.sqrt(maxR2);
+}
+
+function computeGemBoundingRadius(gem: GeneratedGem): number {
+  let maxR = computeMeshMaxRadius(gem.outerMesh.positions);
+  for (const sh of gem.floatingShards) {
+    const anchorR = Math.hypot(sh.anchor[0], sh.anchor[1], sh.anchor[2]);
+    const driftR = Math.abs(sh.floatAnim[0]) * Math.hypot(sh.driftDir[0], sh.driftDir[1], sh.driftDir[2]);
+    const shardR = computeMeshMaxRadius(sh.mesh.positions);
+    const total = anchorR + driftR + shardR;
+    if (total > maxR) maxR = total;
+  }
+  return Math.max(1.1, maxR);
 }
 
 // ============================================================================
@@ -660,7 +688,9 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
   gem: externalGem,
   overrides,
   interactive = true,
-  cameraDistance = 9.2,
+  cameraDistance = 10.6,
+  minDistance = 8.4,
+  maxDistance = 14.5,
   className,
   style,
   ariaLabel = '3D Crystal Rune Relic',
@@ -995,9 +1025,22 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     const ro = new ResizeObserver(resize);
     ro.observe(canvas);
 
+    const boundingR = computeGemBoundingRadius(gem);
+    const halfFovy = (38 * Math.PI) / 360;
+    const calcSafeMinDist = (): number => {
+      const aspect =
+        canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : 1.0;
+      const minHalfAngle =
+        aspect < 1.0 ? Math.atan(Math.tan(halfFovy) * aspect) : halfFovy;
+      const fitDist = (boundingR + 0.16) / Math.sin(Math.max(0.12, minHalfAngle));
+      return Math.max(7.8, minDistance, fitDist);
+    };
+
     let yaw = 0.28;
     let pitch = 0.18;
-    let dist = cameraDistance;
+    let effectiveMinDist = calcSafeMinDist();
+    let effectiveMaxDist = Math.max(effectiveMinDist + 4.5, maxDistance);
+    let dist = Math.max(effectiveMinDist * 1.05, Math.min(effectiveMaxDist, cameraDistance));
     let velYaw = 0;
     let velPitch = 0;
     let dragging = false;
@@ -1008,6 +1051,21 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     let isVisible = true;
     let disposed = false;
     let rafId = 0;
+
+    const refreshBounds = () => {
+      effectiveMinDist = calcSafeMinDist();
+      effectiveMaxDist = Math.max(effectiveMinDist + 4.5, maxDistance);
+      if (dist < effectiveMinDist) dist = effectiveMinDist;
+      if (dist > effectiveMaxDist) dist = effectiveMaxDist;
+    };
+
+    const resizeWithBounds = () => {
+      resize();
+      refreshBounds();
+    };
+    ro.disconnect();
+    const roBounds = new ResizeObserver(resizeWithBounds);
+    roBounds.observe(canvas);
 
     const onPointerDown = (e: PointerEvent) => {
       if (!interactive) return;
@@ -1037,7 +1095,7 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     const onWheel = (e: WheelEvent) => {
       if (!interactive) return;
       e.preventDefault();
-      dist = Math.max(4.4, Math.min(13.0, dist + e.deltaY * 0.0042));
+      dist = Math.max(effectiveMinDist, Math.min(effectiveMaxDist, dist + e.deltaY * 0.0042));
     };
 
     if (interactive) {
@@ -1337,7 +1395,7 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     return () => {
       disposed = true;
       window.cancelAnimationFrame(rafId);
-      ro.disconnect();
+      roBounds.disconnect();
       io.disconnect();
       if (interactive) {
         canvas.removeEventListener('pointerdown', onPointerDown);
@@ -1361,7 +1419,7 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       for (const p of programs) gl.deleteProgram(p);
       for (const s of shaders) gl.deleteShader(s);
     };
-  }, [gem, interactive, cameraDistance]);
+  }, [gem, interactive, cameraDistance, minDistance, maxDistance]);
 
   if (webglFailed) {
     return (

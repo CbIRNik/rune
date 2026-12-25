@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useI18n } from '../i18n';
+import { generateGem } from '../runeGen';
 import { PairedDevice, PresenceStatus } from '../types/rune';
 import { CarvedRuneSlot } from './CarvedRunes';
 import { RuneCrystal3D } from './RuneCrystal3D';
@@ -35,7 +36,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
   onSelectSlot,
   footerAction,
 }) => {
-  const { t, statusLabel, runeName } = useI18n();
+  const { t, statusLabel } = useI18n();
   const [hoveredSlot, setHoveredSlot] = useState<number | null>(null);
 
   const slots: Array<PairedDevice | null> = Array.from(
@@ -45,7 +46,10 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
 
   const inspectedIndex = hoveredSlot ?? selectedSlotIndex ?? 0;
   const inspectedDevice = slots[inspectedIndex] ?? null;
-  const primaryRuneId = devices[0]?.runeId;
+  const inspectedGem = useMemo(
+    () => (inspectedDevice ? generateGem(`device:${inspectedDevice.id}`) : null),
+    [inspectedDevice],
+  );
   const seed = crystalSeed ?? displayName;
 
   return (
@@ -54,7 +58,8 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
         <div className="profile-banner-crystal">
           <RuneCrystal3D
             seed={seed}
-            cameraDistance={8.8}
+            cameraDistance={10.4}
+            minDistance={8.6}
             interactive
             ariaLabel={`${t('crystalPersonalRelicTag')} — ${displayName}`}
           />
@@ -64,7 +69,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
           <div className="avatar-wrap">
             <AvatarMark
               name={displayName}
-              runeId={primaryRuneId}
+              crystalSeed={seed}
               size={64}
               ringColor="rgba(160, 132, 71, 0.45)"
             />
@@ -106,7 +111,9 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
                 onMouseLeave={() => setHoveredSlot(null)}
               >
                 <CarvedRuneSlot
-                  runeId={dev ? dev.runeId : null}
+                  runeId={null}
+                  deviceSeed={dev ? dev.id : null}
+                  deviceLabel={dev?.label}
                   size={idx === 0 ? 'lg' : 'md'}
                   selected={selectedSlotIndex === idx}
                   justForged={forgedSlotIndex === idx}
@@ -128,7 +135,8 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
             {inspectedDevice ? (
               <>
                 <span className="rune-lore-name">
-                  {inspectedDevice.label} · {runeName(inspectedDevice.runeId)}
+                  {inspectedDevice.label}
+                  {inspectedGem ? ` · ${inspectedGem.cut} / ${inspectedGem.palette.kind}` : ''}
                 </span>
                 <span className="rune-lore-desc">
                   {inspectedDevice.lastSeen}

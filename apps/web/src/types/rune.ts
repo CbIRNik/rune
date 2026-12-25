@@ -422,9 +422,14 @@ export interface NodeDescriptor {
   address: string;
   mode: 'private' | 'public';
   isHome?: boolean;
+  isEmbedded?: boolean;
+  reachable?: boolean;
   pingMs: number;
   uptime: string;
   maxBlobMb: number;
+  currentGuilds?: number;
+  maxGuilds?: number;
+  runeLink?: string;
   vaultStored?: boolean;
   nodeEndpoint?: {
     node_id: string;

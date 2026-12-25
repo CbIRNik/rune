@@ -104,24 +104,39 @@ export function formatNodeHost(ep: NodeEndpointWire): string {
   return `${ep.node_id.slice(0, 10)}…`;
 }
 
+export function isLoopbackEndpoint(ep: NodeEndpointWire): boolean {
+  const url = (ep.api_url || '').toLowerCase();
+  return (
+    url.includes('://127.0.0.1') ||
+    url.includes('://localhost') ||
+    url.includes('://[::1]')
+  );
+}
+
 export function nodeEndpointToDescriptor(
   ep: NodeEndpointWire,
   idx: number,
   isHome: boolean,
   vaultNodes: NodeEndpointWire[],
+  embeddedNodeId?: string,
 ): NodeDescriptor {
   const host = formatNodeHost(ep);
-  const isLocal =
-    host.startsWith('127.0.0.1') || host.startsWith('localhost') || host.startsWith('[::1]');
+  const isLocal = isLoopbackEndpoint(ep);
+  const isEmbedded = Boolean(embeddedNodeId && ep.node_id === embeddedNodeId);
   return {
     id: ep.node_id,
-    name: isLocal ? 'Local Rune Node' : `Node ${ep.node_id.slice(0, 8)}`,
+    name: isEmbedded
+      ? 'Local Rune Node'
+      : isLocal
+        ? 'Localhost Node'
+        : host,
     address: ep.api_url || host,
     mode: isLocal ? 'private' : 'public',
     isHome,
+    isEmbedded,
     pingMs: isLocal ? 1 : 28 + idx * 7,
-    uptime: isLocal ? '100%' : '99.8%',
-    maxBlobMb: isLocal ? 100 : 25,
+    uptime: isLocal ? '100%' : '—',
+    maxBlobMb: isLocal ? 100 : 50,
     vaultStored: vaultNodes.some((n) => n.node_id === ep.node_id),
     nodeEndpoint: ep,
   };
@@ -185,23 +200,31 @@ export function hydrateWorkspaceSnapshot(
     devices: [selfDevice],
   };
 
-  // Build known nodes list (deduplicated by node_id), ensuring embedded local node appears if present
+  // Build known nodes list in persisted priority order (index 0 = Primary node for guilds, DMs, groups).
+  // External/private nodes in `known_nodes` ALWAYS keep priority ahead of the embedded loopback node!
   const nodeMap = new Map<string, NodeEndpointWire>();
-  if (embeddedNode) {
-    nodeMap.set(embeddedNode.node_id, embeddedNode);
-  }
   for (const ep of snap.social_graph.known_nodes ?? []) {
     nodeMap.set(ep.node_id, ep);
   }
   for (const g of snap.guilds) {
-    nodeMap.set(g.primary_node.node_id, g.primary_node);
-    for (const b of g.backup_nodes) nodeMap.set(b.node_id, b);
+    if (!nodeMap.has(g.primary_node.node_id)) {
+      nodeMap.set(g.primary_node.node_id, g.primary_node);
+    }
+    for (const b of g.backup_nodes) {
+      if (!nodeMap.has(b.node_id)) nodeMap.set(b.node_id, b);
+    }
   }
   const vaultManual = snap.social_graph.vault_config?.manual_nodes ?? [];
-  for (const vn of vaultManual) nodeMap.set(vn.node_id, vn);
+  for (const vn of vaultManual) {
+    if (!nodeMap.has(vn.node_id)) nodeMap.set(vn.node_id, vn);
+  }
+  if (embeddedNode && !nodeMap.has(embeddedNode.node_id)) {
+    nodeMap.set(embeddedNode.node_id, embeddedNode);
+  }
 
-  const nodes = Array.from(nodeMap.values()).map((ep, idx) =>
-    nodeEndpointToDescriptor(ep, idx, idx === 0, vaultManual),
+  const orderedNodes = Array.from(nodeMap.values());
+  const nodes = orderedNodes.map((ep, idx) =>
+    nodeEndpointToDescriptor(ep, idx, idx === 0, vaultManual, embeddedNode?.node_id),
   );
 
   // Contacts from SocialGraph.friends

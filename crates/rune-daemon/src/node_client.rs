@@ -27,6 +27,14 @@ pub struct RemoteNodeInfo {
     pub max_inline_event_kb: u32,
     pub allow_public_vaults: bool,
     pub accepting_new_guilds: bool,
+    #[serde(default)]
+    pub relay_mode: String,
+    #[serde(default)]
+    pub storage_mode: String,
+    #[serde(default)]
+    pub current_guilds: u32,
+    #[serde(default)]
+    pub max_guilds: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]

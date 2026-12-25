@@ -41,7 +41,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onRevokeDevice,
   onNotify,
 }) => {
-  const { locale, t, statusLabel, runeName } = useI18n();
+  const { locale, t, statusLabel } = useI18n();
   const [section, setSection] = useState<ProfileSection>('card');
   const [selectedSlot, setSelectedSlot] = useState<number>(0);
   const [forgedSlot, setForgedSlot] = useState<number | null>(null);
@@ -67,18 +67,6 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
-
-  const selectedDevice = profile.devices[selectedSlot] ?? null;
-
-  const handleAssignDeviceRune = (runeId: string) => {
-    if (!selectedDevice) return;
-    const nextDevices = profile.devices.map((d, idx) =>
-      idx === selectedSlot ? { ...d, runeId } : d,
-    );
-    onUpdateProfile({ devices: nextDevices });
-    setForgedSlot(selectedSlot);
-    window.setTimeout(() => setForgedSlot(null), 520);
-  };
 
   const handleCopy = (kind: 'personal' | 'device', value: string) => {
     navigator.clipboard?.writeText(value).catch(() => {});
@@ -276,7 +264,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                             }}
                             onClick={() => setSelectedSlot(idx)}
                           >
-                            <CarvedRuneGlyph runeId={dev.runeId} size={22} glowing />
+                            <CarvedRuneGlyph deviceSeed={dev.id} size={22} glowing />
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div
                                 style={{
@@ -304,29 +292,20 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       })}
                     </div>
 
-                    {selectedDevice && (
-                      <div style={{ marginTop: 11, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
-                        <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 7 }}>
-                          {t('deviceGlyphHeading')} «{selectedDevice.label}»
-                        </div>
-                        <div className="rune-mini-strip">
-                          {CARVED_RUNES.map((rune) => {
-                            const active = selectedDevice.runeId === rune.id;
-                            return (
-                              <button
-                                type="button"
-                                key={rune.id}
-                                className={`rune-mini-btn ${active ? 'active' : ''}`}
-                                onClick={() => handleAssignDeviceRune(rune.id)}
-                                title={runeName(rune.id)}
-                              >
-                                <CarvedRuneGlyph runeId={rune.id} size={22} glowing />
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
+                    <div
+                      style={{
+                        marginTop: 10,
+                        paddingTop: 9,
+                        borderTop: '1px solid var(--border-subtle)',
+                        fontSize: 11.5,
+                        color: 'var(--text-muted)',
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {locale === 'en'
+                        ? 'Each paired device automatically receives a unique cryptographic Device Rune derived from its hardware key.'
+                        : 'Для каждого привязанного устройства руна генерируется автоматически из его ключа и не может быть изменена вручную.'}
+                    </div>
                   </div>
 
                   <div style={{ display: 'flex', gap: 8 }}>
@@ -377,7 +356,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       <RuneCrystal3D
                         seed={profile.runeId}
                         gem={personalGem}
-                        cameraDistance={9.2}
+                        cameraDistance={10.6}
+                        minDistance={8.6}
                         interactive
                         ariaLabel={`${t('crystalPersonalRelicTag')} — ${profile.displayName}`}
                       />
@@ -452,7 +432,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <div key={dev.id} className="device-row-card">
                     <div className="device-row-left">
                       <div className="device-rune-badge">
-                        <CarvedRuneGlyph runeId={dev.runeId} size={24} glowing />
+                        <CarvedRuneGlyph deviceSeed={dev.id} size={24} glowing />
                       </div>
                       <div>
                         <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>

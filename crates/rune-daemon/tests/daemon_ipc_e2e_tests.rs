@@ -504,6 +504,7 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
             peer: bob_id,
             chat_level: PrivacyLevel::Secret,
             title: Some("Secret Subchat".into()),
+            primary_node: None,
         },
     )
     .await;
@@ -932,6 +933,288 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
     .await;
     assert!(backup_filename.ends_with(".rune-profile"));
     assert!(!backup_b64.is_empty());
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    node_task.abort();
+}
+
+#[tokio::test]
+async fn private_node_dm_group_and_node_management_over_ipc() {
+    let dir = tempfile::tempdir().unwrap();
+    let node_dir = tempfile::tempdir().unwrap();
+    let (node_ep, node_task) = spawn_node(&node_dir).await;
+
+    let alice_ipc = spawn_ipc_daemon(&dir, "alice-priv").await;
+    let bob_ipc = spawn_ipc_daemon(&dir, "bob-priv").await;
+
+    let mut alice_ws = connect_ws(alice_ipc.addr, &alice_ipc.token, Some("http://localhost:5173")).await;
+    let mut bob_ws = connect_ws(bob_ipc.addr, &bob_ipc.token, Some("http://127.0.0.1:5173")).await;
+
+    for (ws, name) in [(&mut alice_ws, "alice-priv"), (&mut bob_ws, "bob-priv")] {
+        send_cmd(
+            ws,
+            &ClientCommand::Handshake {
+                client_name: name.into(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())).await;
+    }
+
+    // 1. Create accounts for Alice & Bob (NO P2P address exchange — pure shared private node!)
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Alice Private".into(),
+            local_password: "alice-pass-1".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let alice_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Bob Private".into(),
+            local_password: "bob-pass-1".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let bob_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    // 2. Connect private node on both Alice and Bob, check live NodeInfo, and test SetPrimaryNode / RemoveKnownNode
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CheckNodeInfo {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let (reachable, rune_link) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::NodeInfo {
+            node_id,
+            reachable,
+            rune_link,
+            ..
+        } if node_id == node_ep.node_id => Some((reachable, rune_link)),
+        _ => None,
+    })
+    .await;
+    assert!(reachable);
+    assert!(rune_link.starts_with("rune://node/"));
+
+    // Bob connects the exact same private node via its rune://node/... link!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::ImportRuneLink { link: rune_link },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    // Add a dummy second node on Alice, switch primary, then remove it
+    let dummy_node = NodeEndpoint {
+        node_id: rune_proto::NodeId(rune_proto::PublicKeyBytes([0x42; 32])),
+        api_url: Some("http://10.99.99.99:8443".into()),
+        direct_addrs: vec![],
+        relay_url: None,
+    };
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::AddKnownNode {
+            node: dummy_node.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SetPrimaryNode {
+            node_id: node_ep.node_id,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::RemoveKnownNode {
+            node_id: dummy_node.node_id,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(&mut alice_ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let snap = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(snap.social_graph.known_nodes.len(), 1);
+    assert_eq!(snap.social_graph.known_nodes[0].node_id, node_ep.node_id);
+
+    // 3. Exchange personal runes (with NO P2P addresses registered!) + Bob publishes KeyPackages on private node
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::GenerateContactRune {
+            routing_hints: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let alice_rune = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ContactRuneGenerated { link } => Some(link),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::GenerateContactRune {
+            routing_hints: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let bob_rune = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ContactRuneGenerated { link } => Some(link),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(&mut alice_ws, &ClientCommand::ImportRuneLink { link: bob_rune }).await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+    send_cmd(&mut bob_ws, &ClientCommand::ImportRuneLink { link: alice_rune }).await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    for _ in 0..2 {
+        send_cmd(
+            &mut bob_ws,
+            &ClientCommand::PublishKeyPackage {
+                node: node_ep.clone(),
+            },
+        )
+        .await;
+        let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+    }
+
+    // 4. Alice creates a Common DM explicitly on the private node and sends a message -> Bob receives via SyncMailbox!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateDmChat {
+            peer: bob_id,
+            chat_level: PrivacyLevel::Common,
+            title: Some("Private Node DM".into()),
+            primary_node: Some(node_ep.clone()),
+        },
+    )
+    .await;
+    let dm_chat_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::DmChatCreated { chat_id, .. } => Some(chat_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: Some(dm_chat_id),
+            privacy_level: PrivacyLevel::Common,
+            body: "Hello over private node DM!".into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::MessageReceived { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::SyncMailbox {
+            node: node_ep.clone(),
+            after_seq: 0,
+        },
+    )
+    .await;
+    let bob_dm = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::MessageReceived { sender, body, .. } if sender == alice_id => Some(body),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_dm, "Hello over private node DM!");
+
+    // 5. Alice creates a Common Group on the private node and sends a message -> Bob receives via SyncMailbox!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateGroup {
+            name: "Private Node Squad".into(),
+            members: vec![bob_id],
+            chat_level: PrivacyLevel::Common,
+            primary_node: Some(node_ep.clone()),
+        },
+    )
+    .await;
+    let group_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::GroupCreated { group_id, .. } => Some(group_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendGroupMessage {
+            group_id,
+            body: "Group message via private node!".into(),
+            ttl_secs: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::MessageReceived { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::SyncMailbox {
+            node: node_ep.clone(),
+            after_seq: 0,
+        },
+    )
+    .await;
+    let bob_grp_msg = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::MessageReceived {
+            scope_id,
+            body,
+            ..
+        } if scope_id == format!("group:{}", group_id.0) => Some(body),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_grp_msg, "Group message via private node!");
 
     alice_ipc.handle.abort();
     bob_ipc.handle.abort();

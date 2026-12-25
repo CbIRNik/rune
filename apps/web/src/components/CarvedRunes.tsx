@@ -107,22 +107,33 @@ export function getRuneById(id: string): CarvedRuneDef {
 }
 
 interface CarvedRuneGlyphProps {
-  runeId: string;
+  runeId?: string;
+  /** Deterministic unique device seed — auto-generates an immutable device crystal. */
+  deviceSeed?: string;
   size?: number;
   glowing?: boolean;
 }
 
 /**
- * Renders the genuine WebGL2-rendered 3D `rune-gen` crystal for a given rune ID.
+ * Renders the genuine WebGL2-rendered 3D `rune-gen` crystal for a device or rune ID.
  */
 export const CarvedRuneGlyph: React.FC<CarvedRuneGlyphProps> = ({
   runeId,
+  deviceSeed,
   size = 26,
   glowing = true,
 }) => {
-  const rune = getRuneById(runeId);
-  // Render slightly fuller than the old stick glyph so the 3D crystal reads crisply
   const crystalPx = Math.round(size * 1.24);
+  if (deviceSeed) {
+    return (
+      <RuneCrystalIcon
+        seed={`device:${deviceSeed}`}
+        size={crystalPx}
+        dimmed={!glowing}
+      />
+    );
+  }
+  const rune = getRuneById(runeId ?? 'othala');
   return (
     <RuneCrystalIcon
       seed={`rune-archetype:${rune.id}`}
@@ -136,6 +147,9 @@ export const CarvedRuneGlyph: React.FC<CarvedRuneGlyphProps> = ({
 
 interface CarvedRuneSlotProps {
   runeId: string | null;
+  /** Deterministic unique device seed — auto-generates an immutable device crystal. */
+  deviceSeed?: string | null;
+  deviceLabel?: string;
   size?: 'md' | 'lg';
   selected?: boolean;
   justForged?: boolean;
@@ -148,13 +162,16 @@ interface CarvedRuneSlotProps {
  */
 export const CarvedRuneSlot: React.FC<CarvedRuneSlotProps> = ({
   runeId,
+  deviceSeed = null,
+  deviceLabel,
   size = 'md',
   selected = false,
   justForged = false,
   interactive = true,
   onClick,
 }) => {
-  const rune = runeId ? getRuneById(runeId) : null;
+  const filled = Boolean(deviceSeed || runeId);
+  const rune = !deviceSeed && runeId ? getRuneById(runeId) : null;
   const uid = useId().replace(/:/g, '');
   const cavityId = `sc-${uid}`;
   const basaltId = `bs-${uid}`;
@@ -164,14 +181,14 @@ export const CarvedRuneSlot: React.FC<CarvedRuneSlotProps> = ({
   return (
     <button
       type="button"
-      className={`rune-socket ${size} ${rune ? 'filled' : 'empty'} ${selected ? 'selected' : ''} ${justForged ? 'forged' : ''}`}
+      className={`rune-socket ${size} ${filled ? 'filled' : 'empty'} ${selected ? 'selected' : ''} ${justForged ? 'forged' : ''}`}
       style={{
         width: dim,
         height: dim,
         cursor: interactive ? 'pointer' : 'default',
       }}
       onClick={interactive ? onClick : undefined}
-      title={rune ? `${rune.name} — ${rune.title}` : 'Пустой слот'}
+      title={deviceLabel || (rune ? `${rune.name} — ${rune.title}` : 'Пустой слот')}
     >
       <svg
         className="rune-socket-bg"
@@ -200,14 +217,16 @@ export const CarvedRuneSlot: React.FC<CarvedRuneSlotProps> = ({
         />
         <path
           d="M25.5 7.5H54.5L72.5 25.5V54.5L54.5 72.5H25.5L7.5 54.5V25.5L25.5 7.5Z"
-          fill={rune ? `url(#${basaltId})` : '#030406'}
-          stroke={rune ? 'rgba(160, 132, 71, 0.28)' : 'rgba(255, 255, 255, 0.055)'}
+          fill={filled ? `url(#${basaltId})` : '#030406'}
+          stroke={filled ? 'rgba(160, 132, 71, 0.28)' : 'rgba(255, 255, 255, 0.055)'}
           strokeWidth="1.1"
         />
       </svg>
 
       <span className="rune-socket-glyph">
-        {rune ? (
+        {deviceSeed ? (
+          <RuneCrystalIcon seed={`device:${deviceSeed}`} size={crystalDim} />
+        ) : rune ? (
           <RuneCrystalIcon
             seed={`rune-archetype:${rune.id}`}
             cut={rune.crystalCut}

@@ -10,7 +10,7 @@ use crate::{
     identity::{
         DeviceCertificate, SocialGraph, UserPrivacySettings, UserProfileCard, VaultConfig,
     },
-    ids::{ChannelId, ChatId, GroupId, GuildId, MessageId, NodeEndpoint, RoleId, RuneId},
+    ids::{ChannelId, ChatId, GroupId, GuildId, MessageId, NodeEndpoint, NodeId, RoleId, RuneId},
     message::{ForwardMeta, LinkPreview, MentionTarget, ReceiptStatus, VoiceMessageMeta},
     privacy::{PrivacyLevel, WipePolicy},
     voice::VoiceState,
@@ -173,6 +173,8 @@ pub enum ClientCommand {
         chat_level: PrivacyLevel,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default)]
+        primary_node: Option<NodeEndpoint>,
     },
     /// Unilaterally lowers a DM chat's privacy level (`Secret -> Shadow -> Common`) in 1 click.
     DowngradeDmChat {
@@ -443,6 +445,18 @@ pub enum ClientCommand {
     AddKnownNode {
         node: NodeEndpoint,
     },
+    /// Moves a known node to position 0 (default primary node for new guilds, DMs, and groups).
+    SetPrimaryNode {
+        node_id: NodeId,
+    },
+    /// Removes a known node from the active profile's encrypted social graph.
+    RemoveKnownNode {
+        node_id: NodeId,
+    },
+    /// Probes live status, ping, and storage limits of a node via `rune-daemon` (bypasses browser CORS).
+    CheckNodeInfo {
+        node: NodeEndpoint,
+    },
     /// Updates encrypted vault replication settings (`Disabled` / `Manual` / `Auto` / `AutoAndManual`).
     UpdateVaultConfig {
         config: VaultConfig,
@@ -583,6 +597,19 @@ pub enum DaemonEvent {
     ProfileBackupExported {
         filename: String,
         bytes_b64: String,
+    },
+    NodeInfo {
+        node_id: NodeId,
+        reachable: bool,
+        ping_ms: Option<u32>,
+        max_blob_bytes: u64,
+        allow_public_vaults: bool,
+        accepting_new_guilds: bool,
+        relay_mode: String,
+        storage_mode: String,
+        current_guilds: u32,
+        max_guilds: u32,
+        rune_link: String,
     },
     Error {
         code: String,

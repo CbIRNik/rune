@@ -5,6 +5,7 @@ import {
   Hash,
   Lock,
   Search,
+  Server,
   Users,
   X,
 } from 'lucide-react';
@@ -15,6 +16,7 @@ import {
   DirectChat,
   GroupChat,
   Guild,
+  NodeDescriptor,
   PrivacyLevel,
 } from '../types/rune';
 import { PrivacyIcon } from './PrivacyIcon';
@@ -22,11 +24,13 @@ import { AvatarMark } from './RuneEmblem';
 
 interface CreateGroupModalProps {
   contacts: Contact[];
+  nodes: NodeDescriptor[];
   onClose: () => void;
   onCreateGroup: (
     name: string,
     members: Contact[],
     chatType: Exclude<PrivacyLevel, 'super_secret'>,
+    selectedNodeId?: string,
   ) => void;
 }
 
@@ -38,16 +42,20 @@ const GROUP_LEVELS: Array<Exclude<PrivacyLevel, 'super_secret'>> = [
 
 export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   contacts,
+  nodes,
   onClose,
   onCreateGroup,
 }) => {
-  const { t, privacyMeta, statusLabel } = useI18n();
+  const { locale, t, privacyMeta, statusLabel } = useI18n();
   const available = useMemo(() => contacts.filter((c) => !c.blocked), [contacts]);
   const [name, setName] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>(
     available.slice(0, 2).map((c) => c.id),
   );
-  const [chatType, setChatType] = useState<Exclude<PrivacyLevel, 'super_secret'>>('shadow');
+  const [chatType, setChatType] = useState<Exclude<PrivacyLevel, 'super_secret'>>('common');
+  const [selectedNodeId, setSelectedNodeId] = useState<string>(
+    nodes.find((n) => n.isHome)?.id ?? nodes[0]?.id ?? '',
+  );
 
   const toggleContact = (id: string) => {
     setSelectedIds((prev) =>
@@ -59,7 +67,12 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
     e.preventDefault();
     const chosen = available.filter((c) => selectedIds.includes(c.id));
     if (!name.trim() || chosen.length === 0) return;
-    onCreateGroup(name.trim(), chosen, chatType);
+    onCreateGroup(
+      name.trim(),
+      chosen,
+      chatType,
+      chatType === 'common' ? selectedNodeId || undefined : undefined,
+    );
     onClose();
   };
 
@@ -104,7 +117,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
                     <div className="avatar-wrap">
                       <AvatarMark
                         name={contact.displayName}
-                        runeId={contact.devices[0]?.runeId}
+                        crystalSeed={contact.runeId || contact.id}
                         size={26}
                       />
                       <span className={`status-dot ${contact.status}`} style={{ width: 8, height: 8 }} />
@@ -156,6 +169,40 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
               })}
             </div>
           </div>
+
+          {chatType === 'common' && nodes.length > 0 && (
+            <div>
+              <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
+                {locale === 'en' ? 'Group Storage Node' : 'Нода хранения группы'}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                {nodes.map((node) => {
+                  const active = node.id === selectedNodeId;
+                  return (
+                    <button
+                      type="button"
+                      key={node.id}
+                      className="selectable-row"
+                      style={{
+                        padding: '6px 10px',
+                        borderColor: active ? 'var(--gold-border)' : 'var(--border)',
+                        background: active ? 'var(--gold-soft)' : 'var(--bg-canvas)',
+                      }}
+                      onClick={() => setSelectedNodeId(node.id)}
+                    >
+                      <Server size={12.5} color={active ? 'var(--gold-hover)' : 'var(--text-muted)'} />
+                      <span style={{ fontSize: 12, color: 'var(--text-strong)', flex: 1 }}>
+                        {node.name}
+                      </span>
+                      <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                        {node.address}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="btn-ghost" onClick={onClose}>

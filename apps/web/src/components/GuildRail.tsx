@@ -1,5 +1,5 @@
 import React from 'react';
-import { Lock, Plus } from 'lucide-react';
+import { Lock, Plus, Server } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { Guild } from '../types/rune';
 import { GuildMark, RuneBrandMark } from './RuneEmblem';
@@ -9,9 +9,11 @@ interface GuildRailProps {
   guilds: Guild[];
   activeGuildId: string | null;
   dmUnreadTotal: number;
+  externalNodesCount: number;
   onSelectDmMode: () => void;
   onSelectGuild: (guildId: string) => void;
   onOpenAddServer: () => void;
+  onOpenNodes: () => void;
   onLockApp: () => void;
 }
 
@@ -20,12 +22,14 @@ export const GuildRail: React.FC<GuildRailProps> = ({
   guilds,
   activeGuildId,
   dmUnreadTotal,
+  externalNodesCount,
   onSelectDmMode,
   onSelectGuild,
   onOpenAddServer,
+  onOpenNodes,
   onLockApp,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
 
   return (
     <nav className="guild-rail" aria-label={t('serversAria')}>
@@ -81,7 +85,17 @@ export const GuildRail: React.FC<GuildRailProps> = ({
         </div>
       </div>
 
-      <div className="rail-bottom">
+      <div className="rail-bottom" style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'center' }}>
+        <button
+          type="button"
+          className="icon-btn"
+          style={{ position: 'relative' }}
+          onClick={onOpenNodes}
+          title={locale === 'en' ? 'Connected Nodes' : 'Подключённые ноды'}
+        >
+          <Server size={15} color={externalNodesCount > 0 ? 'var(--gold-hover)' : undefined} />
+          {externalNodesCount > 0 && <span className="mini-dot-badge" />}
+        </button>
         <button
           type="button"
           className="icon-btn"
