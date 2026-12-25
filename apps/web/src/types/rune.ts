@@ -239,9 +239,25 @@ export interface GuildChannel {
   voicePeers?: string[];
 }
 
+/** Bitmask matching `rune_proto::guild::RolePermissions`. */
+export const ROLE_PERM = {
+  MANAGE_CONFIG: 1 << 0,
+  MANAGE_CHANNELS: 1 << 1,
+  KICK_BAN: 1 << 2,
+  CREATE_INVITE: 1 << 3,
+  WRITE: 1 << 4,
+  SPEAK: 1 << 5,
+  DELETE_ANY: 1 << 6,
+  DEFAULT_MEMBER: (1 << 4) | (1 << 5),
+  MODERATOR: (1 << 4) | (1 << 5) | (1 << 2) | (1 << 6) | (1 << 3),
+  ADMIN: (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6),
+} as const;
+
 export interface GuildRole {
   id: string;
   name: string;
+  permissions?: number;
+  color?: number | null;
 }
 
 export interface PairedDevice {
@@ -258,7 +274,9 @@ export interface GuildMember {
   displayName: string;
   title: string;
   bio: string;
+  avatarUrl?: string;
   roleId: string;
+  roleIds?: string[];
   status: PresenceStatus;
   /** Devices paired to this member's identity — rendered in ProfileCard rune sockets */
   devices: PairedDevice[];
@@ -277,6 +295,9 @@ export interface GuildKnockEntry {
 export interface Guild {
   id: string;
   name: string;
+  description?: string;
+  avatarUrl?: string;
+  defaultRoleId?: string;
   localAlias?: string;
   pinned?: boolean;
   runeSeed: string;
@@ -310,6 +331,7 @@ export interface Contact {
   displayName: string;
   petname?: string;
   bio?: string;
+  avatarUrl?: string;
   title?: string;
   status: PresenceStatus;
   runeId?: string;
@@ -323,6 +345,7 @@ export interface DirectChat {
   id: string;
   peerId: string;
   peerName: string;
+  peerAvatarUrl?: string;
   peerStatus: PresenceStatus;
   peerRuneId?: string;
   chatType: PrivacyLevel;
@@ -347,6 +370,7 @@ export const GROUP_PERM = {
 export interface GroupChatMember {
   id: string;
   displayName: string;
+  avatarUrl?: string;
   status: PresenceStatus;
   permissions: number;
   isOwner: boolean;
@@ -388,6 +412,8 @@ export interface VoiceNote {
   bars: number[];
   /** Recorded Opus/MP4/WebM audio payload encoded as a data URL inside E2EE body. */
   audioDataUrl?: string;
+  /** Optional `ExternalBlobRef` JSON when long voice notes are uploaded as encrypted blobs. */
+  audioBlobRefJson?: string;
 }
 
 export interface LinkPreviewCard {
@@ -397,11 +423,17 @@ export interface LinkPreviewCard {
   siteName?: string;
 }
 
+export interface WhisperRecipientRef {
+  id: string;
+  name: string;
+}
+
 export interface ChatMessage {
   id: string;
   scopeId: string;
   senderId: string;
   senderName: string;
+  senderAvatarUrl?: string;
   body: string;
   createdAt: string;
   edited?: boolean;
@@ -410,6 +442,7 @@ export interface ChatMessage {
   receiptStatus?: ReceiptStatus;
   expiresAtMs?: number;
   ttlLabel?: string;
+  whisperTo?: WhisperRecipientRef[];
   forwardedFrom?: {
     senderName: string | null;
     originalTime: string;
@@ -474,6 +507,7 @@ export interface LocalProfile {
   displayName: string;
   title: string;
   bio: string;
+  avatarUrl?: string;
   runeId: string;
   contactRuneLink?: string;
   status: PresenceStatus;

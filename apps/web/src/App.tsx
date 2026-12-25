@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MessageSquare, Shield, UserMinus, X } from 'lucide-react';
+import {
+  MessageSquare,
+  Phone,
+  PhoneOff,
+  Plus,
+  Shield,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import {
   clearSessionDaemonConfig,
   daemonClient,
@@ -15,6 +25,7 @@ import {
   loadSessionDaemonConfig,
   NodeEndpointWire,
   toWirePrivacy,
+  VoiceStateWire,
 } from './api/daemonClient';
 import {
   deterministicGlyphForId,
@@ -57,12 +68,14 @@ import {
   GroupChat,
   Guild,
   GuildMember,
+  GuildRole,
   LargeFileStrategyChoice,
   LocalProfile,
   MessageAttachment,
   NodeDescriptor,
   PairedDevice,
   PrivacyLevel,
+  ROLE_PERM,
   ScreenStreamConfig,
   StreamQualityPreset,
   UpdateProgressState,
@@ -72,6 +85,7 @@ import {
   UserPrivacySettingsConfig,
   VaultSyncMode,
   VoiceNote,
+  WhisperRecipientRef,
   WipePolicyConfig,
 } from './types/rune';
 import {
@@ -83,28 +97,40 @@ import {
   startPreviewCanvasCapture,
   stopActiveScreenStream,
 } from './media/screenCapture';
+import {
+  IncomingCallInvite,
+  RemotePeerMedia,
+  VoiceRtcManager,
+} from './media/voiceRtc';
 import { AddServerModal } from './components/AddServerModal';
 import { ChannelSidebar } from './components/ChannelSidebar';
-import { ActiveChatMode, ChatHall } from './components/ChatHall';
+import { ActiveChatMode, ChatHall, WhisperCandidate } from './components/ChatHall';
 import {
   CreateGroupModal,
   ForwardModal,
   SearchDestination,
   SearchModal,
 } from './components/GroupAndSearchModals';
-import {
-  CreateChannelModal,
-  GuildInviteModal,
-  LargeFileModal,
-} from './components/GuildModals';
+import { CreateChannelModal, LargeFileModal } from './components/GuildModals';
 import { GuildRail } from './components/GuildRail';
+import { GuildSettingsPage } from './components/GuildSettingsPage';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { LockScreen } from './components/LockScreen';
 import { NewChatModal } from './components/NewChatModal';
 import { NodesModal } from './components/NodesModal';
+import { PrivacyIcon } from './components/PrivacyIcon';
 import { ProfileCard } from './components/ProfileCard';
 import { ProfilePage, ProfileSection } from './components/ProfilePage';
 import { ScreenShareModal } from './components/ScreenShareModal';
+import { VoiceStageParticipant } from './components/VoiceRoomStage';
+import {
+  encodeBioWithAvatar,
+  loadNotificationSettings,
+  NotificationSettings,
+  playNotificationChime,
+  saveNotificationSettings,
+  showOsNotification,
+} from './utils/profileMeta';
 import {
   decodeRichMessage,
   encodeRichMessage,
@@ -279,10 +305,38 @@ export const App: React.FC = () => {
   const [showAddServer, setShowAddServer] = useState(false);
   const [newChatPeerId, setNewChatPeerId] = useState<string | null | undefined>(undefined);
   const [showCreateGroup, setShowCreateGroup] = useState(false);
+  const [createGroupInitialMemberIds, setCreateGroupInitialMemberIds] = useState<
+    string[] | undefined
+  >(undefined);
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [forwardMessage, setForwardMessage] = useState<ChatMessage | null>(null);
   const [profileOverlaySection, setProfileOverlaySection] = useState<ProfileSection | null>(null);
   const [showNodesModal, setShowNodesModal] = useState(false);
+  const [notificationSettings, setNotificationSettings] = useState<NotificationSettings>(() =>
+    loadNotificationSettings(),
+  );
+  const notificationSettingsRef = useRef(notificationSettings);
+  useEffect(() => {
+    notificationSettingsRef.current = notificationSettings;
+  }, [notificationSettings]);
+
+  // Live RAM-only voice rooms, WebRTC peer mesh, & incoming call invites
+  const [voiceStatesByRoom, setVoiceStatesByRoom] = useState<Record<string, VoiceStateWire[]>>({});
+  const [localVoiceSpeaking, setLocalVoiceSpeaking] = useState(false);
+  const [remoteVoiceMedia, setRemoteVoiceMedia] = useState<Record<string, RemotePeerMedia>>({});
+  const [incomingCallInvite, setIncomingCallInvite] = useState<IncomingCallInvite | null>(null);
+  const voiceRtcRef = useRef<VoiceRtcManager | null>(null);
+  const joinedVoiceChannelIdRef = useRef<string | null>(joinedVoiceChannelId);
+  useEffect(() => {
+    joinedVoiceChannelIdRef.current = joinedVoiceChannelId;
+  }, [joinedVoiceChannelId]);
+
+  // Friend Profile Viewer, Guild Member "Write Message" Chooser, & DM "Add to Group" Chooser
+  const [inspectedFriend, setInspectedFriend] = useState<Contact | null>(null);
+  const [messageTargetMember, setMessageTargetMember] = useState<GuildMember | null>(null);
+  const [addFriendToGroupTarget, setAddFriendToGroupTarget] = useState<Contact | null>(null);
+  const resolvedMediaCacheRef = useRef<Map<string, string>>(new Map());
+
   const [updateSettings, setUpdateSettings] = useState<UpdateSettingsState>(
     DEFAULT_UPDATE_SETTINGS,
   );
@@ -304,6 +358,7 @@ export const App: React.FC = () => {
     sizeMb: number;
     mimeType: string;
     file?: File;
+    caption?: string;
     privacyLevel: PrivacyLevel;
   } | null>(null);
 
@@ -344,6 +399,7 @@ export const App: React.FC = () => {
     return {
       ...raw,
       peerName: contact.petname || contact.displayName,
+      peerAvatarUrl: contact.avatarUrl ?? raw.peerAvatarUrl,
       peerStatus: contact.status,
     };
   }, [dmChats, activeDmId, contacts]);
@@ -408,7 +464,25 @@ export const App: React.FC = () => {
       return prev.map((p) => (p.id === hydrated.profile.id ? hydrated.profile : p));
     });
     setActiveProfileId(hydrated.profile.id);
-    setGuilds(hydrated.guilds);
+    // Preserve live voicePeers hydrated from RAM-only voice rooms across config refreshes
+    setGuilds((prevGuilds) => {
+      const prevVoiceMap = new Map<string, string[]>();
+      for (const pg of prevGuilds) {
+        for (const ch of pg.channels) {
+          if (ch.kind === 'voice' && ch.voicePeers) {
+            prevVoiceMap.set(ch.id, ch.voicePeers);
+          }
+        }
+      }
+      return hydrated.guilds.map((g) => ({
+        ...g,
+        channels: g.channels.map((ch) =>
+          ch.kind === 'voice' && prevVoiceMap.has(ch.id)
+            ? { ...ch, voicePeers: prevVoiceMap.get(ch.id) }
+            : ch,
+        ),
+      }));
+    });
     setContacts(hydrated.contacts);
     setDmChats(hydrated.dmChats);
     setGroups(hydrated.groups);
@@ -628,11 +702,130 @@ export const App: React.FC = () => {
       .catch(() => {});
   }, [locked, daemonStatus]);
 
-  // Periodic background P2P inbox, external node mailbox, RAM-only ephemeral relay, and active guild sync
+  const toWireVoiceRoomId = useCallback((joinedKey: string): string => {
+    if (joinedKey.startsWith('voice:')) return joinedKey;
+    if (joinedKey.startsWith('dm-call:')) {
+      const dmId = joinedKey.slice('dm-call:'.length);
+      if (isUuid(dmId)) return `voice:dm:${dmId}`;
+      const dm = dmChatsRef.current.find((c) => c.id === dmId);
+      const myId = currentUserRef.current.runeId;
+      const peerId = dm?.peerRuneId ?? dm?.peerId ?? dmId;
+      const pair = [myId, peerId].sort().join(':');
+      return `voice:dm:${pair}`;
+    }
+    if (joinedKey.startsWith('group-call:')) {
+      const gid = joinedKey.slice('group-call:'.length);
+      return `voice:group:${gid}`;
+    }
+    for (const g of guildsRef.current) {
+      if (g.channels.some((c) => c.id === joinedKey)) {
+        return `voice:guild:${g.id}:${joinedKey}`;
+      }
+    }
+    return `voice:${joinedKey}`;
+  }, []);
+
+  // Initialize singleton WebRTC mesh manager for audio & live screen sharing
+  useEffect(() => {
+    const rtc = new VoiceRtcManager({
+      sendSignal: (roomId, targetPeerId, signalJson) => {
+        if (!daemonClient.isConnected() || !isHex64(targetPeerId)) return;
+        void daemonClient
+          .sendCommand({
+            type: 'send_call_signal',
+            room_id: roomId,
+            target: targetPeerId,
+            signal_json: signalJson,
+            node: null,
+          })
+          .catch(() => {});
+      },
+      onUpdate: ({ localSpeaking, remotePeers }) => {
+        setLocalVoiceSpeaking(localSpeaking);
+        setRemoteVoiceMedia(remotePeers);
+      },
+      onCallInvite: (invite) => {
+        setIncomingCallInvite(invite);
+        const cfg = notificationSettingsRef.current;
+        if (cfg.enabled && cfg.incomingCalls) {
+          if (cfg.soundEnabled) playNotificationChime('call');
+          if (cfg.desktopNotifications) {
+            showOsNotification(
+              'Rune',
+              `${invite.senderName} → ${invite.roomLabel}`,
+            );
+          }
+        }
+      },
+    });
+    voiceRtcRef.current = rtc;
+    return () => {
+      rtc.leaveRoom();
+      voiceRtcRef.current = null;
+    };
+  }, []);
+
+  const applyGuildVoiceStates = useCallback((guildId: string, states: VoiceStateWire[]) => {
+    const selfId = currentUserRef.current.runeId;
+    const prefix = `voice:guild:${guildId}:`;
+    const byChannel = new Map<string, VoiceStateWire[]>();
+    for (const st of states) {
+      if (!st.active) continue;
+      let chId = st.room_id;
+      if (st.room_id.startsWith(prefix)) {
+        chId = st.room_id.slice(prefix.length);
+      }
+      const list = byChannel.get(chId) ?? [];
+      list.push(st);
+      byChannel.set(chId, list);
+    }
+
+    setVoiceStatesByRoom((prev) => {
+      const next = { ...prev };
+      for (const [chId, list] of byChannel.entries()) {
+        next[`voice:guild:${guildId}:${chId}`] = list;
+      }
+      // Clear channels in this guild that now have 0 remote participants
+      const targetGuild = guildsRef.current.find((g) => g.id === guildId);
+      if (targetGuild) {
+        for (const ch of targetGuild.channels) {
+          if (ch.kind === 'voice' && !byChannel.has(ch.id)) {
+            next[`voice:guild:${guildId}:${ch.id}`] = [];
+          }
+        }
+      }
+      return next;
+    });
+
+    setGuilds((prev) =>
+      prev.map((g) => {
+        if (g.id !== guildId) return g;
+        return {
+          ...g,
+          channels: g.channels.map((ch) => {
+            if (ch.kind !== 'voice') return ch;
+            const activeList = byChannel.get(ch.id) ?? [];
+            const peers = activeList.map((st) => (st.rune_id === selfId ? 'me' : st.rune_id));
+            return { ...ch, voicePeers: peers };
+          }),
+        };
+      }),
+    );
+
+    const activeJoined = joinedVoiceChannelIdRef.current;
+    if (activeJoined && byChannel.has(activeJoined)) {
+      const activeList = byChannel.get(activeJoined) ?? [];
+      voiceRtcRef.current?.syncPeers(activeList.map((s) => s.rune_id));
+    }
+  }, []);
+
+  // Periodic background P2P inbox, external node mailbox, RAM-only ephemeral relay, active guild & voice rooms sync
   useEffect(() => {
     if (locked || !daemonClient.isConnected()) return;
+    let tickCounter = 0;
     const syncTick = () => {
       if (!daemonClient.isConnected()) return;
+      tickCounter += 1;
       void daemonClient.sendCommand({ type: 'drain_p2p_inbox' }).catch(() => {});
 
       const externalNodes = nodesRef.current.filter(
@@ -653,12 +846,61 @@ export const App: React.FC = () => {
         void daemonClient
           .sendCommand({ type: 'sync_guild', guild_id: activeGuild.id, after_seq: 0 })
           .catch(() => {});
+        void daemonClient
+          .sendCommand({ type: 'sync_guild_voice_states', guild_id: activeGuild.id })
+          .then((evs) => {
+            const vs = evs.find((e) => e.type === 'guild_voice_states');
+            if (vs && vs.type === 'guild_voice_states') {
+              applyGuildVoiceStates(vs.guild_id, vs.states);
+            }
+          })
+          .catch(() => {});
       }
+
+      // Poll live room peers & WebRTC signaling packets (and incoming call invites globally!)
+      const activeJoined = joinedVoiceChannelIdRef.current;
+      if (activeJoined) {
+        const wireRoom = toWireVoiceRoomId(activeJoined);
+        void daemonClient
+          .sendCommand({ type: 'sync_room_voice_states', room_id: wireRoom, node: null })
+          .then((evs) => {
+            const rs = evs.find((e) => e.type === 'room_voice_states');
+            if (rs && rs.type === 'room_voice_states') {
+              setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
+              voiceRtcRef.current?.syncPeers(rs.states.filter((s) => s.active).map((s) => s.rune_id));
+            }
+          })
+          .catch(() => {});
+        // Keep RAM-only presence TTL alive with a 10-second heartbeat
+        if (tickCounter % 4 === 0) {
+          void daemonClient
+            .sendCommand({
+              type: 'update_voice_state',
+              room_id: wireRoom,
+              muted: micMuted,
+              deafened,
+              screen_sharing: Boolean(activeScreenStreamRef.current),
+            })
+            .catch(() => {});
+        }
+      }
+
+      void daemonClient
+        .sendCommand({ type: 'poll_call_signals', room_id: null, node: null })
+        .then((evs) => {
+          const sigEv = evs.find((e) => e.type === 'call_signals');
+          if (sigEv && sigEv.type === 'call_signals') {
+            for (const pkt of sigEv.signals) {
+              void voiceRtcRef.current?.handleSignalPacket(pkt);
+            }
+          }
+        })
+        .catch(() => {});
     };
     syncTick();
-    const timer = window.setInterval(syncTick, 2500);
+    const timer = window.setInterval(syncTick, joinedVoiceChannelId ? 1500 : 2500);
     return () => window.clearInterval(timer);
-  }, [locked, mode, activeGuild, daemonStatus]);
+  }, [locked, mode, activeGuild, daemonStatus, joinedVoiceChannelId, micMuted, deafened, applyGuildVoiceStates, toWireVoiceRoomId]);
 
   // Strict Read Receipts: send `MarkRead` ONLY when the user actually has this DM chat open AND focused!
   useEffect(() => {
@@ -732,6 +974,9 @@ export const App: React.FC = () => {
         setShowGuildManage(false);
         setCreateChannelKind(null);
         setInspectedMember(null);
+        setInspectedFriend(null);
+        setMessageTargetMember(null);
+        setAddFriendToGroupTarget(null);
         setPendingLargeFile(null);
         setShowScreenShareModal(false);
       }
@@ -769,16 +1014,18 @@ export const App: React.FC = () => {
 
   const syncDaemonVoiceState = useCallback(
     (nextMuted: boolean, nextDeafened: boolean, nextScreenSharing: boolean) => {
+      voiceRtcRef.current?.setMuted(nextMuted);
+      voiceRtcRef.current?.setDeafened(nextDeafened);
       if (!daemonClient.isConnected() || !joinedVoiceChannelId) return;
       void daemonClient.sendCommand({
         type: 'update_voice_state',
-        room_id: `voice:${joinedVoiceChannelId}`,
+        room_id: toWireVoiceRoomId(joinedVoiceChannelId),
         muted: nextMuted,
         deafened: nextDeafened,
         screen_sharing: nextScreenSharing,
       });
     },
-    [joinedVoiceChannelId],
+    [joinedVoiceChannelId, toWireVoiceRoomId],
   );
 
   const stopScreenShare = useCallback(
@@ -790,6 +1037,7 @@ export const App: React.FC = () => {
       }
       setActiveScreenStream(null);
       setStreamError(null);
+      voiceRtcRef.current?.setScreenStream(null);
       syncDaemonVoiceState(micMuted, deafened, false);
       if (current) {
         notify(endedBySystem ? t('toastStreamEndedByOs') : t('toastStreamStopped'));
@@ -817,6 +1065,7 @@ export const App: React.FC = () => {
         }
         activeScreenStreamRef.current = nextStream;
         setActiveScreenStream(nextStream);
+        voiceRtcRef.current?.setScreenStream(nextStream.stream);
         setShowScreenShareModal(false);
         syncDaemonVoiceState(micMuted, deafened, true);
         notify(t('toastStreamStarted'));
@@ -846,6 +1095,7 @@ export const App: React.FC = () => {
       const nextStream = startPreviewCanvasCapture(nextCfg, t('streamSourcePreviewLabel'));
       activeScreenStreamRef.current = nextStream;
       setActiveScreenStream(nextStream);
+      voiceRtcRef.current?.setScreenStream(nextStream.stream);
       syncDaemonVoiceState(micMuted, deafened, true);
       notify(t('toastStreamPreviewStarted'));
     },
@@ -1010,12 +1260,35 @@ export const App: React.FC = () => {
           );
           break;
         }
+        case 'guild_config_updated':
+        case 'profile_updated': {
+          void hydrateFromDaemon();
+          break;
+        }
+        case 'guild_voice_states': {
+          applyGuildVoiceStates(ev.guild_id, ev.states);
+          break;
+        }
+        case 'room_voice_states': {
+          setVoiceStatesByRoom((prev) => ({ ...prev, [ev.room_id]: ev.states }));
+          break;
+        }
         case 'message_received': {
           const uiKey = wireScopeToUiKey(ev.scope_id, ev.channel_id);
           const isMe = ev.sender === currentUserRef.current.runeId;
           const contact = contactsRef.current.find(
             (c) => c.runeId === ev.sender || c.id === ev.sender,
           );
+          let memberMatch: GuildMember | undefined;
+          if (!contact) {
+            for (const g of guildsRef.current) {
+              const found = g.members.find((m) => m.id === ev.sender);
+              if (found) {
+                memberMatch = found;
+                break;
+              }
+            }
+          }
           const rich = decodeRichMessage(ev.body);
           const createdClock = formatUnixClock(ev.created_at) || formatNowTime();
           const msg: ChatMessage = {
@@ -1024,7 +1297,13 @@ export const App: React.FC = () => {
             senderId: isMe ? 'me' : ev.sender,
             senderName: isMe
               ? currentUserRef.current.displayName
-              : contact?.petname || contact?.displayName || `${ev.sender.slice(0, 8)}…`,
+              : contact?.petname ||
+                contact?.displayName ||
+                memberMatch?.displayName ||
+                `${ev.sender.slice(0, 8)}…`,
+            senderAvatarUrl: isMe
+              ? currentUserRef.current.avatarUrl
+              : contact?.avatarUrl ?? memberMatch?.avatarUrl,
             body: rich.text,
             createdAt: createdClock,
             privacyLevel: fromWirePrivacy(ev.privacy_level),
@@ -1039,17 +1318,57 @@ export const App: React.FC = () => {
               typeof ev.expires_at === 'number' && ev.expires_at > 0
                 ? ev.expires_at * 1000
                 : undefined,
+            whisperTo: rich.whisperTo,
             replyTo: rich.replyTo,
             forwardedFrom: rich.forwardedFrom,
             voiceNote: rich.voiceNote,
             attachment: rich.attachment,
           };
+          let isBrandNew = false;
           setMessagesByScope((prev) => {
             const list = prev[uiKey] ?? [];
             if (list.some((m) => m.id === msg.id)) return prev;
+            isBrandNew = true;
             return { ...prev, [uiKey]: [...list, msg] };
           });
           setFreshMessageId(msg.id);
+
+          // Configurable notifications for incoming friend DMs, whispers, mentions & guild messages
+          if (!isMe) {
+            const nCfg = notificationSettingsRef.current;
+            const isMutedScope = nCfg.mutedScopes.includes(uiKey);
+            const isDm = ev.scope_id.startsWith('dm:');
+            const isWhisper = Boolean(rich.whisperTo && rich.whisperTo.length > 0);
+            const myNameLower = currentUserRef.current.displayName.toLowerCase();
+            const isMention =
+              rich.text.toLowerCase().includes(`@${myNameLower}`) ||
+              rich.text.includes('@everyone') ||
+              rich.text.includes('@все');
+            const shouldNotify =
+              nCfg.enabled &&
+              !isMutedScope &&
+              ((isDm && nCfg.dmMessages) ||
+                ((isWhisper || isMention) && nCfg.whispersAndMentions) ||
+                (!isDm && !isWhisper && nCfg.guildMessages));
+
+            if (shouldNotify && isBrandNew) {
+              if (nCfg.soundEnabled) {
+                playNotificationChime(isWhisper ? 'whisper' : 'message');
+              }
+              if (nCfg.desktopNotifications && (!document.hasFocus() || document.hidden)) {
+                const isProtected =
+                  msg.privacyLevel === 'secret' || msg.privacyLevel === 'super_secret';
+                const notifBody = isProtected
+                  ? locale === 'en'
+                    ? 'New encrypted message'
+                    : 'Новое зашифрованное сообщение'
+                  : isWhisper
+                    ? `${locale === 'en' ? 'Whisper' : 'Шёпот'}: ${rich.text || t('voiceMessageLabel')}`
+                    : previewFromRichBody(ev.body, t('voiceMessageLabel'));
+                showOsNotification(msg.senderName, notifBody);
+              }
+            }
+          }
 
           const preview = previewFromRichBody(ev.body, t('voiceMessageLabel'));
           if (ev.scope_id.startsWith('dm:')) {
@@ -1256,6 +1575,116 @@ export const App: React.FC = () => {
     return [];
   }, [mode, activeGuild, activeGroup, activeDm]);
 
+  const whisperCandidates = useMemo<WhisperCandidate[]>(() => {
+    if (mode === 'guild' && activeGuild) {
+      return activeGuild.members
+        .filter((m) => m.id !== 'me')
+        .map((m) => ({ id: m.id, displayName: m.displayName, avatarUrl: m.avatarUrl }));
+    }
+    if (mode === 'group' && activeGroup) {
+      return activeGroup.members
+        .filter((m) => m.id !== 'me')
+        .map((m) => ({ id: m.id, displayName: m.displayName, avatarUrl: m.avatarUrl }));
+    }
+    return [];
+  }, [mode, activeGuild, activeGroup]);
+
+  const canDeleteAnyInActiveScope = useMemo(() => {
+    if (mode === 'guild' && activeGuild) {
+      if (activeGuild.isOwner) return true;
+      const me = activeGuild.members.find((m) => m.id === 'me');
+      if (!me) return false;
+      const defRole = activeGuild.roles.find((r) => r.id === (activeGuild.defaultRoleId ?? '1'));
+      let perms = defRole?.permissions ?? 0;
+      for (const rid of me.roleIds ?? [me.roleId]) {
+        const r = activeGuild.roles.find((x) => x.id === rid);
+        if (r?.permissions) perms |= r.permissions;
+      }
+      return Boolean(perms & ROLE_PERM.DELETE_ANY);
+    }
+    if (mode === 'group' && activeGroup) {
+      if (activeGroup.ownerId === 'me') return true;
+      const me = activeGroup.members.find((m) => m.id === 'me');
+      return Boolean((me?.permissions ?? 0) & GROUP_PERM.DELETE_ANY);
+    }
+    return false;
+  }, [mode, activeGuild, activeGroup]);
+
+  const existingDmCountByPeer = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const c of dmChats) {
+      map[c.peerId] = (map[c.peerId] ?? 0) + 1;
+    }
+    return map;
+  }, [dmChats]);
+
+  const activeWireVoiceRoomId = useMemo(
+    () => (joinedVoiceChannelId ? toWireVoiceRoomId(joinedVoiceChannelId) : null),
+    [joinedVoiceChannelId, toWireVoiceRoomId],
+  );
+
+  const voiceStageParticipants = useMemo<VoiceStageParticipant[]>(() => {
+    if (!joinedVoiceChannelId || !activeWireVoiceRoomId) return [];
+    const selfId = currentUser.runeId;
+    const byId = new Map<string, VoiceStageParticipant>();
+    byId.set(selfId, {
+      id: selfId,
+      displayName: currentUser.displayName,
+      crystalSeed: currentUser.runeId,
+      avatarUrl: currentUser.avatarUrl,
+      isSelf: true,
+      muted: micMuted || deafened,
+      deafened,
+      screenSharing,
+      speaking: localVoiceSpeaking,
+      connectionState: 'connected',
+    });
+
+    const states = voiceStatesByRoom[activeWireVoiceRoomId] ?? [];
+    for (const st of states) {
+      if (!st.active || st.rune_id === selfId) continue;
+      const contact = contacts.find((c) => c.runeId === st.rune_id || c.id === st.rune_id);
+      let member: GuildMember | undefined;
+      for (const g of guilds) {
+        const found = g.members.find((m) => m.id === st.rune_id);
+        if (found) {
+          member = found;
+          break;
+        }
+      }
+      const media = remoteVoiceMedia[st.rune_id];
+      byId.set(st.rune_id, {
+        id: st.rune_id,
+        displayName:
+          contact?.petname ||
+          contact?.displayName ||
+          member?.displayName ||
+          `${st.rune_id.slice(0, 8)}…`,
+        crystalSeed: st.rune_id,
+        avatarUrl: contact?.avatarUrl ?? member?.avatarUrl,
+        isSelf: false,
+        muted: st.muted,
+        deafened: st.deafened,
+        screenSharing: st.screen_sharing || Boolean(media?.videoStream),
+        speaking: Boolean(media?.speaking) && !st.muted,
+        connectionState: media?.connectionState,
+      });
+    }
+    return Array.from(byId.values());
+  }, [
+    joinedVoiceChannelId,
+    activeWireVoiceRoomId,
+    currentUser,
+    micMuted,
+    deafened,
+    screenSharing,
+    localVoiceSpeaking,
+    voiceStatesByRoom,
+    contacts,
+    guilds,
+    remoteVoiceMedia,
+  ]);
+
   const searchDestinations = useMemo(() => {
     const map: Record<string, SearchDestination> = {};
     for (const g of guilds) {
@@ -1330,34 +1759,107 @@ export const App: React.FC = () => {
         : null;
   const isInActiveChatCall = Boolean(activeCallRoomKey && joinedVoiceChannelId === activeCallRoomKey);
 
+  const joinVoiceRoomKey = useCallback(
+    async (roomKey: string) => {
+      const wireRoom = toWireVoiceRoomId(roomKey);
+      if (joinedVoiceChannelId && joinedVoiceChannelId !== roomKey) {
+        if (daemonClient.isConnected()) {
+          void daemonClient.sendCommand({
+            type: 'leave_voice',
+            room_id: toWireVoiceRoomId(joinedVoiceChannelId),
+          });
+        }
+      }
+      setJoinedVoiceChannelId(roomKey);
+      await voiceRtcRef.current?.joinRoom(wireRoom, currentUserRef.current.runeId, {
+        muted: micMuted,
+        deafened,
+        screenStream: activeScreenStreamRef.current?.stream ?? null,
+      });
+      if (daemonClient.isConnected()) {
+        await daemonClient
+          .sendCommand({
+            type: 'join_voice',
+            room_id: wireRoom,
+            muted: micMuted,
+            deafened,
+          })
+          .catch(() => {});
+        const evs = await daemonClient
+          .sendCommand({ type: 'sync_room_voice_states', room_id: wireRoom, node: null })
+          .catch(() => []);
+        const rs = evs.find((e) => e.type === 'room_voice_states');
+        if (rs && rs.type === 'room_voice_states') {
+          setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
+          voiceRtcRef.current?.syncPeers(rs.states.filter((s) => s.active).map((s) => s.rune_id));
+        }
+      }
+    },
+    [deafened, joinedVoiceChannelId, micMuted, toWireVoiceRoomId],
+  );
+
+  const leaveActiveVoiceRoom = useCallback(() => {
+    stopScreenShare(false);
+    voiceRtcRef.current?.leaveRoom();
+    if (daemonClient.isConnected() && joinedVoiceChannelId) {
+      void daemonClient.sendCommand({
+        type: 'leave_voice',
+        room_id: toWireVoiceRoomId(joinedVoiceChannelId),
+      });
+    }
+    setJoinedVoiceChannelId(null);
+  }, [joinedVoiceChannelId, stopScreenShare, toWireVoiceRoomId]);
+
   const handleToggleChatCall = () => {
     if (!activeCallRoomKey) return;
     if (joinedVoiceChannelId === activeCallRoomKey) {
-      stopScreenShare(false);
-      if (daemonClient.isConnected()) {
-        void daemonClient.sendCommand({
-          type: 'leave_voice',
-          room_id: `voice:${activeCallRoomKey}`,
-        });
-      }
-      setJoinedVoiceChannelId(null);
+      leaveActiveVoiceRoom();
       notify(locale === 'en' ? 'Call ended' : 'Звонок завершён');
     } else {
-      if (daemonClient.isConnected()) {
-        void daemonClient.sendCommand({
-          type: 'join_voice',
-          room_id: `voice:${activeCallRoomKey}`,
-          muted: micMuted,
-          deafened,
+      void joinVoiceRoomKey(activeCallRoomKey);
+      // Automatically send a call invite signal to the DM peer or Group members!
+      const wireRoom = toWireVoiceRoomId(activeCallRoomKey);
+      if (mode === 'dm' && activeDm?.peerRuneId && isHex64(activeDm.peerRuneId)) {
+        voiceRtcRef.current?.sendCallInvite(activeDm.peerRuneId, {
+          roomId: wireRoom,
+          roomLabel: currentUser.displayName,
+          senderName: currentUser.displayName,
         });
+      } else if (mode === 'group' && activeGroup) {
+        for (const m of activeGroup.members) {
+          if (m.id !== 'me' && isHex64(m.id)) {
+            voiceRtcRef.current?.sendCallInvite(m.id, {
+              roomId: wireRoom,
+              roomLabel: activeGroup.localAlias || activeGroup.name,
+              senderName: currentUser.displayName,
+            });
+          }
+        }
       }
-      setJoinedVoiceChannelId(activeCallRoomKey);
       notify(
         locale === 'en'
           ? `Voice call started with ${mode === 'dm' ? activeDm?.peerName : activeGroup?.name}`
           : `Голосовой звонок: ${mode === 'dm' ? activeDm?.peerName : activeGroup?.name}`,
       );
     }
+  };
+
+  const handleInviteContactToActiveCall = (contact: Contact) => {
+    if (!joinedVoiceChannelId || !contact.runeId || !isHex64(contact.runeId)) return;
+    const wireRoom = toWireVoiceRoomId(joinedVoiceChannelId);
+    const matchingGuild = guilds.find((g) => g.channels.some((c) => c.id === joinedVoiceChannelId));
+    voiceRtcRef.current?.sendCallInvite(contact.runeId, {
+      roomId: wireRoom,
+      roomLabel: activeVoiceChannelName,
+      senderName: currentUser.displayName,
+      guildId: matchingGuild?.id,
+      channelId: matchingGuild ? joinedVoiceChannelId : undefined,
+    });
+    notify(
+      locale === 'en'
+        ? `Invited ${contact.petname || contact.displayName} to call`
+        : `Приглашение в звонок отправлено: ${contact.petname || contact.displayName}`,
+    );
   };
 
   const handleToggleDeafen = () => {
@@ -1424,6 +1926,7 @@ export const App: React.FC = () => {
   };
 
   const handleSetPeerVolume = (peerId: string, volume: number) => {
+    voiceRtcRef.current?.setPeerVolume(peerId, volume);
     const nextVols = { ...currentUser.privacySettings.peer_volumes, [peerId]: volume };
     handleUpdateProfile({
       privacySettings: { ...currentUser.privacySettings, peer_volumes: nextVols },
@@ -1435,6 +1938,158 @@ export const App: React.FC = () => {
         volume_percent: volume,
       });
     }
+  };
+
+  const handleUpdateNotificationSettings = (patch: Partial<NotificationSettings>) => {
+    setNotificationSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveNotificationSettings(next);
+      return next;
+    });
+  };
+
+  const handleSendWhisper = (
+    recipients: WhisperRecipientRef[],
+    text: string,
+    ttlSecs?: number | null,
+  ) => {
+    if (!currentScopeId || recipients.length === 0 || !text.trim()) return;
+    const encodedBody = encodeRichMessage({
+      text,
+      whisperTo: recipients,
+    });
+    const wire = getCurrentWireScope();
+    if (daemonClient.isConnected() && wire) {
+      const validIds = recipients.map((r) => r.id).filter((id) => isHex64(id));
+      if (validIds.length > 0) {
+        void daemonClient.sendCommand({
+          type: 'send_whisper',
+          scope_id: wire.scopeId,
+          channel_id: wire.channelId,
+          recipients: validIds,
+          body: encodedBody,
+          ttl_secs: ttlSecs ?? null,
+        });
+        return;
+      }
+    }
+    const now = formatNowTime();
+    const newMsg: ChatMessage = {
+      id: `w-${Date.now()}`,
+      scopeId: currentScopeId,
+      senderId: 'me',
+      senderName: currentUser.displayName,
+      senderAvatarUrl: currentUser.avatarUrl,
+      body: text,
+      createdAt: now,
+      privacyLevel: 'shadow',
+      whisperTo: recipients,
+      expiresAtMs: ttlSecs ? Date.now() + ttlSecs * 1000 : undefined,
+    };
+    setMessagesByScope((prev) => ({
+      ...prev,
+      [currentScopeId]: [...(prev[currentScopeId] ?? []), newMsg],
+    }));
+    setFreshMessageId(newMsg.id);
+  };
+
+  const handleSendVoiceNote = async (
+    note: VoiceNote,
+    privacyLevel: PrivacyLevel,
+    ttlSecs?: number | null,
+  ) => {
+    let finalNote = note;
+    // Upload long voice notes (> 40 KB) as encrypted blobs so they never hit inline limits!
+    if (
+      note.audioDataUrl &&
+      note.audioDataUrl.length > 52_000 &&
+      privacyLevel === 'common' &&
+      daemonClient.isConnected()
+    ) {
+      try {
+        const b64 = dataUrlToBase64(note.audioDataUrl);
+        const evs = await daemonClient.sendCommand({
+          type: 'upload_file_blob',
+          node: getPrimaryNodeEndpoint(),
+          guild_id:
+            mode === 'guild' && activeGuild && isHex64(activeGuild.id) ? activeGuild.id : null,
+          filename: `${note.id}.webm`,
+          mime_type: 'audio/webm',
+          data_b64: b64,
+          p2p_only: false,
+        });
+        const upEv = evs.find((e) => e.type === 'file_blob_uploaded');
+        if (upEv && upEv.type === 'file_blob_uploaded') {
+          finalNote = {
+            id: note.id,
+            durationSec: note.durationSec,
+            bars: note.bars,
+            audioBlobRefJson: upEv.blob_ref_json,
+          };
+        }
+      } catch {
+        // Fallback to inline voice data if blob upload fails.
+      }
+    }
+    handleSendMessage('', privacyLevel, undefined, undefined, finalNote, ttlSecs);
+  };
+
+  const handleResolveAttachmentUrl = useCallback(
+    async (
+      attachment: { id: string; dataUrl?: string; blobRefJson?: string; mimeType?: string },
+      senderId: string,
+    ): Promise<string | null> => {
+      if (attachment.dataUrl) return attachment.dataUrl;
+      const cacheKey = attachment.blobRefJson || attachment.id;
+      const cached = resolvedMediaCacheRef.current.get(cacheKey);
+      if (cached) return cached;
+      if (!attachment.blobRefJson || !daemonClient.isConnected()) return null;
+      try {
+        const peerOwner = senderId !== 'me' && isHex64(senderId) ? senderId : null;
+        const evs = await daemonClient.sendCommand({
+          type: 'download_file_blob',
+          blob_ref_json: attachment.blobRefJson,
+          peer_owner: peerOwner,
+        });
+        const dl = evs.find((e) => e.type === 'file_blob_downloaded');
+        if (!dl || dl.type !== 'file_blob_downloaded') return null;
+        const binary = window.atob(dl.data_b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        const blob = new Blob([bytes], {
+          type: dl.mime_type || attachment.mimeType || 'application/octet-stream',
+        });
+        const objectUrl = URL.createObjectURL(blob);
+        resolvedMediaCacheRef.current.set(cacheKey, objectUrl);
+        return objectUrl;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
+  const handleRenameDmChat = (chat: DirectChat) => {
+    const currentLabel = chat.localAlias || chat.title || '';
+    const next = window.prompt(
+      locale === 'en' ? 'Enter a new chat name:' : 'Введите новое название чата:',
+      currentLabel,
+    );
+    if (next === null) return;
+    const alias = next.trim() || null;
+    if (daemonClient.isConnected() && isUuid(chat.id)) {
+      void daemonClient.sendCommand({
+        type: 'rename_local',
+        item: { kind: 'dm_chat', chat_id: chat.id },
+        alias,
+      });
+    }
+    setDmChats((prev) =>
+      prev.map((c) =>
+        c.id === chat.id ? { ...c, localAlias: alias ?? undefined, title: alias ?? c.title } : c,
+      ),
+    );
+    notify(locale === 'en' ? 'Chat renamed' : 'Название чата сохранено');
   };
 
   const handleAddDevice = (label: string, runeId: string) => {
@@ -1821,6 +2476,7 @@ export const App: React.FC = () => {
       sizeLabel: string;
       mimeType: string;
       file?: File;
+      caption?: string;
     },
     privacyLevel: PrivacyLevel,
     opts?: {
@@ -1842,8 +2498,9 @@ export const App: React.FC = () => {
     if (fileInfo.file) {
       try {
         const fullDataUrl = await readFileAsDataUrl(fileInfo.file);
-        if (fileInfo.sizeBytes <= 220 * 1024) {
-          // Small files are embedded directly in the E2EE rich message (works on all tiers).
+        // Only inline tiny files (<= 16 KB) directly in message body; upload anything larger
+        // via E2EE `UploadFileBlob` so images and files NEVER hit node inline event size caps!
+        if (fileInfo.sizeBytes <= 16 * 1024) {
           dataUrl = fullDataUrl;
         } else if (daemonClient.isConnected()) {
           const b64 = dataUrlToBase64(fullDataUrl);
@@ -1886,7 +2543,7 @@ export const App: React.FC = () => {
       blobRefJson,
     };
 
-    handleSendMessage('', privacyLevel, undefined, attachment);
+    handleSendMessage(fileInfo.caption ?? '', privacyLevel, undefined, attachment);
     notify(
       p2pOnly
         ? t('toastFileP2p')
@@ -1903,6 +2560,7 @@ export const App: React.FC = () => {
       sizeLabel: string;
       mimeType: string;
       file?: File;
+      caption?: string;
     },
     privacyLevel: PrivacyLevel,
   ) => {
@@ -3223,33 +3881,12 @@ export const App: React.FC = () => {
         }}
         onToggleVoiceChannel={(chId) => {
           if (joinedVoiceChannelId === chId) {
-            stopScreenShare(false);
-            if (daemonClient.isConnected()) {
-              void daemonClient.sendCommand({ type: 'leave_voice', room_id: `voice:${chId}` });
-            }
-            setJoinedVoiceChannelId(null);
+            leaveActiveVoiceRoom();
           } else {
-            if (daemonClient.isConnected()) {
-              void daemonClient.sendCommand({
-                type: 'join_voice',
-                room_id: `voice:${chId}`,
-                muted: micMuted,
-                deafened,
-              });
-            }
-            setJoinedVoiceChannelId(chId);
+            void joinVoiceRoomKey(chId);
           }
         }}
-        onLeaveVoice={() => {
-          stopScreenShare(false);
-          if (daemonClient.isConnected() && joinedVoiceChannelId) {
-            void daemonClient.sendCommand({
-              type: 'leave_voice',
-              room_id: `voice:${joinedVoiceChannelId}`,
-            });
-          }
-          setJoinedVoiceChannelId(null);
-        }}
+        onLeaveVoice={leaveActiveVoiceRoom}
         onToggleMic={handleToggleMic}
         onToggleDeafen={handleToggleDeafen}
         onSelectDm={(dmId) => {
@@ -3259,7 +3896,9 @@ export const App: React.FC = () => {
             prev.map((c) => (c.id === dmId ? { ...c, unreadCount: 0 } : c)),
           );
         }}
+        onRenameDmChat={handleRenameDmChat}
         onDeleteDmChat={handleDeleteDmChat}
+        onInspectFriend={(contact) => setInspectedFriend(contact)}
         onSelectGroup={(groupId) => {
           setMode('group');
           setActiveGroupId(groupId);
@@ -3356,8 +3995,17 @@ export const App: React.FC = () => {
         selfRuneId={currentUser.runeId}
         nodeLimitMb={homeNodeLimitMb}
         mentionCandidates={mentionCandidates}
+        whisperCandidates={whisperCandidates}
+        canDeleteAny={canDeleteAnyInActiveScope}
         canDowngradeActiveGroup={canDowngradeActiveGroup}
         isInActiveCall={isInActiveChatCall}
+        activeVoiceRoomId={activeWireVoiceRoomId}
+        voiceStageParticipants={voiceStageParticipants}
+        remoteVoiceMedia={remoteVoiceMedia}
+        voiceInvitableContacts={contacts.filter((c) => !c.blocked)}
+        micMuted={micMuted}
+        deafened={deafened}
+        peerVolumes={currentUser.privacySettings.peer_volumes}
         activeScreenStream={activeScreenStream}
         streamConfig={streamConfig}
         activeVoiceChannelName={activeVoiceChannelName}
@@ -3368,6 +4016,52 @@ export const App: React.FC = () => {
         }}
         onStopScreenStream={() => stopScreenShare(false)}
         onToggleCall={handleToggleChatCall}
+        onToggleMic={handleToggleMic}
+        onToggleDeafen={handleToggleDeafen}
+        onLeaveVoice={leaveActiveVoiceRoom}
+        onSetPeerVolume={handleSetPeerVolume}
+        onInviteToCall={handleInviteContactToActiveCall}
+        onInspectPeerProfile={
+          activeDm
+            ? () => {
+                const c = contacts.find(
+                  (x) => x.id === activeDm.peerId || x.runeId === activeDm.peerRuneId,
+                );
+                if (c) {
+                  setInspectedFriend(c);
+                } else {
+                  setInspectedFriend({
+                    id: activeDm.peerId,
+                    runeId: activeDm.peerRuneId,
+                    displayName: activeDm.peerName,
+                    avatarUrl: activeDm.peerAvatarUrl,
+                    status: activeDm.peerStatus,
+                    devices: [],
+                  });
+                }
+              }
+            : undefined
+        }
+        onAddPeerToGroup={
+          activeDm
+            ? () => {
+                const c = contacts.find(
+                  (x) => x.id === activeDm.peerId || x.runeId === activeDm.peerRuneId,
+                );
+                setAddFriendToGroupTarget(
+                  c ?? {
+                    id: activeDm.peerId,
+                    runeId: activeDm.peerRuneId,
+                    displayName: activeDm.peerName,
+                    avatarUrl: activeDm.peerAvatarUrl,
+                    status: activeDm.peerStatus,
+                    devices: [],
+                  },
+                );
+              }
+            : undefined
+        }
+        onRenameActiveDmChat={activeDm ? () => handleRenameDmChat(activeDm) : undefined}
         onConfigureSecretPin={(pin) => {
           if (daemonClient.isConnected()) {
             void daemonClient
@@ -3438,11 +4132,13 @@ export const App: React.FC = () => {
         onSendMessage={(text, lvl, reply, ttl) =>
           handleSendMessage(text, lvl, reply, undefined, undefined, ttl)
         }
-        onSendVoiceNote={(note, lvl, ttl) =>
-          handleSendMessage('', lvl, undefined, undefined, note, ttl)
-        }
+        onSendWhisper={handleSendWhisper}
+        onSendVoiceNote={(note, lvl, ttl) => {
+          void handleSendVoiceNote(note, lvl, ttl);
+        }}
         onPickFile={handlePickFile}
         onDownloadAttachment={(att, senderId) => void handleDownloadAttachment(att, senderId)}
+        onResolveAttachmentUrl={handleResolveAttachmentUrl}
         onEditMessage={handleEditMessage}
         onDeleteMessage={handleDeleteMessage}
         onToggleMembers={() => setShowMembers((v) => !v)}
@@ -3487,12 +4183,14 @@ export const App: React.FC = () => {
           updateStatus={updateStatus}
           updateProgress={updateProgress}
           updateBusy={updateBusy}
+          notificationSettings={notificationSettings}
+          onUpdateNotificationSettings={handleUpdateNotificationSettings}
           onClose={() => {
             if (daemonClient.isConnected()) {
               void daemonClient.sendCommand({
                 type: 'update_profile',
                 display_name: currentUser.displayName,
-                bio: currentUser.bio,
+                bio: encodeBioWithAvatar(currentUser.bio, currentUser.avatarUrl),
                 publish_to_nodes: [],
               });
             }
@@ -3507,7 +4205,7 @@ export const App: React.FC = () => {
               void daemonClient.sendCommand({
                 type: 'update_profile',
                 display_name: currentUser.displayName,
-                bio: currentUser.bio,
+                bio: encodeBioWithAvatar(currentUser.bio, currentUser.avatarUrl),
                 publish_to_nodes: publishNodes,
               });
             }
@@ -3651,6 +4349,7 @@ export const App: React.FC = () => {
               displayName={inspectedMember.displayName}
               title={inspectedMember.title}
               bio={inspectedMember.bio}
+              avatarUrl={inspectedMember.avatarUrl}
               status={inspectedMember.status}
               devices={inspectedMember.devices}
               crystalSeed={inspectedMember.id}
@@ -3661,17 +4360,17 @@ export const App: React.FC = () => {
                     className="btn-primary"
                     style={{ width: '100%' }}
                     onClick={() => {
-                      handleCreateDmChat(
-                        {
-                          id: inspectedMember.id,
-                          runeId: isHex64(inspectedMember.id) ? inspectedMember.id : undefined,
-                          displayName: inspectedMember.displayName,
-                          status: inspectedMember.status,
-                          devices: inspectedMember.devices,
-                        },
-                        'common',
+                      const existingWithPeer = dmChats.filter(
+                        (c) => c.peerId === inspectedMember.id || c.peerRuneId === inspectedMember.id,
                       );
-                      setInspectedMember(null);
+                      if (existingWithPeer.length === 1) {
+                        setActiveDmId(existingWithPeer[0].id);
+                        setMode('dm');
+                        setInspectedMember(null);
+                      } else {
+                        setMessageTargetMember(inspectedMember);
+                        setInspectedMember(null);
+                      }
                     }}
                   >
                     <MessageSquare size={14} />
@@ -3708,10 +4407,304 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Friend Profile Viewer Modal */}
+      {inspectedFriend && (
+        <div className="modal-backdrop" onClick={() => setInspectedFriend(null)}>
+          <div
+            style={{
+              position: 'relative',
+              width: '100%',
+              maxWidth: 408,
+              animation: 'modalCardIn 0.24s var(--ease-out)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="icon-btn member-card-close"
+              onClick={() => setInspectedFriend(null)}
+              aria-label={t('close')}
+            >
+              <X size={15} />
+            </button>
+            <ProfileCard
+              displayName={inspectedFriend.petname || inspectedFriend.displayName}
+              title={inspectedFriend.title || 'Rune'}
+              bio={inspectedFriend.bio || ''}
+              avatarUrl={inspectedFriend.avatarUrl}
+              status={inspectedFriend.status}
+              devices={inspectedFriend.devices}
+              crystalSeed={inspectedFriend.runeId || inspectedFriend.id}
+              footerAction={
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ width: '100%' }}
+                    onClick={() => {
+                      const existing = dmChats.filter(
+                        (c) =>
+                          c.peerId === inspectedFriend.id ||
+                          c.peerRuneId === inspectedFriend.runeId,
+                      );
+                      if (existing.length === 1) {
+                        setActiveDmId(existing[0].id);
+                        setMode('dm');
+                      } else {
+                        setNewChatPeerId(inspectedFriend.id);
+                      }
+                      setInspectedFriend(null);
+                    }}
+                  >
+                    <MessageSquare size={14} />
+                    <span>{t('sendMessageBtn')}</span>
+                  </button>
+                  <div className="member-mod-row">
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ flex: 1, height: 32, fontSize: 12 }}
+                      onClick={() => {
+                        const existing = dmChats.find(
+                          (c) =>
+                            c.peerId === inspectedFriend.id ||
+                            c.peerRuneId === inspectedFriend.runeId,
+                        );
+                        const roomKey = existing
+                          ? `dm-call:${existing.id}`
+                          : `dm-call:${inspectedFriend.runeId || inspectedFriend.id}`;
+                        void joinVoiceRoomKey(roomKey);
+                        if (inspectedFriend.runeId && isHex64(inspectedFriend.runeId)) {
+                          voiceRtcRef.current?.sendCallInvite(inspectedFriend.runeId, {
+                            roomId: toWireVoiceRoomId(roomKey),
+                            roomLabel: currentUser.displayName,
+                            senderName: currentUser.displayName,
+                          });
+                        }
+                        setInspectedFriend(null);
+                      }}
+                    >
+                      <Phone size={12.5} />
+                      <span>{locale === 'en' ? 'Call' : 'Позвонить'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ flex: 1, height: 32, fontSize: 12 }}
+                      onClick={() => {
+                        const target = inspectedFriend;
+                        setInspectedFriend(null);
+                        setAddFriendToGroupTarget(target);
+                      }}
+                    >
+                      <UserPlus size={12.5} />
+                      <span>{locale === 'en' ? 'Add to group' : 'В группу'}</span>
+                    </button>
+                  </div>
+                </div>
+              }
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Guild Member "Write Message" -> Pick Existing Chat or Create New with Privacy Level */}
+      {messageTargetMember && (
+        <div className="modal-backdrop" onClick={() => setMessageTargetMember(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h2 className="modal-title">
+                {locale === 'en'
+                  ? `Message ${messageTargetMember.displayName}`
+                  : `Написать: ${messageTargetMember.displayName}`}
+              </h2>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setMessageTargetMember(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {(() => {
+              const peerChats = dmChats.filter(
+                (c) =>
+                  c.peerId === messageTargetMember.id ||
+                  c.peerRuneId === messageTargetMember.id,
+              );
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {peerChats.length > 0 && (
+                    <div>
+                      <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
+                        {locale === 'en' ? 'Existing chats' : 'Существующие чаты'}
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {peerChats.map((chat, idx) => (
+                          <button
+                            key={chat.id}
+                            type="button"
+                            className="selectable-row"
+                            style={{ padding: '9px 12px', justifyContent: 'space-between' }}
+                            onClick={() => {
+                              setActiveDmId(chat.id);
+                              setMode('dm');
+                              setMessageTargetMember(null);
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                              <PrivacyIcon level={chat.chatType} size={13.5} />
+                              <span style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                                {chat.localAlias ||
+                                  chat.title ||
+                                  (idx === 0
+                                    ? locale === 'en'
+                                      ? 'Main'
+                                      : 'Основной'
+                                    : `${locale === 'en' ? 'Chat' : 'Чат'} #${idx + 1}`)}
+                              </span>
+                            </div>
+                            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              {privacyMeta[chat.chatType].title}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ width: '100%' }}
+                    onClick={() => {
+                      const target = messageTargetMember;
+                      setMessageTargetMember(null);
+                      const existingContact = contacts.find(
+                        (c) => c.id === target.id || c.runeId === target.id,
+                      );
+                      if (existingContact) {
+                        setNewChatPeerId(existingContact.id);
+                      } else {
+                        // Add to contacts temporarily so NewChatModal can pick privacy & title
+                        const newC: Contact = {
+                          id: target.id,
+                          runeId: isHex64(target.id) ? target.id : undefined,
+                          displayName: target.displayName,
+                          avatarUrl: target.avatarUrl,
+                          status: target.status,
+                          devices: target.devices,
+                        };
+                        setContacts((prev) =>
+                          prev.some((c) => c.id === newC.id) ? prev : [newC, ...prev],
+                        );
+                        setNewChatPeerId(newC.id);
+                      }
+                    }}
+                  >
+                    <Plus size={14} />
+                    <span>
+                      {locale === 'en'
+                        ? 'Create new chat (choose privacy level)'
+                        : 'Создать новый чат (выбор приватности)'}
+                    </span>
+                  </button>
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* Add Friend to Existing Group or Create New Group */}
+      {addFriendToGroupTarget && (
+        <div className="modal-backdrop" onClick={() => setAddFriendToGroupTarget(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h2 className="modal-title">
+                {locale === 'en'
+                  ? `Add ${addFriendToGroupTarget.petname || addFriendToGroupTarget.displayName} to group`
+                  : `Добавить в группу: ${addFriendToGroupTarget.petname || addFriendToGroupTarget.displayName}`}
+              </h2>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setAddFriendToGroupTarget(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {(() => {
+              const eligibleGroups = groups.filter(
+                (g) =>
+                  !g.members.some(
+                    (m) =>
+                      m.id === addFriendToGroupTarget.id ||
+                      m.id === addFriendToGroupTarget.runeId,
+                  ),
+              );
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {eligibleGroups.length > 0 && (
+                    <div>
+                      <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
+                        {locale === 'en' ? 'Existing groups' : 'Существующие группы'}
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {eligibleGroups.map((g) => (
+                          <button
+                            key={g.id}
+                            type="button"
+                            className="selectable-row"
+                            style={{ padding: '9px 12px', justifyContent: 'space-between' }}
+                            onClick={() => {
+                              handleInviteToGroup(g.id, addFriendToGroupTarget);
+                              setAddFriendToGroupTarget(null);
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                              <Users size={14} color="var(--gold-hover)" />
+                              <span style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                                {g.localAlias || g.name}
+                              </span>
+                            </div>
+                            <UserPlus size={13} color="var(--gold-hover)" />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    style={{ width: '100%' }}
+                    onClick={() => {
+                      const targetId = addFriendToGroupTarget.id;
+                      setAddFriendToGroupTarget(null);
+                      setCreateGroupInitialMemberIds([targetId]);
+                      setShowCreateGroup(true);
+                    }}
+                  >
+                    <Plus size={14} />
+                    <span>
+                      {locale === 'en' ? 'Create new group with friend' : 'Создать новую группу'}
+                    </span>
+                  </button>
+                </div>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+
       {newChatPeerId !== undefined && (
         <NewChatModal
           contacts={contacts}
           nodes={nodes}
+          existingDmCountByPeer={existingDmCountByPeer}
           initialPeerId={newChatPeerId ?? undefined}
           onClose={() => setNewChatPeerId(undefined)}
           onCreateChat={handleCreateDmChat}
@@ -3723,7 +4716,11 @@ export const App: React.FC = () => {
         <CreateGroupModal
           contacts={contacts}
           nodes={nodes}
-          onClose={() => setShowCreateGroup(false)}
+          initialMemberIds={createGroupInitialMemberIds}
+          onClose={() => {
+            setShowCreateGroup(false);
+            setCreateGroupInitialMemberIds(undefined);
+          }}
           onCreateGroup={handleCreateGroup}
         />
       )}
@@ -3797,11 +4794,123 @@ export const App: React.FC = () => {
       )}
 
       {showGuildManage && activeGuild && (
-        <GuildInviteModal
+        <GuildSettingsPage
           guild={activeGuild}
           contacts={contacts}
           nodes={nodes}
           onClose={() => setShowGuildManage(false)}
+          onSaveOverview={async (patch) => {
+            const encodedDesc = encodeBioWithAvatar(patch.description, patch.avatarUrl);
+            if (daemonClient.isConnected() && isHex64(activeGuild.id)) {
+              const evs = await daemonClient.sendCommand({
+                type: 'update_guild_config',
+                guild_id: activeGuild.id,
+                name: patch.name,
+                description: encodedDesc,
+                join_policy: toWireJoinPolicy(patch.joinPolicy),
+                history_visibility: patch.historyVisibility,
+              });
+              if (!evs.some((e) => e.type === 'error')) {
+                await hydrateFromDaemon();
+                notify(locale === 'en' ? 'Guild settings saved' : 'Настройки гильдии сохранены');
+              }
+            } else {
+              setGuilds((prev) =>
+                prev.map((g) =>
+                  g.id === activeGuild.id
+                    ? {
+                        ...g,
+                        name: patch.name,
+                        description: patch.description,
+                        avatarUrl: patch.avatarUrl,
+                        joinPolicy: patch.joinPolicy,
+                        historyVisibility: patch.historyVisibility,
+                      }
+                    : g,
+                ),
+              );
+              notify(locale === 'en' ? 'Guild settings saved' : 'Настройки гильдии сохранены');
+            }
+          }}
+          onSaveRoles={async (roles: GuildRole[], defaultRolePermissions: number) => {
+            if (daemonClient.isConnected() && isHex64(activeGuild.id)) {
+              const wireRoles = roles.map((r) => ({
+                id: Number(r.id) || 1,
+                name: r.name,
+                permissions: r.permissions ?? ROLE_PERM.DEFAULT_MEMBER,
+                color: r.color ?? null,
+              }));
+              const evs = await daemonClient.sendCommand({
+                type: 'update_guild_config',
+                guild_id: activeGuild.id,
+                roles: wireRoles,
+                default_role_permissions: defaultRolePermissions,
+              });
+              if (!evs.some((e) => e.type === 'error')) {
+                await hydrateFromDaemon();
+                notify(
+                  locale === 'en' ? 'Guild roles & permissions saved' : 'Роли и права сохранены',
+                );
+              }
+            } else {
+              setGuilds((prev) =>
+                prev.map((g) => (g.id === activeGuild.id ? { ...g, roles } : g)),
+              );
+              notify(
+                locale === 'en' ? 'Guild roles & permissions saved' : 'Роли и права сохранены',
+              );
+            }
+          }}
+          onSetMemberRoles={async (memberId, roleIds) => {
+            if (daemonClient.isConnected() && isHex64(activeGuild.id) && isHex64(memberId)) {
+              const evs = await daemonClient.sendCommand({
+                type: 'set_member_roles',
+                guild_id: activeGuild.id,
+                member: memberId,
+                role_ids: roleIds.map((r) => Number(r)).filter((n) => Number.isFinite(n)),
+              });
+              if (!evs.some((e) => e.type === 'error')) {
+                await hydrateFromDaemon();
+                notify(locale === 'en' ? 'Member roles updated' : 'Роли участника обновлены');
+              }
+            } else {
+              setGuilds((prev) =>
+                prev.map((g) =>
+                  g.id === activeGuild.id
+                    ? {
+                        ...g,
+                        members: g.members.map((m) =>
+                          m.id === memberId
+                            ? {
+                                ...m,
+                                roleIds,
+                                roleId: roleIds[0] ?? (g.defaultRoleId ?? '1'),
+                              }
+                            : m,
+                        ),
+                      }
+                    : g,
+                ),
+              );
+              notify(locale === 'en' ? 'Member roles updated' : 'Роли участника обновлены');
+            }
+          }}
+          onBanMember={(memberId, displayName) => {
+            const member = activeGuild.members.find((m) => m.id === memberId);
+            if (member) {
+              handleBanMember(member);
+            } else {
+              handleBanMember({
+                id: memberId,
+                displayName,
+                title: '',
+                bio: '',
+                roleId: '1',
+                status: 'offline',
+                devices: [],
+              });
+            }
+          }}
           onInviteContact={(contact) => {
             if (daemonClient.isConnected() && isHex64(activeGuild.id) && contact.runeId && isHex64(contact.runeId)) {
               void daemonClient
@@ -3818,16 +4927,68 @@ export const App: React.FC = () => {
           onApproveKnock={handleApproveKnock}
           onRejectKnock={handleRejectKnock}
           onToggleAutoFailover={() => {
+            const nextVal = !activeGuild.autoFailover;
+            if (daemonClient.isConnected() && isHex64(activeGuild.id)) {
+              void daemonClient
+                .sendCommand({
+                  type: 'update_guild_config',
+                  guild_id: activeGuild.id,
+                  auto_failover: nextVal,
+                })
+                .then(() => hydrateFromDaemon());
+            }
             setGuilds((prev) =>
               prev.map((g) =>
-                g.id === activeGuild.id ? { ...g, autoFailover: !g.autoFailover } : g,
+                g.id === activeGuild.id ? { ...g, autoFailover: nextVal } : g,
               ),
             );
-            notify(!activeGuild.autoFailover ? t('toastFailoverOn') : t('toastFailoverOff'));
+            notify(nextVal ? t('toastFailoverOn') : t('toastFailoverOff'));
           }}
           onMigrateGuildNode={handleMigrateGuildNode}
           onNotify={notify}
         />
+      )}
+
+      {incomingCallInvite && (
+        <div className="incoming-call-banner" role="alert">
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-strong)' }}>
+              {locale === 'en' ? 'Incoming call invite' : 'Приглашение в звонок'}
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+              {incomingCallInvite.senderName} → {incomingCallInvite.roomLabel}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+              onClick={() => {
+                const inv = incomingCallInvite;
+                setIncomingCallInvite(null);
+                if (inv.guildId && inv.channelId) {
+                  setMode('guild');
+                  setActiveGuildId(inv.guildId);
+                  void joinVoiceRoomKey(inv.channelId);
+                } else {
+                  void joinVoiceRoomKey(inv.roomId);
+                }
+              }}
+            >
+              <Phone size={12.5} />
+              <span>{locale === 'en' ? 'Join' : 'Войти'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+              onClick={() => setIncomingCallInvite(null)}
+            >
+              <PhoneOff size={12.5} />
+            </button>
+          </div>
+        </div>
       )}
 
       {pendingLargeFile && (

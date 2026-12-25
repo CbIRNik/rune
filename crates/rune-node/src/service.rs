@@ -12,11 +12,13 @@ use rune_core::{
         verify_account_tombstone, verify_node_access_ticket, verify_user_profile_card,
     },
     keys::verify_ed25519,
+    voice::verify_voice_state,
 };
 use rune_proto::{
-    AccountTombstone, BlobId, Envelope, EnvelopeDelete, EnvelopeKind, ExploreGuildEntry,
-    GuildConfig, GuildId, Hash32, JoinPolicy, KnockRequest, MessageId, NodeAccessTicket, NodeId,
-    ProfileVaultBlob, PublicKeyBytes, RolePermissions, RuneId, SignatureBytes, UserProfileCard,
+    AccountTombstone, BlobId, CallSignalPacket, Envelope, EnvelopeDelete, EnvelopeKind,
+    ExploreGuildEntry, GuildConfig, GuildId, Hash32, JoinPolicy, KnockRequest, MessageId,
+    NodeAccessTicket, NodeId, ProfileVaultBlob, PublicKeyBytes, RolePermissions, RuneId,
+    SignatureBytes, UserProfileCard, VoiceState,
 };
 use rune_updater::{
     cache::ReleaseCache,
@@ -44,6 +46,38 @@ const EPHEMERAL_RELAY_ONLINE_WINDOW_SECS: i64 = 20;
 const EPHEMERAL_RELAY_MAX_PACKET_BYTES: usize = 1024 * 1024; // 1 MiB
 const EPHEMERAL_RELAY_MAX_PER_USER: usize = 64;
 const EPHEMERAL_RELAY_MAX_USERS: usize = 4096;
+/// Strictly RAM-only live voice room & WebRTC signaling limits (ZERO disk/SQLite writes!).
+const VOICE_STATE_TTL_SECS: i64 = 35;
+const VOICE_MAX_ROOMS: usize = 4096;
+const CALL_SIGNAL_TTL_SECS: i64 = 30;
+const CALL_SIGNAL_MAX_BYTES: usize = 64 * 1024;
+const CALL_SIGNAL_MAX_PER_USER: usize = 64;
+const CALL_SIGNAL_MAX_USERS: usize = 4096;
+
+#[derive(Default)]
+struct LiveVoiceState {
+    rooms: HashMap<String, HashMap<RuneId, (VoiceState, i64)>>,
+    signals: HashMap<RuneId, VecDeque<CallSignalPacket>>,
+}
+
+impl LiveVoiceState {
+    fn prune(&mut self, now: i64) {
+        self.rooms.retain(|_, peers| {
+            peers.retain(|_, (_, ts)| now.saturating_sub(*ts) <= VOICE_STATE_TTL_SECS);
+            !peers.is_empty()
+        });
+        self.signals.retain(|_, q| {
+            while let Some(front) = q.front() {
+                if now.saturating_sub(front.created_at) > CALL_SIGNAL_TTL_SECS {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+    }
+}
 
 /// Single sealed P2P wire packet held strictly in RAM while relaying between online peers behind NAT.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +184,7 @@ pub struct NodeService {
     storage: NodeStorage,
     hub: EventHub,
     ephemeral_relay: Arc<tokio::sync::Mutex<EphemeralRelayState>>,
+    live_voice: Arc<tokio::sync::Mutex<LiveVoiceState>>,
     release_cache: Option<Arc<ReleaseCache>>,
     trusted_release_keys: Arc<Vec<TrustedReleaseKey>>,
 }
@@ -167,6 +202,7 @@ impl NodeService {
             storage,
             hub: EventHub::new(),
             ephemeral_relay: Arc::new(tokio::sync::Mutex::new(EphemeralRelayState::default())),
+            live_voice: Arc::new(tokio::sync::Mutex::new(LiveVoiceState::default())),
             release_cache,
             trusted_release_keys: Arc::new(builtin_trusted_keys()),
         }
@@ -349,6 +385,245 @@ impl NodeService {
         }
 
         Ok(cfg)
+    }
+
+    /// Returns all signed `GuildConfig` versions strictly newer than `after_version` in ascending order
+    /// so clients catching up across multiple admin edits can cryptographically verify the entire chain!
+    pub async fn get_guild_config_history(
+        &self,
+        guild_id: &GuildId,
+        after_version: u64,
+        requester: Option<&RuneId>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<Vec<GuildConfig>, NodeError> {
+        let _latest = self
+            .get_latest_guild_config(guild_id, requester, ticket, now)
+            .await?;
+        self.storage
+            .get_guild_config_history(guild_id, after_version)
+            .await
+    }
+
+    // -------------------------------------------------------------------------
+    // Strictly RAM-Only Live Voice Rooms & WebRTC Signaling (ZERO disk writes!)
+    // -------------------------------------------------------------------------
+
+    pub async fn update_voice_room_state(
+        &self,
+        requester: &RuneId,
+        state: VoiceState,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        if matches!(self.config.relay.mode, RelayMode::Off)
+            && matches!(self.config.storage.mode, StorageMode::Off)
+        {
+            return Err(NodeError::ServiceUnavailable(
+                "voice signaling is disabled on this node".into(),
+            ));
+        }
+        self.ensure_not_tombstoned(requester).await?;
+        if state.rune_id != *requester {
+            return Err(NodeError::Forbidden(
+                "VoiceState rune_id must match authenticated requester".into(),
+            ));
+        }
+        if state.room_id.is_empty() || state.room_id.len() > 256 {
+            return Err(NodeError::BadRequest(
+                "room_id must be 1..=256 bytes".into(),
+            ));
+        }
+        verify_voice_state(&state)?;
+
+        // If this is a guild voice room (`voice:guild:<guild_hex>:...`), enforce guild membership & ban checks!
+        if let Some(rest) = state.room_id.strip_prefix("voice:guild:")
+            && let Some((guild_hex, _)) = rest.split_once(':')
+            && let Ok(pk) = PublicKeyBytes::from_hex(guild_hex)
+            && let Some(cfg) = self.storage.get_latest_guild_config(&GuildId(pk)).await?
+        {
+            if cfg.is_banned(requester) {
+                return Err(NodeError::Forbidden("user is banned from guild".into()));
+            }
+            if !matches!(cfg.join_policy, JoinPolicy::Public)
+                && !cfg.is_member(requester)
+                && !self.config.is_owner(requester)
+            {
+                return Err(NodeError::Forbidden("not a member of private guild".into()));
+            }
+        } else if matches!(
+            self.config.storage.mode,
+            StorageMode::Private | StorageMode::InviteOnly
+        ) && !matches!(self.config.relay.mode, RelayMode::Public)
+            && !self.config.is_owner(requester)
+        {
+            self.check_node_admission(requester, ticket, now)?;
+        }
+
+        let mut live = self.live_voice.lock().await;
+        live.prune(now);
+
+        if state.active {
+            // Single-room presence per user: remove from any previous room on this node.
+            for (rid, peers) in live.rooms.iter_mut() {
+                if rid != &state.room_id {
+                    peers.remove(requester);
+                }
+            }
+            live.rooms.retain(|_, peers| !peers.is_empty());
+            if !live.rooms.contains_key(&state.room_id) && live.rooms.len() >= VOICE_MAX_ROOMS {
+                return Err(NodeError::QuotaExceeded(
+                    "node voice room capacity reached".into(),
+                ));
+            }
+            let room = live.rooms.entry(state.room_id.clone()).or_default();
+            if let Some((existing, existing_ts)) = room.get(requester)
+                && state.session_seq < existing.session_seq
+                && now.saturating_sub(*existing_ts) <= VOICE_STATE_TTL_SECS
+            {
+                return Ok(());
+            }
+            room.insert(*requester, (state, now));
+        } else {
+            if let Some(room) = live.rooms.get_mut(&state.room_id) {
+                room.remove(requester);
+            }
+            live.rooms.retain(|_, peers| !peers.is_empty());
+        }
+        Ok(())
+    }
+
+    pub async fn get_room_voice_states(
+        &self,
+        requester: &RuneId,
+        room_id: &str,
+        now: i64,
+    ) -> Result<Vec<VoiceState>, NodeError> {
+        self.ensure_not_tombstoned(requester).await?;
+        let mut live = self.live_voice.lock().await;
+        live.prune(now);
+        let states = live
+            .rooms
+            .get(room_id)
+            .map(|peers| peers.values().map(|(s, _)| s.clone()).collect())
+            .unwrap_or_default();
+        Ok(states)
+    }
+
+    pub async fn get_guild_voice_states(
+        &self,
+        requester: &RuneId,
+        guild_id: &GuildId,
+        now: i64,
+    ) -> Result<Vec<VoiceState>, NodeError> {
+        self.ensure_not_tombstoned(requester).await?;
+        let cfg = self
+            .storage
+            .get_latest_guild_config(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+        if cfg.is_banned(requester) {
+            return Err(NodeError::Forbidden("user is banned from guild".into()));
+        }
+        if !matches!(cfg.join_policy, JoinPolicy::Public)
+            && !cfg.is_member(requester)
+            && !self.config.is_owner(requester)
+        {
+            return Err(NodeError::Forbidden("not a member of private guild".into()));
+        }
+
+        let prefix = format!("voice:guild:{}:", guild_id.0.to_hex());
+        let chan_ids: std::collections::HashSet<String> =
+            cfg.channels.keys().map(|c| c.0.to_string()).collect();
+
+        let mut live = self.live_voice.lock().await;
+        live.prune(now);
+        let mut out = Vec::new();
+        for (rid, peers) in &live.rooms {
+            if rid.starts_with(&prefix) || chan_ids.contains(rid) {
+                for (st, _) in peers.values() {
+                    if st.active {
+                        out.push(st.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn push_call_signal(
+        &self,
+        requester: &RuneId,
+        room_id: String,
+        target: RuneId,
+        signal_json: String,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.ensure_not_tombstoned(requester).await?;
+        self.ensure_not_tombstoned(&target).await?;
+        if room_id.is_empty() || room_id.len() > 256 {
+            return Err(NodeError::BadRequest(
+                "room_id must be 1..=256 bytes".into(),
+            ));
+        }
+        if signal_json.len() > CALL_SIGNAL_MAX_BYTES {
+            return Err(NodeError::BlobTooLarge {
+                size: signal_json.len() as u64,
+                max_allowed: CALL_SIGNAL_MAX_BYTES as u64,
+            });
+        }
+        let mut live = self.live_voice.lock().await;
+        live.prune(now);
+        if !live.signals.contains_key(&target) && live.signals.len() >= CALL_SIGNAL_MAX_USERS {
+            return Err(NodeError::QuotaExceeded(
+                "node call signaling capacity reached".into(),
+            ));
+        }
+        let q = live.signals.entry(target).or_default();
+        if q.len() >= CALL_SIGNAL_MAX_PER_USER {
+            q.pop_front();
+        }
+        q.push_back(CallSignalPacket {
+            sender: *requester,
+            room_id,
+            signal_json,
+            created_at: now,
+        });
+        Ok(())
+    }
+
+    pub async fn poll_call_signals(
+        &self,
+        requester: &RuneId,
+        room_id: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<CallSignalPacket>, NodeError> {
+        self.ensure_not_tombstoned(requester).await?;
+        let mut live = self.live_voice.lock().await;
+        live.prune(now);
+        let filter_room = room_id.filter(|r| !r.is_empty() && *r != "*");
+        let Some(q) = live.signals.get_mut(requester) else {
+            return Ok(Vec::new());
+        };
+        let out = if let Some(rid) = filter_room {
+            let mut matched = Vec::new();
+            let mut remaining = VecDeque::new();
+            while let Some(pkt) = q.pop_front() {
+                if pkt.room_id == rid {
+                    matched.push(pkt);
+                } else {
+                    remaining.push_back(pkt);
+                }
+            }
+            *q = remaining;
+            matched
+        } else {
+            q.drain(..).collect()
+        };
+        if q.is_empty() {
+            live.signals.remove(requester);
+        }
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------

@@ -338,6 +338,35 @@ impl NodeStorage {
         }
     }
 
+    pub async fn get_guild_config_history(
+        &self,
+        guild_id: &GuildId,
+        after_version: u64,
+    ) -> Result<Vec<GuildConfig>, NodeError> {
+        let after_i64 = i64::try_from(after_version).unwrap_or(i64::MAX);
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+            r#"
+            SELECT raw_signed_blob FROM guild_configs
+            WHERE guild_id = ?1 AND version > ?2
+            ORDER BY version ASC
+            LIMIT 256
+            "#,
+        )
+        .bind(guild_id.0.as_bytes().as_slice())
+        .bind(after_i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (raw,) in rows {
+            let cfg: GuildConfig = postcard::from_bytes(&raw).map_err(|e| {
+                NodeError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+            })?;
+            out.push(cfg);
+        }
+        Ok(out)
+    }
+
     pub async fn count_guilds(&self) -> Result<u64, NodeError> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT guild_id) FROM guild_configs")
             .fetch_one(&self.pool)

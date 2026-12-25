@@ -12,6 +12,7 @@ interface ProfileCardProps {
   displayName: string;
   title: string;
   bio: string;
+  avatarUrl?: string;
   status: PresenceStatus;
   devices: PairedDevice[];
   /** Deterministic account seed / RuneId for the interactive 3D personal crystal. */
@@ -27,6 +28,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
   displayName,
   title,
   bio,
+  avatarUrl,
   status,
   devices,
   crystalSeed,
@@ -70,6 +72,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
             <AvatarMark
               name={displayName}
               crystalSeed={seed}
+              avatarUrl={avatarUrl}
               size={64}
               ringColor="rgba(160, 132, 71, 0.45)"
             />

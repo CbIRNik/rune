@@ -7,6 +7,7 @@ import {
   Clock,
   Copy,
   Download,
+  Edit3,
   ExternalLink,
   Eye,
   EyeOff,
@@ -15,6 +16,7 @@ import {
   Flame,
   Forward,
   Hash,
+  Image as ImageIcon,
   KeyRound,
   Lock,
   MessageSquareReply,
@@ -32,16 +34,19 @@ import {
   Search,
   Server,
   Trash2,
+  User,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { RemotePeerMedia } from '../media/voiceRtc';
 import {
   ActiveScreenStream,
   canDowngradeChatLevel,
   canForwardMessage,
   ChatMessage,
+  Contact,
   DirectChat,
   GroupChat,
   GuildChannel,
@@ -52,14 +57,22 @@ import {
   ScreenStreamConfig,
   StreamQualityPreset,
   VoiceNote,
+  WhisperRecipientRef,
 } from '../types/rune';
 import { ContextMenu, ContextMenuItem, ContextMenuState } from './ContextMenu';
 import { PrivacyIcon } from './PrivacyIcon';
 import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark, RuneBrandMark } from './RuneEmblem';
 import { ScreenStreamStage } from './ScreenStreamStage';
+import { VoiceRoomStage, VoiceStageParticipant } from './VoiceRoomStage';
 
 export type ActiveChatMode = 'guild' | 'dm' | 'group';
+
+export interface WhisperCandidate {
+  id: string;
+  displayName: string;
+  avatarUrl?: string;
+}
 
 interface ChatHallProps {
   mode: ActiveChatMode;
@@ -76,8 +89,17 @@ interface ChatHallProps {
   selfRuneId?: string;
   nodeLimitMb: number;
   mentionCandidates: string[];
+  whisperCandidates: WhisperCandidate[];
+  canDeleteAny: boolean;
   canDowngradeActiveGroup: boolean;
   isInActiveCall: boolean;
+  activeVoiceRoomId: string | null;
+  voiceStageParticipants: VoiceStageParticipant[];
+  remoteVoiceMedia: Record<string, RemotePeerMedia>;
+  voiceInvitableContacts: Contact[];
+  micMuted: boolean;
+  deafened: boolean;
+  peerVolumes: Record<string, number>;
   activeScreenStream: ActiveScreenStream | null;
   streamConfig: ScreenStreamConfig;
   activeVoiceChannelName: string;
@@ -85,6 +107,14 @@ interface ChatHallProps {
   onOpenStreamSettings: () => void;
   onStopScreenStream: () => void;
   onToggleCall: () => void;
+  onToggleMic: () => void;
+  onToggleDeafen: () => void;
+  onLeaveVoice: () => void;
+  onSetPeerVolume: (peerId: string, volume: number) => void;
+  onInviteToCall: (contact: Contact) => void;
+  onInspectPeerProfile?: () => void;
+  onAddPeerToGroup?: () => void;
+  onRenameActiveDmChat?: () => void;
   onConfigureSecretPin: (password: string) => void;
   onUnlockSecretLayer: (password: string) => void;
   onLockSecretLayer: () => void;
@@ -105,6 +135,11 @@ interface ChatHallProps {
     replyTo?: { senderName: string; excerpt: string },
     ttlSecs?: number | null,
   ) => void;
+  onSendWhisper: (
+    recipients: WhisperRecipientRef[],
+    text: string,
+    ttlSecs?: number | null,
+  ) => void;
   onSendVoiceNote: (
     voiceNote: VoiceNote,
     privacyLevel: PrivacyLevel,
@@ -117,10 +152,15 @@ interface ChatHallProps {
       sizeLabel: string;
       mimeType: string;
       file?: File;
+      caption?: string;
     },
     privacyLevel: PrivacyLevel,
   ) => void;
   onDownloadAttachment: (attachment: MessageAttachment, senderId: string) => void;
+  onResolveAttachmentUrl: (
+    attachment: { id: string; dataUrl?: string; blobRefJson?: string; mimeType?: string },
+    senderId: string,
+  ) => Promise<string | null>;
   onEditMessage: (msgId: string, newBody: string) => void;
   onDeleteMessage: (msgId: string) => void;
   onToggleMembers: () => void;
@@ -196,7 +236,105 @@ function renderFormattedBody(text: string): React.ReactNode {
   });
 }
 
-const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
+function isImageAttachment(att: MessageAttachment): boolean {
+  if (att.mimeType && att.mimeType.toLowerCase().startsWith('image/')) return true;
+  return /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(att.filename);
+}
+
+const ImageAttachmentCard: React.FC<{
+  attachment: MessageAttachment;
+  senderId: string;
+  blurred: boolean;
+  onResolveUrl: ChatHallProps['onResolveAttachmentUrl'];
+  onDownload: () => void;
+  onPreview: (url: string, filename: string) => void;
+}> = ({ attachment, senderId, blurred, onResolveUrl, onDownload, onPreview }) => {
+  const { locale } = useI18n();
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(attachment.dataUrl ?? null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (attachment.dataUrl) {
+      setResolvedUrl(attachment.dataUrl);
+      return;
+    }
+    if (!attachment.blobRefJson) return;
+    let cancelled = false;
+    setLoading(true);
+    void onResolveUrl(attachment, senderId)
+      .then((url) => {
+        if (!cancelled && url) setResolvedUrl(url);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [attachment, senderId, onResolveUrl]);
+
+  if (!resolvedUrl) {
+    return (
+      <div className="file-card">
+        <div className="file-icon">
+          <ImageIcon size={15} color="var(--gold-hover)" />
+        </div>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="file-name">{attachment.filename}</div>
+          <div className="file-size">
+            {loading
+              ? locale === 'en'
+                ? 'Decrypting image…'
+                : 'Расшифровка изображения…'
+              : attachment.sizeLabel}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="icon-btn"
+          style={{ width: 28, height: 28, flexShrink: 0 }}
+          onClick={onDownload}
+          title={locale === 'en' ? 'Download image' : 'Скачать изображение'}
+        >
+          <Download size={13.5} />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className={`msg-inline-image-wrap ${blurred ? 'blurred' : ''}`}>
+      <button
+        type="button"
+        className="msg-inline-image-btn"
+        onClick={() => onPreview(resolvedUrl, attachment.filename)}
+        title={attachment.filename}
+      >
+        <img src={resolvedUrl} alt={attachment.filename} className="msg-inline-image" />
+      </button>
+      <div className="msg-inline-image-bar">
+        <span className="msg-inline-image-name">
+          {attachment.filename} · {attachment.sizeLabel}
+        </span>
+        <button
+          type="button"
+          className="icon-btn"
+          style={{ width: 24, height: 24 }}
+          onClick={onDownload}
+          title={locale === 'en' ? 'Download image' : 'Скачать'}
+        >
+          <Download size={12.5} />
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const VoiceNoteCard: React.FC<{
+  note: VoiceNote;
+  senderId: string;
+  onResolveUrl: ChatHallProps['onResolveAttachmentUrl'];
+}> = ({ note, senderId, onResolveUrl }) => {
   const { t } = useI18n();
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -205,8 +343,31 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
   const [eqTick, setEqTick] = useState(0);
   const [actualDuration, setActualDuration] = useState<number>(note.durationSec);
+  const [resolvedAudioUrl, setResolvedAudioUrl] = useState<string | undefined>(note.audioDataUrl);
   const waveRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (note.audioDataUrl) {
+      setResolvedAudioUrl(note.audioDataUrl);
+      return;
+    }
+    if (!note.audioBlobRefJson) return;
+    let cancelled = false;
+    void onResolveUrl(
+      {
+        id: note.id,
+        blobRefJson: note.audioBlobRefJson,
+        mimeType: 'audio/webm',
+      },
+      senderId,
+    ).then((url) => {
+      if (!cancelled && url) setResolvedAudioUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [note.id, note.audioDataUrl, note.audioBlobRefJson, senderId, onResolveUrl]);
 
   const normalizedBars = useMemo(() => {
     const target = 36;
@@ -221,11 +382,11 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
 
   // Bind real HTMLAudioElement when recorded audio data is present
   useEffect(() => {
-    if (!note.audioDataUrl) {
+    if (!resolvedAudioUrl) {
       audioRef.current = null;
       return;
     }
-    const audio = new Audio(note.audioDataUrl);
+    const audio = new Audio(resolvedAudioUrl);
     audio.preload = 'metadata';
     audioRef.current = audio;
 
@@ -265,7 +426,7 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
       audio.removeEventListener('pause', onPause);
       audioRef.current = null;
     };
-  }, [note.audioDataUrl, note.durationSec]);
+  }, [resolvedAudioUrl, note.durationSec]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -481,8 +642,17 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   selfRuneId,
   nodeLimitMb,
   mentionCandidates,
+  whisperCandidates,
+  canDeleteAny,
   canDowngradeActiveGroup,
   isInActiveCall,
+  activeVoiceRoomId,
+  voiceStageParticipants,
+  remoteVoiceMedia,
+  voiceInvitableContacts,
+  micMuted,
+  deafened,
+  peerVolumes,
   activeScreenStream,
   streamConfig,
   activeVoiceChannelName,
@@ -490,6 +660,14 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onOpenStreamSettings,
   onStopScreenStream,
   onToggleCall,
+  onToggleMic,
+  onToggleDeafen,
+  onLeaveVoice,
+  onSetPeerVolume,
+  onInviteToCall,
+  onInspectPeerProfile,
+  onAddPeerToGroup,
+  onRenameActiveDmChat,
   onConfigureSecretPin,
   onUnlockSecretLayer,
   onLockSecretLayer,
@@ -505,9 +683,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onCopyContactRune,
   onForwardMessage,
   onSendMessage,
+  onSendWhisper,
   onSendVoiceNote,
   onPickFile,
   onDownloadAttachment,
+  onResolveAttachmentUrl,
   onEditMessage,
   onDeleteMessage,
   onToggleMembers,
@@ -524,6 +704,16 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [isBurning, setIsBurning] = useState(false);
   const [ttlSecs, setTtlSecs] = useState<number | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [whisperRecipients, setWhisperRecipients] = useState<WhisperRecipientRef[]>([]);
+  const [whisperPickerOpen, setWhisperPickerOpen] = useState(false);
+  const [pastedImage, setPastedImage] = useState<{
+    file: File;
+    previewUrl: string;
+    filename: string;
+    sizeBytes: number;
+    sizeLabel: string;
+  } | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ url: string; filename: string } | null>(null);
 
   const [showTypeMenu, setShowTypeMenu] = useState(false);
   const [showBurnMenu, setShowBurnMenu] = useState(false);
@@ -601,6 +791,12 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     setShowAttachMenu(false);
     setShowTtlMenu(false);
     setMsgContextMenu(null);
+    setWhisperRecipients([]);
+    setWhisperPickerOpen(false);
+    if (pastedImage) {
+      URL.revokeObjectURL(pastedImage.previewUrl);
+      setPastedImage(null);
+    }
     cleanupAudioRecorder();
     setIsRecording(false);
     setRecordSeconds(0);
@@ -689,6 +885,79 @@ export const ChatHall: React.FC<ChatHallProps> = ({
 
   const insertMention = (name: string) => {
     setDraft((prev) => prev.replace(/@([A-Za-zА-Яа-яЁё0-9_-]*)$/, `@${name} `));
+  };
+
+  // Whisper `/w <nick>` live member autocomplete (Guild & Group chats)
+  const whisperSupported = mode === 'guild' || mode === 'group';
+  const whisperCommandMatch = whisperSupported ? draft.match(/^\/w(?:\s+(.*))?$/i) : null;
+  const whisperQuery = whisperCommandMatch ? (whisperCommandMatch[1] ?? '').trim() : '';
+  const showWhisperMenu =
+    whisperSupported &&
+    !isRecording &&
+    (Boolean(whisperCommandMatch) || whisperPickerOpen) &&
+    whisperCandidates.length > 0;
+
+  const matchingWhisperMembers = useMemo(() => {
+    if (!showWhisperMenu) return [];
+    const q = whisperQuery.toLowerCase();
+    const chosenIds = new Set(whisperRecipients.map((r) => r.id));
+    return whisperCandidates.filter((c) => {
+      if (chosenIds.has(c.id)) return false;
+      if (!q) return true;
+      return (
+        c.displayName.toLowerCase().includes(q) ||
+        c.id.toLowerCase().includes(q)
+      );
+    });
+  }, [showWhisperMenu, whisperQuery, whisperCandidates, whisperRecipients]);
+
+  const duplicateNickSet = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of whisperCandidates) {
+      const k = c.displayName.trim().toLowerCase();
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [k, v] of counts.entries()) {
+      if (v > 1) dups.add(k);
+    }
+    return dups;
+  }, [whisperCandidates]);
+
+  const addWhisperRecipient = (candidate: WhisperCandidate) => {
+    setWhisperRecipients((prev) =>
+      prev.some((r) => r.id === candidate.id)
+        ? prev
+        : [...prev, { id: candidate.id, name: candidate.displayName }],
+    );
+    setDraft('');
+    setWhisperPickerOpen(false);
+  };
+
+  const handlePasteClipboard = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        e.preventDefault();
+        const ext = (item.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+        const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const filename = blob.name && blob.name !== 'image.png' ? blob.name : `clipboard_${ts}.${ext}`;
+        const file = new File([blob], filename, { type: item.type || 'image/png' });
+        if (pastedImage) URL.revokeObjectURL(pastedImage.previewUrl);
+        setPastedImage({
+          file,
+          previewUrl: URL.createObjectURL(file),
+          filename,
+          sizeBytes: file.size,
+          sizeLabel: formatBytes(file.size),
+        });
+        return;
+      }
+    }
   };
 
   const handleStartRecording = async () => {
@@ -835,7 +1104,46 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       return;
     }
     const trimmed = draft.trim();
+    if (pastedImage) {
+      const img = pastedImage;
+      URL.revokeObjectURL(img.previewUrl);
+      setPastedImage(null);
+      setDraft('');
+      onPickFile(
+        {
+          filename: img.filename,
+          sizeBytes: img.sizeBytes,
+          sizeLabel: img.sizeLabel,
+          mimeType: img.file.type || 'image/png',
+          file: img.file,
+          caption: trimmed || undefined,
+        },
+        selectedMsgType,
+      );
+      return;
+    }
+    // If user typed `/w <exact_name>` without clicking a candidate yet:
+    if (whisperSupported && whisperCommandMatch) {
+      const exactMatches = matchingWhisperMembers.filter(
+        (m) => m.displayName.toLowerCase() === whisperQuery.toLowerCase(),
+      );
+      if (exactMatches.length === 1 && !duplicateNickSet.has(whisperQuery.toLowerCase())) {
+        addWhisperRecipient(exactMatches[0]);
+      } else {
+        onNotify(
+          locale === 'en'
+            ? 'Pick recipient(s) from the list by ID'
+            : 'Выберите получателя (или нескольких) из списка по ID',
+        );
+      }
+      return;
+    }
     if (!trimmed) return;
+    if (whisperSupported && whisperRecipients.length > 0) {
+      onSendWhisper(whisperRecipients, trimmed, ttlSecs);
+      setDraft('');
+      return;
+    }
     onSendMessage(trimmed, selectedMsgType, replyTo ?? undefined, ttlSecs);
     setDraft('');
     setReplyTo(null);
@@ -1033,7 +1341,20 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </>
           ) : dmChat ? (
             <>
-              <h1 className="chat-topbar-title">{dmChat.peerName}</h1>
+              <button
+                type="button"
+                className="topbar-peer-btn"
+                onClick={onInspectPeerProfile}
+                title={locale === 'en' ? 'View friend profile' : 'Открыть профиль друга'}
+              >
+                <AvatarMark
+                  name={dmChat.peerName}
+                  crystalSeed={dmChat.peerRuneId || dmChat.peerId}
+                  avatarUrl={dmChat.peerAvatarUrl}
+                  size={24}
+                />
+                <h1 className="chat-topbar-title">{dmChat.peerName}</h1>
+              </button>
               <span className="chat-topbar-sep" />
               <span className="topbar-presence-status">
                 <span className={`inline-status-dot ${dmChat.peerStatus}`} />
@@ -1042,7 +1363,15 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               {showCustomDmTopic && (
                 <>
                   <span className="chat-topbar-sep" />
-                  <span className="chat-topbar-topic">{dmChat.localAlias || dmChat.title}</span>
+                  <button
+                    type="button"
+                    className="topbar-topic-btn"
+                    onClick={onRenameActiveDmChat}
+                    title={locale === 'en' ? 'Rename chat' : 'Переименовать чат'}
+                  >
+                    <span className="chat-topbar-topic">{dmChat.localAlias || dmChat.title}</span>
+                    <Edit3 size={11.5} />
+                  </button>
                 </>
               )}
             </>
@@ -1050,6 +1379,31 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         </div>
 
         <div className="chat-topbar-right">
+          {mode === 'dm' && dmChat && (
+            <>
+              {onInspectPeerProfile && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={onInspectPeerProfile}
+                  title={locale === 'en' ? 'Friend profile' : 'Профиль друга'}
+                >
+                  <User size={14.5} />
+                </button>
+              )}
+              {onAddPeerToGroup && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={onAddPeerToGroup}
+                  title={locale === 'en' ? 'Add friend to group' : 'Добавить в группу'}
+                >
+                  <UserPlus size={14.5} />
+                </button>
+              )}
+            </>
+          )}
+
           {(mode === 'dm' || mode === 'group') && (
             <>
               <button
@@ -1188,6 +1542,26 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         </div>
       </header>
 
+      {activeVoiceRoomId && (
+        <VoiceRoomStage
+          roomLabel={activeVoiceChannelName}
+          participants={voiceStageParticipants}
+          remoteMedia={remoteVoiceMedia}
+          localScreenStream={activeScreenStream?.stream ?? null}
+          micMuted={micMuted}
+          deafened={deafened}
+          screenSharing={Boolean(activeScreenStream)}
+          peerVolumes={peerVolumes}
+          invitableContacts={voiceInvitableContacts}
+          onToggleMic={onToggleMic}
+          onToggleDeafen={onToggleDeafen}
+          onOpenScreenShare={onOpenStreamSettings}
+          onLeaveVoice={onLeaveVoice}
+          onSetPeerVolume={onSetPeerVolume}
+          onInviteToCall={onInviteToCall}
+        />
+      )}
+
       {activeScreenStream && (
         <ScreenStreamStage
           activeStream={activeScreenStream}
@@ -1290,7 +1664,10 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 const isOwn = msg.senderId === 'me';
                 const isEditing = editingId === msg.id;
                 const isFresh = msg.id === freshMessageId;
-                const forwardAllowed = canForwardMessage(msg.privacyLevel);
+                const isWhisper = Boolean(msg.whisperTo && msg.whisperTo.length > 0);
+                // Strictly forbid forwarding own messages AND forbid forwarding Secret/SuperSecret/Whisper!
+                const forwardAllowed = !isOwn && !isWhisper && canForwardMessage(msg.privacyLevel);
+                const deleteAllowed = isOwn || canDeleteAny;
                 const hasTtl = typeof msg.expiresAtMs === 'number';
 
                 const openMsgContextMenu = (e: React.MouseEvent) => {
@@ -1312,7 +1689,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                                 : msg.body,
                         }),
                     },
-                    {
+                  ];
+                  if (!isOwn && !isWhisper) {
+                    items.push({
                       id: 'forward',
                       label: t('forwardTitle'),
                       icon: <Forward size={13} />,
@@ -1320,8 +1699,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       onClick: () => {
                         if (forwardAllowed) onForwardMessage(msg);
                       },
-                    },
-                  ];
+                    });
+                  }
                   if (msg.body) {
                     items.push({
                       id: 'copy',
@@ -1345,31 +1724,46 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       },
                     });
                   }
-                  items.push({
-                    id: 'delete',
-                    label: t('deleteTitle'),
-                    icon: <Trash2 size={13} />,
-                    danger: true,
-                    dividerBefore: !(isOwn && msg.body),
-                    onClick: () => onDeleteMessage(msg.id),
-                  });
+                  if (deleteAllowed) {
+                    items.push({
+                      id: 'delete',
+                      label: t('deleteTitle'),
+                      icon: <Trash2 size={13} />,
+                      danger: true,
+                      dividerBefore: !(isOwn && msg.body),
+                      onClick: () => onDeleteMessage(msg.id),
+                    });
+                  }
                   setMsgContextMenu({ x: e.clientX, y: e.clientY, items });
                 };
 
                 return (
                   <article
                     key={msg.id}
-                    className={`msg-row ${isFresh ? 'fresh' : ''} ${isEditing ? 'editing' : ''} ${hasTtl ? 'ttl-message' : ''}`}
+                    className={`msg-row ${isFresh ? 'fresh' : ''} ${isEditing ? 'editing' : ''} ${hasTtl ? 'ttl-message' : ''} ${isWhisper ? 'whisper-message' : ''}`}
                     onContextMenu={openMsgContextMenu}
                   >
                     <AvatarMark
                       name={msg.senderName}
                       crystalSeed={isOwn ? currentUser.runeId : msg.senderId !== 'system' ? msg.senderId : undefined}
+                      avatarUrl={isOwn ? currentUser.avatarUrl : msg.senderAvatarUrl}
                       runeId={isOwn ? selfRuneId : undefined}
                       size={36}
                     />
 
                     <div className="msg-col">
+                      {isWhisper && msg.whisperTo && (
+                        <div className="msg-whisper-badge">
+                          <EyeOff size={11} />
+                          <span>
+                            {locale === 'en' ? 'Whisper →' : 'Шёпот →'}{' '}
+                            {msg.whisperTo.map((r) => r.name).join(', ')}
+                          </span>
+                          <span className="msg-whisper-hint">
+                            · {locale === 'en' ? 'visible only to recipients' : 'видно только получателям'}
+                          </span>
+                        </div>
+                      )}
                       {msg.forwardedFrom && (
                         <div className="msg-forwarded-tag">
                           <Forward size={11.5} />
@@ -1476,7 +1870,13 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                         </div>
                       ) : null}
 
-                      {msg.voiceNote && <VoiceNoteCard note={msg.voiceNote} />}
+                      {msg.voiceNote && (
+                        <VoiceNoteCard
+                          note={msg.voiceNote}
+                          senderId={msg.senderId}
+                          onResolveUrl={onResolveAttachmentUrl}
+                        />
+                      )}
 
                       {msg.linkPreview && !isBlurredRoom && (
                         <a
@@ -1496,39 +1896,49 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                         </a>
                       )}
 
-                      {msg.attachment && (
-                        <div className="file-card">
-                          <div className="file-icon">
-                            {msg.attachment.deliveryMode === 'p2p' ? (
-                              <Radio size={15} color="var(--priv-shadow)" />
-                            ) : (
-                              <FileArchive size={15} />
+                      {msg.attachment &&
+                        (isImageAttachment(msg.attachment) ? (
+                          <ImageAttachmentCard
+                            attachment={msg.attachment}
+                            senderId={msg.senderId}
+                            blurred={isBlurredRoom}
+                            onResolveUrl={onResolveAttachmentUrl}
+                            onDownload={() => onDownloadAttachment(msg.attachment!, msg.senderId)}
+                            onPreview={(url, filename) => setLightboxImage({ url, filename })}
+                          />
+                        ) : (
+                          <div className="file-card">
+                            <div className="file-icon">
+                              {msg.attachment.deliveryMode === 'p2p' ? (
+                                <Radio size={15} color="var(--priv-shadow)" />
+                              ) : (
+                                <FileArchive size={15} />
+                              )}
+                            </div>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div className="file-name">{msg.attachment.filename}</div>
+                              <div className="file-size">
+                                {msg.attachment.sizeLabel}
+                                {msg.attachment.deliveryMode === 'p2p'
+                                  ? ` · ${t('directNoNode')}`
+                                  : msg.attachment.storageNode
+                                    ? ` · ${msg.attachment.storageNode}`
+                                    : ''}
+                              </div>
+                            </div>
+                            {(msg.attachment.dataUrl || msg.attachment.blobRefJson) && (
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 28, height: 28, flexShrink: 0 }}
+                                title={locale === 'en' ? 'Download file' : 'Скачать файл'}
+                                onClick={() => onDownloadAttachment(msg.attachment!, msg.senderId)}
+                              >
+                                <Download size={13.5} />
+                              </button>
                             )}
                           </div>
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div className="file-name">{msg.attachment.filename}</div>
-                            <div className="file-size">
-                              {msg.attachment.sizeLabel}
-                              {msg.attachment.deliveryMode === 'p2p'
-                                ? ` · ${t('directNoNode')}`
-                                : msg.attachment.storageNode
-                                  ? ` · ${msg.attachment.storageNode}`
-                                  : ''}
-                            </div>
-                          </div>
-                          {(msg.attachment.dataUrl || msg.attachment.blobRefJson) && (
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              style={{ width: 28, height: 28, flexShrink: 0 }}
-                              title={locale === 'en' ? 'Download file' : 'Скачать файл'}
-                              onClick={() => onDownloadAttachment(msg.attachment!, msg.senderId)}
-                            >
-                              <Download size={13.5} />
-                            </button>
-                          )}
-                        </div>
-                      )}
+                        ))}
                     </div>
 
                     {!isEditing && (
@@ -1542,9 +1952,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                               senderName: msg.senderName,
                               excerpt: msg.voiceNote
                                 ? `${t('voiceMessageLabel')} (${formatDuration(msg.voiceNote.durationSec)})`
-                                : msg.body.length > 56
-                                  ? `${msg.body.slice(0, 56)}…`
-                                  : msg.body,
+                                : msg.attachment
+                                  ? msg.attachment.filename
+                                  : msg.body.length > 56
+                                    ? `${msg.body.slice(0, 56)}…`
+                                    : msg.body,
                             })
                           }
                         >
@@ -1552,24 +1964,28 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                           <span>{t('replyTitle')}</span>
                         </button>
 
-                        <button
-                          type="button"
-                          className="msg-action-btn labeled"
-                          disabled={!forwardAllowed}
-                          style={{
-                            opacity: forwardAllowed ? 1 : 0.34,
-                            cursor: forwardAllowed ? 'pointer' : 'not-allowed',
-                          }}
-                          title={forwardAllowed ? t('forwardTitle') : t('forwardForbiddenTitle')}
-                          onClick={() => {
-                            if (forwardAllowed) onForwardMessage(msg);
-                          }}
-                        >
-                          <Forward size={13.5} strokeWidth={1.8} />
-                          <span>{t('forwardTitle')}</span>
-                        </button>
+                        {!isOwn && !isWhisper && (
+                          <button
+                            type="button"
+                            className="msg-action-btn labeled"
+                            disabled={!forwardAllowed}
+                            style={{
+                              opacity: forwardAllowed ? 1 : 0.34,
+                              cursor: forwardAllowed ? 'pointer' : 'not-allowed',
+                            }}
+                            title={forwardAllowed ? t('forwardTitle') : t('forwardForbiddenTitle')}
+                            onClick={() => {
+                              if (forwardAllowed) onForwardMessage(msg);
+                            }}
+                          >
+                            <Forward size={13.5} strokeWidth={1.8} />
+                            <span>{t('forwardTitle')}</span>
+                          </button>
+                        )}
 
-                        <span className="msg-actions-sep" aria-hidden="true" />
+                        {((isOwn && msg.body) || deleteAllowed) && (
+                          <span className="msg-actions-sep" aria-hidden="true" />
+                        )}
 
                         {isOwn && msg.body && (
                           <button
@@ -1585,14 +2001,16 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                           </button>
                         )}
 
-                        <button
-                          type="button"
-                          className="msg-action-btn danger"
-                          title={t('deleteTitle')}
-                          onClick={() => onDeleteMessage(msg.id)}
-                        >
-                          <Trash2 size={13.5} strokeWidth={1.7} />
-                        </button>
+                        {deleteAllowed && (
+                          <button
+                            type="button"
+                            className="msg-action-btn danger"
+                            title={t('deleteTitle')}
+                            onClick={() => onDeleteMessage(msg.id)}
+                          >
+                            <Trash2 size={13.5} strokeWidth={1.7} />
+                          </button>
+                        )}
                       </div>
                     )}
                   </article>
@@ -1603,7 +2021,48 @@ export const ChatHall: React.FC<ChatHallProps> = ({
 
           <form className="composer-wrap" onSubmit={handleSubmit}>
             <div className="composer-inner">
-              {matchingMentions.length > 0 && !isRecording && (
+              {showWhisperMenu && (
+                <div className="whisper-popup" role="listbox">
+                  <div className="whisper-popup-head">
+                    <EyeOff size={12} color="var(--gold-hover)" />
+                    <span>
+                      {locale === 'en'
+                        ? 'Whisper (/w) — pick one or more recipients by ID'
+                        : 'Шёпот (/w) — выберите одного или нескольких по ID'}
+                    </span>
+                  </div>
+                  {matchingWhisperMembers.length === 0 ? (
+                    <div style={{ padding: '8px 10px', fontSize: 12, color: 'var(--text-muted)' }}>
+                      {locale === 'en' ? 'No matching members' : 'Подходящих участников нет'}
+                    </div>
+                  ) : (
+                    matchingWhisperMembers.map((cand) => {
+                      const isDup = duplicateNickSet.has(cand.displayName.trim().toLowerCase());
+                      return (
+                        <button
+                          type="button"
+                          key={cand.id}
+                          className="whisper-popup-item"
+                          onClick={() => addWhisperRecipient(cand)}
+                        >
+                          <AvatarMark
+                            name={cand.displayName}
+                            crystalSeed={cand.id}
+                            avatarUrl={cand.avatarUrl}
+                            size={22}
+                          />
+                          <span className="whisper-popup-name">{cand.displayName}</span>
+                          <span className={`whisper-popup-id ${isDup ? 'dup' : ''}`}>
+                            #{cand.id.slice(0, 8)}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
+              {matchingMentions.length > 0 && !isRecording && !showWhisperMenu && (
                 <div className="mention-popup">
                   {matchingMentions.map((name) => (
                     <button
@@ -1615,6 +2074,82 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       <span className="msg-mention">@{name}</span>
                     </button>
                   ))}
+                </div>
+              )}
+
+              {whisperSupported && whisperRecipients.length > 0 && (
+                <div className="whisper-chips-bar">
+                  <span className="whisper-chips-label">
+                    <EyeOff size={12} />
+                    <span>{locale === 'en' ? 'Whisper to:' : 'Шёпот →'}</span>
+                  </span>
+                  {whisperRecipients.map((r) => (
+                    <span key={r.id} className="whisper-chip">
+                      <span>{r.name}</span>
+                      <span className="whisper-chip-id">#{r.id.slice(0, 6)}</span>
+                      <button
+                        type="button"
+                        className="whisper-chip-remove"
+                        onClick={() =>
+                          setWhisperRecipients((prev) => prev.filter((x) => x.id !== r.id))
+                        }
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  ))}
+                  {whisperCandidates.length > whisperRecipients.length && (
+                    <button
+                      type="button"
+                      className="whisper-add-more-btn"
+                      onClick={() => setWhisperPickerOpen((v) => !v)}
+                    >
+                      <Plus size={11.5} />
+                      <span>{locale === 'en' ? 'Add' : 'Ещё'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 22, height: 22, marginLeft: 'auto' }}
+                    onClick={() => {
+                      setWhisperRecipients([]);
+                      setWhisperPickerOpen(false);
+                    }}
+                    title={locale === 'en' ? 'Cancel whisper' : 'Выйти из режима шёпота'}
+                  >
+                    <X size={12.5} />
+                  </button>
+                </div>
+              )}
+
+              {pastedImage && (
+                <div className="paste-preview-strip">
+                  <img
+                    src={pastedImage.previewUrl}
+                    alt={pastedImage.filename}
+                    className="paste-preview-thumb"
+                  />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-strong)', fontWeight: 500 }}>
+                      {pastedImage.filename}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {pastedImage.sizeLabel} ·{' '}
+                      {locale === 'en' ? 'Ready to send (add caption or press Enter)' : 'Готово к отправке (Enter)'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    onClick={() => {
+                      URL.revokeObjectURL(pastedImage.previewUrl);
+                      setPastedImage(null);
+                    }}
+                  >
+                    <X size={13} />
+                  </button>
                 </div>
               )}
 
@@ -1789,12 +2324,17 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       className="composer-input"
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
+                      onPaste={handlePasteClipboard}
                       placeholder={
-                        mode === 'guild'
-                          ? `${t('writeInChannel')} #${channel?.name ?? ''}`
-                          : mode === 'group' && groupChat
-                            ? `${t('writeInGroup')} ${groupChat.localAlias || groupChat.name}`
-                            : `${t('writeToPeer')} ${dmChat?.peerName ?? ''}`
+                        whisperRecipients.length > 0
+                          ? locale === 'en'
+                            ? `Whisper to ${whisperRecipients.map((r) => r.name).join(', ')}…`
+                            : `Шепнуть ${whisperRecipients.map((r) => r.name).join(', ')}…`
+                          : mode === 'guild'
+                            ? `${t('writeInChannel')} #${channel?.name ?? ''} (${locale === 'en' ? '/w to whisper' : '/w чтобы шепнуть'})`
+                            : mode === 'group' && groupChat
+                              ? `${t('writeInGroup')} ${groupChat.localAlias || groupChat.name} (/w)`
+                              : `${t('writeToPeer')} ${dmChat?.peerName ?? ''}`
                       }
                     />
 
@@ -1854,7 +2394,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     <button
                       type="submit"
                       className="send-circle-btn"
-                      disabled={!draft.trim()}
+                      disabled={!draft.trim() && !pastedImage}
                       title={t('sendTitle')}
                     >
                       <ArrowUp size={16} strokeWidth={1.85} />
@@ -1865,6 +2405,39 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </div>
           </form>
         </>
+      )}
+
+      {lightboxImage && (
+        <div
+          className="image-lightbox-overlay"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="image-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div className="image-lightbox-head">
+              <span>{lightboxImage.filename}</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <a
+                  href={lightboxImage.url}
+                  download={lightboxImage.filename}
+                  className="icon-btn"
+                  style={{ width: 28, height: 28 }}
+                  title={locale === 'en' ? 'Download' : 'Скачать'}
+                >
+                  <Download size={14} />
+                </a>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 28, height: 28 }}
+                  onClick={() => setLightboxImage(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            <img src={lightboxImage.url} alt={lightboxImage.filename} className="image-lightbox-img" />
+          </div>
+        </div>
       )}
 
       <ContextMenu menu={msgContextMenu} onClose={() => setMsgContextMenu(null)} />

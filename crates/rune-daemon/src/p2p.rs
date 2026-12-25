@@ -83,6 +83,16 @@ pub enum PeerChatControlKind {
     PeerEndpointAnnounce {
         endpoint_addr_json: String,
     },
+    /// Cryptographically private Whisper (`/w`) inside a Guild or Group — delivered ONLY to chosen recipients!
+    WhisperMessage {
+        scope_id: String,
+        channel_id: rune_proto::ChannelId,
+        msg_id: MessageId,
+        recipients: Vec<RuneId>,
+        body: String,
+        created_at: i64,
+        expires_at: Option<i64>,
+    },
 }
 
 /// Direct device-to-device P2P wire request (never hits storage nodes).

@@ -99,7 +99,12 @@ export const GuildRail: React.FC<GuildRailProps> = ({
                 }}
                 title={guild.name}
               >
-                <GuildMark seed={guild.runeSeed} size={23} active={isActive} />
+                <GuildMark
+                  seed={guild.runeSeed}
+                  avatarUrl={guild.avatarUrl}
+                  size={23}
+                  active={isActive}
+                />
                 {guild.unreadTotal > 0 && (
                   <span className="rail-unread-badge">{guild.unreadTotal}</span>
                 )}

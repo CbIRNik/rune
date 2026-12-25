@@ -25,6 +25,7 @@ import { AvatarMark } from './RuneEmblem';
 interface CreateGroupModalProps {
   contacts: Contact[];
   nodes: NodeDescriptor[];
+  initialMemberIds?: string[];
   onClose: () => void;
   onCreateGroup: (
     name: string,
@@ -43,15 +44,17 @@ const GROUP_LEVELS: Array<Exclude<PrivacyLevel, 'super_secret'>> = [
 export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   contacts,
   nodes,
+  initialMemberIds,
   onClose,
   onCreateGroup,
 }) => {
   const { locale, t, privacyMeta, statusLabel } = useI18n();
   const available = useMemo(() => contacts.filter((c) => !c.blocked), [contacts]);
   const [name, setName] = useState('');
-  const [selectedIds, setSelectedIds] = useState<string[]>(
-    available.slice(0, 2).map((c) => c.id),
-  );
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    if (initialMemberIds && initialMemberIds.length > 0) return initialMemberIds;
+    return available.slice(0, 2).map((c) => c.id);
+  });
   const [chatType, setChatType] = useState<Exclude<PrivacyLevel, 'super_secret'>>('common');
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
     nodes.find((n) => n.isHome)?.id ?? nodes[0]?.id ?? '',
@@ -118,6 +121,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
                       <AvatarMark
                         name={contact.displayName}
                         crystalSeed={contact.runeId || contact.id}
+                        avatarUrl={contact.avatarUrl}
                         size={26}
                       />
                       <span className={`status-dot ${contact.status}`} style={{ width: 8, height: 8 }} />

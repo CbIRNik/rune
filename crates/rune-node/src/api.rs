@@ -20,7 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use rune_proto::{
     AccountTombstone, BlobId, Envelope, EnvelopeDelete, GuildConfig, GuildId, Hash32, KnockRequest,
     MessageId, NodeAccessTicket, ProfileVaultBlob, PublicKeyBytes, RuneId, RuneLink,
-    SignatureBytes, UserProfileCard,
+    SignatureBytes, UserProfileCard, VoiceState,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast::error::RecvError};
@@ -85,6 +85,19 @@ pub fn build_router(service: NodeService) -> Router {
             "/v1/guilds/{guild_id}/config",
             put(submit_guild_config).get(get_guild_config),
         )
+        .route(
+            "/v1/guilds/{guild_id}/config/history",
+            get(get_guild_config_history),
+        )
+        .route(
+            "/v1/guilds/{guild_id}/voice-states",
+            get(get_guild_voice_states),
+        )
+        // Strictly RAM-only live voice rooms & WebRTC signaling
+        .route("/v1/voice/state", post(post_voice_state))
+        .route("/v1/voice/peers", get(get_room_voice_peers))
+        .route("/v1/voice/signal", post(post_call_signal))
+        .route("/v1/voice/signal/poll", get(poll_call_signals))
         .route(
             "/v1/guilds/{guild_id}/knock",
             post(submit_knock_request).get(list_knock_requests),
@@ -538,6 +551,143 @@ async fn get_guild_config(
     {
         Ok(cfg) => Ok(Json(cfg)),
         Err(e) => Err(map_service_err(&service, requester.as_ref(), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfigHistoryQuery {
+    #[serde(default)]
+    after_version: u64,
+}
+
+async fn get_guild_config_history(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    Query(q): Query<ConfigHistoryQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/config/history");
+    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .get_guild_config_history(
+            &guild_id,
+            q.after_version,
+            requester.as_ref(),
+            ticket.as_ref(),
+            now,
+        )
+        .await
+    {
+        Ok(cfgs) => Ok(Json(cfgs)),
+        Err(e) => Err(map_service_err(&service, requester.as_ref(), e).await),
+    }
+}
+
+async fn post_voice_state(
+    State(service): State<NodeService>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = unix_now();
+    let requester = extract_required_auth(&headers, "POST", "/v1/voice/state", &body, now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    let state: VoiceState = serde_json::from_slice(&body)
+        .map_err(|e| NodeError::BadRequest(format!("invalid VoiceState JSON: {e}")))?;
+    match service
+        .update_voice_room_state(&requester, state, ticket.as_ref(), now)
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct VoiceRoomQuery {
+    room_id: String,
+}
+
+async fn get_room_voice_peers(
+    State(service): State<NodeService>,
+    Query(q): Query<VoiceRoomQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = unix_now();
+    let requester = extract_required_auth(&headers, "GET", "/v1/voice/peers", &[], now)?;
+    match service
+        .get_room_voice_states(&requester, &q.room_id, now)
+        .await
+    {
+        Ok(list) => Ok(Json(list)),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn get_guild_voice_states(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/voice-states");
+    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    match service
+        .get_guild_voice_states(&requester, &guild_id, now)
+        .await
+    {
+        Ok(list) => Ok(Json(list)),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct PushCallSignalBody {
+    room_id: String,
+    target: RuneId,
+    signal_json: String,
+}
+
+async fn post_call_signal(
+    State(service): State<NodeService>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = unix_now();
+    let requester = extract_required_auth(&headers, "POST", "/v1/voice/signal", &body, now)?;
+    let req: PushCallSignalBody = serde_json::from_slice(&body)
+        .map_err(|e| NodeError::BadRequest(format!("invalid call signal JSON: {e}")))?;
+    match service
+        .push_call_signal(&requester, req.room_id, req.target, req.signal_json, now)
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct PollCallSignalQuery {
+    #[serde(default)]
+    room_id: Option<String>,
+}
+
+async fn poll_call_signals(
+    State(service): State<NodeService>,
+    Query(q): Query<PollCallSignalQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = unix_now();
+    let requester = extract_required_auth(&headers, "GET", "/v1/voice/signal/poll", &[], now)?;
+    match service
+        .poll_call_signals(&requester, q.room_id.as_deref(), now)
+        .await
+    {
+        Ok(list) => Ok(Json(list)),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
     }
 }
 

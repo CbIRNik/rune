@@ -1,0 +1,185 @@
+/**
+ * Utilities for custom user/guild avatars (stored backwards-compatibly inside signed
+ * `UserProfileCard.bio` / `GuildConfig.public_meta.description` without breaking `postcard`
+ * binary schemas), plus configurable notification settings and subtle WebAudio chimes.
+ */
+
+const AVATAR_SENTINEL = '\u2063RUNE_AV\u2063';
+const NOTIF_STORAGE_KEY = 'rune.notifications.v1';
+
+export interface NotificationSettings {
+  enabled: boolean;
+  dmMessages: boolean;
+  guildMessages: boolean;
+  whispersAndMentions: boolean;
+  incomingCalls: boolean;
+  soundEnabled: boolean;
+  desktopNotifications: boolean;
+  mutedScopes: string[];
+}
+
+export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
+  enabled: true,
+  dmMessages: true,
+  guildMessages: false,
+  whispersAndMentions: true,
+  incomingCalls: true,
+  soundEnabled: true,
+  desktopNotifications: true,
+  mutedScopes: [],
+};
+
+export function loadNotificationSettings(): NotificationSettings {
+  if (typeof window === 'undefined') return DEFAULT_NOTIFICATION_SETTINGS;
+  try {
+    const raw = window.localStorage.getItem(NOTIF_STORAGE_KEY);
+    if (!raw) return DEFAULT_NOTIFICATION_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<NotificationSettings>;
+    return {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      ...parsed,
+      mutedScopes: Array.isArray(parsed.mutedScopes) ? parsed.mutedScopes : [],
+    };
+  } catch {
+    return DEFAULT_NOTIFICATION_SETTINGS;
+  }
+}
+
+export function saveNotificationSettings(next: NotificationSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(NOTIF_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota issues.
+  }
+}
+
+export function decodeBioWithAvatar(raw: string | null | undefined): {
+  text: string;
+  avatarUrl?: string;
+} {
+  if (!raw) return { text: '' };
+  const idx = raw.indexOf(AVATAR_SENTINEL);
+  if (idx < 0) return { text: raw };
+  const text = raw.slice(0, idx).trimEnd();
+  const payload = raw.slice(idx + AVATAR_SENTINEL.length).trim();
+  const avatarUrl = payload.startsWith('data:image/') ? payload : undefined;
+  return { text, avatarUrl };
+}
+
+export function encodeBioWithAvatar(text: string, avatarUrl?: string): string {
+  const cleanText = text.split(AVATAR_SENTINEL)[0].trimEnd();
+  if (!avatarUrl || !avatarUrl.startsWith('data:image/')) {
+    return cleanText;
+  }
+  return `${cleanText}${AVATAR_SENTINEL}${avatarUrl}`;
+}
+
+/**
+ * Resizes and compresses a user-selected image file into a compact square avatar data URL
+ * (<= 18 KB) so it fits safely inside signed 64 KB `UserProfileCard` & `GuildConfig` records.
+ */
+export async function compressAvatarFile(file: File): Promise<string> {
+  const imgUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Invalid image file'));
+      el.src = imgUrl;
+    });
+
+    const targetSize = 160;
+    const canvas = document.createElement('canvas');
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable');
+
+    const minSide = Math.min(img.naturalWidth, img.naturalHeight);
+    const sx = Math.max(0, Math.floor((img.naturalWidth - minSide) / 2));
+    const sy = Math.max(0, Math.floor((img.naturalHeight - minSide) / 2));
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, targetSize, targetSize);
+
+    const qualities = [0.82, 0.68, 0.54, 0.42];
+    for (const q of qualities) {
+      const webp = canvas.toDataURL('image/webp', q);
+      if (webp.startsWith('data:image/webp') && webp.length <= 22_000) {
+        return webp;
+      }
+      const jpeg = canvas.toDataURL('image/jpeg', q);
+      if (jpeg.length <= 22_000) {
+        return jpeg;
+      }
+    }
+    return canvas.toDataURL('image/jpeg', 0.35);
+  } finally {
+    URL.revokeObjectURL(imgUrl);
+  }
+}
+
+/** Plays a subtle obsidian-minimalist WebAudio chime (message or incoming call). */
+export function playNotificationChime(kind: 'message' | 'whisper' | 'call' = 'message'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const gain = ctx.createGain();
+    gain.connect(ctx.destination);
+
+    const notes =
+      kind === 'call'
+        ? [523.25, 659.25, 783.99]
+        : kind === 'whisper'
+          ? [587.33, 493.88]
+          : [523.25, 659.25];
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.065, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + notes.length * 0.13 + 0.12);
+
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.12);
+      osc.connect(gain);
+      osc.start(now + idx * 0.12);
+      osc.stop(now + idx * 0.12 + 0.15);
+    });
+
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 900);
+  } catch {
+    // Ignore autoplay-blocked audio context errors.
+  }
+}
+
+export function showOsNotification(title: string, body: string): void {
+  if (typeof window === 'undefined' || typeof Notification === 'undefined') return;
+  if (Notification.permission === 'granted') {
+    try {
+      new Notification(title, { body, silent: true });
+    } catch {
+      // Ignore notification restrictions in webview.
+    }
+  }
+}
+
+export async function requestOsNotificationPermission(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof Notification === 'undefined') return false;
+  if (Notification.permission === 'granted') return true;
+  if (Notification.permission === 'denied') return false;
+  try {
+    const res = await Notification.requestPermission();
+    return res === 'granted';
+  } catch {
+    return false;
+  }
+}

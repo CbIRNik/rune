@@ -21,13 +21,6 @@ interface AddServerModalProps {
   onSubmitKnock: (item: ExploreGuildItem, introText: string) => void;
 }
 
-const SIGIL_SEEDS = [
-  'guild-kronverk-01',
-  'guild-runeforge-02',
-  'guild-northwatch-03',
-  'guild-citadel-04',
-];
-
 const POLICIES: Guild['joinPolicy'][] = ['Закрытая', 'По заявке', 'Открытая'];
 
 export const AddServerModal: React.FC<AddServerModalProps> = ({
@@ -42,7 +35,6 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
   const { locale, t, policyLabel } = useI18n();
   const [tab, setTab] = useState<'create' | 'join' | 'explore'>('create');
   const [serverName, setServerName] = useState('');
-  const [sigilSeed, setSigilSeed] = useState(SIGIL_SEEDS[0]);
   const [joinPolicy, setJoinPolicy] = useState<Guild['joinPolicy']>('Закрытая');
   const [historyVisibility, setHistoryVisibility] = useState<'Strict' | 'Shared'>('Strict');
   const [autoFailover, setAutoFailover] = useState(true);
@@ -72,7 +64,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
     if (!trimmed) return;
     onCreateServer(
       trimmed,
-      sigilSeed,
+      `guild-${trimmed.toLowerCase()}-${Date.now()}`,
       joinPolicy,
       historyVisibility,
       autoFailover,
@@ -125,25 +117,10 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
 
         {tab === 'create' && (
           <form onSubmit={handleCreate} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div>
-              <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-                {t('guildSymbolLabel')}
-              </div>
-              <div style={{ display: 'flex', gap: 10 }}>
-                {SIGIL_SEEDS.map((seed) => {
-                  const selected = sigilSeed === seed;
-                  return (
-                    <button
-                      type="button"
-                      key={seed}
-                      className={`rail-circle-btn ${selected ? 'active' : ''}`}
-                      onClick={() => setSigilSeed(seed)}
-                    >
-                      <GuildMark seed={seed} size={19} active={selected} />
-                    </button>
-                  );
-                })}
-              </div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+              {locale === 'en'
+                ? 'A unique 3D Guild Rune is generated automatically from the guild cryptographic key. You can also set a custom avatar later in Guild Settings.'
+                : 'Уникальная 3D-руна гильдии генерируется автоматически из её криптографического ключа. Свой аватар можно загрузить в настройках гильдии.'}
             </div>
 
             <div>

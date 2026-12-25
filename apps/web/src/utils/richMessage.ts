@@ -1,4 +1,4 @@
-import { MessageAttachment, VoiceNote } from '../types/rune';
+import { MessageAttachment, VoiceNote, WhisperRecipientRef } from '../types/rune';
 
 /**
  * Invisible sentinel prefix embedded inside the E2EE encrypted message body.
@@ -18,6 +18,7 @@ export interface RichMessagePayload {
   };
   voiceNote?: VoiceNote;
   attachment?: MessageAttachment;
+  whisperTo?: WhisperRecipientRef[];
 }
 
 export interface DecodedRichMessage {
@@ -32,6 +33,7 @@ export interface DecodedRichMessage {
   };
   voiceNote?: VoiceNote;
   attachment?: MessageAttachment;
+  whisperTo?: WhisperRecipientRef[];
 }
 
 export function encodeRichMessage(payload: RichMessagePayload): string {
@@ -40,7 +42,8 @@ export function encodeRichMessage(payload: RichMessagePayload): string {
     payload.replyTo ||
       payload.forwardedFrom ||
       payload.voiceNote ||
-      payload.attachment,
+      payload.attachment ||
+      (payload.whisperTo && payload.whisperTo.length > 0),
   );
   if (!hasMeta) {
     return text;
@@ -50,6 +53,7 @@ export function encodeRichMessage(payload: RichMessagePayload): string {
   if (payload.forwardedFrom) compact.f = payload.forwardedFrom;
   if (payload.voiceNote) compact.v = payload.voiceNote;
   if (payload.attachment) compact.a = payload.attachment;
+  if (payload.whisperTo && payload.whisperTo.length > 0) compact.w = payload.whisperTo;
   return `${RICH_PREFIX}${JSON.stringify(compact)}`;
 }
 
@@ -64,6 +68,7 @@ export function decodeRichMessage(rawBody: string): DecodedRichMessage {
       f?: { senderName?: unknown; originalTime?: unknown };
       v?: VoiceNote;
       a?: MessageAttachment;
+      w?: Array<{ id?: unknown; name?: unknown }>;
     };
     const result: DecodedRichMessage = {
       text: typeof parsed.t === 'string' ? parsed.t : '',
@@ -89,6 +94,12 @@ export function decodeRichMessage(rawBody: string): DecodedRichMessage {
     }
     if (parsed.a && typeof parsed.a.filename === 'string') {
       result.attachment = parsed.a;
+    }
+    if (Array.isArray(parsed.w)) {
+      const valid = parsed.w
+        .filter((x) => x && typeof x.id === 'string' && typeof x.name === 'string')
+        .map((x) => ({ id: x.id as string, name: x.name as string }));
+      if (valid.length > 0) result.whisperTo = valid;
     }
     return result;
   } catch {

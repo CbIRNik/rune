@@ -1409,6 +1409,55 @@ async fn dispatch_command_inner(
                 command: "create_channel".into(),
             }])
         }
+        ClientCommand::DeleteChannel {
+            guild_id,
+            channel_id,
+        } => {
+            eng.delete_channel(&guild_id, channel_id).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "delete_channel".into(),
+            }])
+        }
+        ClientCommand::UpdateGuildConfig {
+            guild_id,
+            name,
+            description,
+            join_policy,
+            history_visibility,
+            auto_failover,
+            roles,
+            default_role_permissions,
+            channel_allowed_roles,
+        } => {
+            let saved = eng
+                .update_guild_config(
+                    &guild_id,
+                    name,
+                    description,
+                    join_policy,
+                    history_visibility,
+                    auto_failover,
+                    roles,
+                    default_role_permissions,
+                    channel_allowed_roles,
+                )
+                .await?;
+            if include_broadcast {
+                Ok(vec![
+                    DaemonEvent::GuildConfigUpdated {
+                        guild_id,
+                        version: saved.version,
+                    },
+                    DaemonEvent::CommandOk {
+                        command: "update_guild_config".into(),
+                    },
+                ])
+            } else {
+                Ok(vec![DaemonEvent::CommandOk {
+                    command: "update_guild_config".into(),
+                }])
+            }
+        }
         ClientCommand::BanMember { guild_id, member } => {
             eng.ban_member_from_guild(&guild_id, &member).await?;
             Ok(vec![DaemonEvent::CommandOk {
@@ -1424,6 +1473,69 @@ async fn dispatch_command_inner(
             Ok(vec![DaemonEvent::CommandOk {
                 command: "assign_role".into(),
             }])
+        }
+        ClientCommand::SetMemberRoles {
+            guild_id,
+            member,
+            role_ids,
+        } => {
+            eng.set_member_roles(&guild_id, &member, role_ids).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "set_member_roles".into(),
+            }])
+        }
+        ClientCommand::SendWhisper {
+            scope_id,
+            channel_id,
+            recipients,
+            body,
+            ttl_secs,
+        } => {
+            let msg_id = eng
+                .send_whisper(scope_id.clone(), channel_id, recipients, body.clone(), ttl_secs)
+                .await?;
+            let sender = eng
+                .profiles()
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?
+                .identity
+                .rune_id();
+            let now = unix_now();
+            Ok(vec![DaemonEvent::MessageReceived {
+                scope_id,
+                channel_id,
+                msg_id,
+                sender,
+                privacy_level: PrivacyLevel::Common,
+                body,
+                created_at: now,
+                expires_at: ttl_secs.map(|s| now.saturating_add(s as i64)),
+                receipt_status: None,
+            }])
+        }
+        ClientCommand::SyncGuildVoiceStates { guild_id } => {
+            let states = eng.sync_guild_voice_states(&guild_id).await?;
+            Ok(vec![DaemonEvent::GuildVoiceStates { guild_id, states }])
+        }
+        ClientCommand::SyncRoomVoiceStates { room_id, node } => {
+            let states = eng.sync_room_voice_states(&room_id, node).await?;
+            Ok(vec![DaemonEvent::RoomVoiceStates { room_id, states }])
+        }
+        ClientCommand::SendCallSignal {
+            room_id,
+            target,
+            signal_json,
+            node,
+        } => {
+            eng.send_call_signal(room_id, target, signal_json, node)
+                .await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "send_call_signal".into(),
+            }])
+        }
+        ClientCommand::PollCallSignals { room_id, node } => {
+            let signals = eng.poll_call_signals(room_id.as_deref(), node).await?;
+            Ok(vec![DaemonEvent::CallSignals { room_id, signals }])
         }
         ClientCommand::SendGuildMessage {
             guild_id,
@@ -1517,19 +1629,20 @@ async fn dispatch_command_inner(
             target_msg_id,
             new_body,
         } => {
+            let sender = eng
+                .profiles()
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?
+                .identity
+                .rune_id();
             if scope_id.starts_with("guild:") {
                 let guild_id = parse_guild_scope(&scope_id)?;
                 eng.edit_guild_message(&guild_id, channel_id, target_msg_id, new_body.clone())
                     .await?;
             } else {
-                let sender = eng
-                    .profiles()
-                    .active_session()
-                    .ok_or(DaemonError::ProfileLocked)?
-                    .identity
-                    .rune_id();
                 let edited_at = unix_now();
-                eng.profiles_mut()
+                let updated = eng
+                    .profiles_mut()
                     .edit_local_message(
                         &scope_id,
                         channel_id,
@@ -1539,6 +1652,11 @@ async fn dispatch_command_inner(
                         edited_at,
                     )
                     .await?;
+                if !updated {
+                    return Err(DaemonError::InvalidState(
+                        "cannot edit another user's message".into(),
+                    ));
+                }
             }
             Ok(vec![
                 DaemonEvent::MessageEdited {
@@ -1997,9 +2115,15 @@ async fn build_workspace_snapshot(eng: &DaemonEngine) -> Result<WorkspaceSnapsho
                 .filter(|s| !s.is_empty())
                 .or_else(|| membership.local_alias.clone())
                 .unwrap_or_else(|| format!("Guild {}", &gid.0.to_hex()[..8]));
+            let resolved_description = cfg
+                .public_meta
+                .as_ref()
+                .map(|m| m.description.clone())
+                .unwrap_or_default();
             guilds.push(GuildSnapshot {
                 guild_id: cfg.guild_id,
                 name: resolved_name,
+                description: resolved_description,
                 local_alias: membership.local_alias.clone(),
                 pinned: membership.pinned,
                 version: cfg.version,

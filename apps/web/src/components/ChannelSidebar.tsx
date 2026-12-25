@@ -24,6 +24,7 @@ import {
   SlidersHorizontal,
   Smartphone,
   Trash2,
+  User,
   UserMinus,
   UserPlus,
   Users,
@@ -75,7 +76,9 @@ interface ChannelSidebarProps {
   onToggleMic: () => void;
   onToggleDeafen: () => void;
   onSelectDm: (dmId: string) => void;
+  onRenameDmChat: (chat: DirectChat) => void;
   onDeleteDmChat: (chat: DirectChat) => void;
+  onInspectFriend: (contact: Contact) => void;
   onSelectGroup: (groupId: string) => void;
   onLeaveGroup: (groupId: string) => void;
   onOpenNewChat: (preselectedPeerId?: string) => void;
@@ -121,7 +124,9 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onToggleMic,
   onToggleDeafen,
   onSelectDm,
+  onRenameDmChat,
   onDeleteDmChat,
+  onInspectFriend,
   onSelectGroup,
   onLeaveGroup,
   onOpenNewChat,
@@ -165,13 +170,12 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   }, [showQosPopover, friendMenuId, volumePeerId]);
 
   const groupedChannels = useMemo(() => {
-    const map = new Map<string, Guild['channels']>();
-    for (const ch of guild?.channels ?? []) {
-      const list = map.get(ch.category) ?? [];
-      list.push(ch);
-      map.set(ch.category, list);
-    }
-    return Array.from(map.entries());
+    const textChs = (guild?.channels ?? []).filter((c) => c.kind === 'text');
+    const voiceChs = (guild?.channels ?? []).filter((c) => c.kind === 'voice');
+    return [
+      ['Текстовые', textChs] as const,
+      ['Голосовые', voiceChs] as const,
+    ];
   }, [guild]);
 
   const visibleFriendsWithChats = useMemo(() => {
@@ -254,7 +258,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                     </span>
                     <button
                       type="button"
-                      className="nav-section-add"
+                      className="nav-section-add prominent"
                       onClick={() => onOpenCreateChannel(sectionKind)}
                       title={
                         sectionKind === 'voice'
@@ -262,7 +266,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                           : t('createTextChannelTitle')
                       }
                     >
-                      <Plus size={12.5} />
+                      <Plus size={15} strokeWidth={2.2} />
                     </button>
                   </div>
 
@@ -365,6 +369,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                                       <AvatarMark
                                         name={member.displayName}
                                         crystalSeed={isSelf ? currentUser.runeId : member.id}
+                                        avatarUrl={isSelf ? currentUser.avatarUrl : member.avatarUrl}
                                         size={21}
                                         ringColor={isSpeaking ? 'var(--gold)' : undefined}
                                       />
@@ -658,9 +663,15 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                           y: e.clientY,
                           items: [
                             {
+                              id: 'profile-f',
+                              label: locale === 'en' ? 'View profile' : 'Профиль друга',
+                              icon: <User size={13} color="var(--gold-hover)" />,
+                              onClick: () => onInspectFriend(contact),
+                            },
+                            {
                               id: 'new-dm',
                               label: `${t('newChatWith')} ${display}`,
-                              icon: <Plus size={13} color="var(--gold-hover)" />,
+                              icon: <Plus size={13} />,
                               onClick: () => onOpenNewChat(contact.id),
                             },
                             {
@@ -722,6 +733,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                           <AvatarMark
                             name={contact.displayName}
                             crystalSeed={contact.runeId || contact.id}
+                            avatarUrl={contact.avatarUrl}
                             size={26}
                           />
                           <span
@@ -777,6 +789,19 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                             type="button"
                             className="msg-type-item"
                             onClick={() => {
+                              onInspectFriend(contact);
+                              setFriendMenuId(null);
+                            }}
+                          >
+                            <User size={12.5} color="var(--gold-hover)" />
+                            <span className="msg-type-item-label">
+                              {locale === 'en' ? 'View profile' : 'Профиль друга'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="msg-type-item"
+                            onClick={() => {
                               onPinFriend(contact.id);
                               setFriendMenuId(null);
                             }}
@@ -827,9 +852,29 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
 
                     {isExpanded && chats.length > 0 && (
                       <div className="friend-subchats">
-                        {chats.map((chat) => {
+                        {chats.map((chat, chatIdx) => {
                           const isActive = mode === 'dm' && chat.id === activeDmId;
                           const chatColor = privacyMeta[chat.chatType].colorVar;
+                          const rawTitle = chat.localAlias || chat.title;
+                          const isGenericTierTitle =
+                            !rawTitle ||
+                            rawTitle === 'Обычный' ||
+                            rawTitle === 'Теневой' ||
+                            rawTitle === 'Секретный' ||
+                            rawTitle === 'Эфемерный' ||
+                            rawTitle === 'Common' ||
+                            rawTitle === 'Shadow' ||
+                            rawTitle === 'Secret' ||
+                            rawTitle === 'Ephemeral';
+                          const displayChatTitle = isGenericTierTitle
+                            ? chatIdx === 0
+                              ? locale === 'en'
+                                ? 'Main'
+                                : 'Основной'
+                              : locale === 'en'
+                                ? `Chat #${chatIdx + 1}`
+                                : `Чат #${chatIdx + 1}`
+                            : rawTitle;
                           return (
                             <button
                               type="button"
@@ -857,9 +902,15 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                                       onClick: () => onSelectDm(chat.id),
                                     },
                                     {
+                                      id: 'rename-dm',
+                                      label: locale === 'en' ? 'Rename chat' : 'Переименовать чат',
+                                      icon: <Edit3 size={13} color="var(--gold-hover)" />,
+                                      onClick: () => onRenameDmChat(chat),
+                                    },
+                                    {
                                       id: 'new-peer-dm',
                                       label: `${t('newChatWith')} ${display}`,
-                                      icon: <Plus size={13} color="var(--gold-hover)" />,
+                                      icon: <Plus size={13} />,
                                       onClick: () => onOpenNewChat(contact.id),
                                     },
                                     {
@@ -873,16 +924,14 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                                   ],
                                 });
                               }}
-                              title={`${display} · ${privacyMeta[chat.chatType].title}`}
+                              title={`${display} · ${displayChatTitle} (${privacyMeta[chat.chatType].title})`}
                             >
                               <span className="dm-subrow-icon">
                                 <PrivacyIcon level={chat.chatType} size={12.5} />
                               </span>
                               <div className="dm-row-body">
                                 <div className="dm-row-top">
-                                  <span className="dm-subrow-title">
-                                    {chat.localAlias || chat.title || privacyMeta[chat.chatType].title}
-                                  </span>
+                                  <span className="dm-subrow-title">{displayChatTitle}</span>
                                   <span className="dm-row-time">{chat.lastActivity}</span>
                                 </div>
                                 <div className="dm-row-preview">{chat.lastMessagePreview}</div>
@@ -1106,6 +1155,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
             <AvatarMark
               name={currentUser.displayName}
               crystalSeed={currentUser.runeId}
+              avatarUrl={currentUser.avatarUrl}
               size={34}
             />
             <span className={`status-dot ${currentUser.status}`} />

@@ -8,6 +8,7 @@ import { AvatarMark } from './RuneEmblem';
 interface NewChatModalProps {
   contacts: Contact[];
   nodes: NodeDescriptor[];
+  existingDmCountByPeer?: Record<string, number>;
   initialPeerId?: string;
   onClose: () => void;
   onCreateChat: (
@@ -24,6 +25,7 @@ const LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 'super_secret'];
 export const NewChatModal: React.FC<NewChatModalProps> = ({
   contacts,
   nodes,
+  existingDmCountByPeer,
   initialPeerId,
   onClose,
   onCreateChat,
@@ -55,12 +57,18 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   const selectedContact =
     availableContacts.find((c) => c.id === selectedContactId) ?? availableContacts[0];
 
+  const suggestedTitle = useMemo(() => {
+    const count = selectedContact ? (existingDmCountByPeer?.[selectedContact.id] ?? 0) : 0;
+    if (count === 0) return locale === 'en' ? 'Main' : 'Основной';
+    return locale === 'en' ? `Chat #${count + 1}` : `Чат #${count + 1}`;
+  }, [existingDmCountByPeer, locale, selectedContact]);
+
   const handleCreate = () => {
     if (!selectedContact) return;
     onCreateChat(
       selectedContact,
       chatType,
-      chatTitle.trim() || undefined,
+      chatTitle.trim() || suggestedTitle,
       chatType === 'common' ? selectedNodeId || undefined : undefined,
     );
     onClose();
@@ -167,6 +175,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                   <AvatarMark
                     name={contact.displayName}
                     crystalSeed={contact.runeId || contact.id}
+                    avatarUrl={contact.avatarUrl}
                     size={28}
                   />
                   <span className={`status-dot ${contact.status}`} style={{ width: 8.5, height: 8.5 }} />
@@ -195,7 +204,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             style={{ height: 34, fontSize: 13 }}
             value={chatTitle}
             onChange={(e) => setChatTitle(e.target.value)}
-            placeholder={t('chatBranchPlaceholder')}
+            placeholder={suggestedTitle}
           />
         </div>
 

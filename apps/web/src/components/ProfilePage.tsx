@@ -1,13 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
   Ban,
+  Bell,
   Check,
   Copy,
   Download,
   Globe,
   HardDrive,
+  Image as ImageIcon,
   KeyRound,
   Lock,
   Plug,
@@ -25,6 +27,7 @@ import {
   Sparkles,
   Trash2,
   User,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
@@ -52,16 +55,24 @@ import {
   WipePolicyConfig,
   WipeTargetConfig,
 } from '../types/rune';
+import {
+  compressAvatarFile,
+  NotificationSettings,
+  playNotificationChime,
+  requestOsNotificationPermission,
+  showOsNotification,
+} from '../utils/profileMeta';
 import { CARVED_RUNES, CarvedRuneGlyph } from './CarvedRunes';
 import { PrivacyIcon } from './PrivacyIcon';
 import { ProfileCard } from './ProfileCard';
 import { RuneCrystal3D } from './RuneCrystal3D';
-import { RunicQrSvg } from './RuneEmblem';
+import { AvatarMark, RunicQrSvg } from './RuneEmblem';
 
 export type ProfileSection =
   | 'card'
   | 'rune_qr'
   | 'devices'
+  | 'notifications'
   | 'privacy'
   | 'security'
   | 'vault'
@@ -83,6 +94,8 @@ interface ProfilePageProps {
   updateStatus: UpdateStatusState | null;
   updateProgress: UpdateProgressState | null;
   updateBusy: 'idle' | 'checking' | 'downloading' | 'applying';
+  notificationSettings: NotificationSettings;
+  onUpdateNotificationSettings: (patch: Partial<NotificationSettings>) => void;
   onClose: () => void;
   onUpdateProfile: (patch: Partial<LocalProfile>) => void;
   onPublishProfileCard: () => void;
@@ -126,6 +139,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   updateStatus,
   updateProgress,
   updateBusy,
+  notificationSettings,
+  onUpdateNotificationSettings,
   onClose,
   onUpdateProfile,
   onPublishProfileCard,
@@ -159,13 +174,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [showPairQr, setShowPairQr] = useState(false);
   const [newDeviceLabel, setNewDeviceLabel] = useState('');
   const [relicView, setRelicView] = useState<'3d' | 'qr'>('3d');
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   // Settings state (unified inside Profile)
   const [customManifestInput, setCustomManifestInput] = useState(
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.3';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.4';
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
   const [nodeLinkInput, setNodeLinkInput] = useState('');
@@ -314,6 +330,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             {t('settingsTitle')}
           </div>
 
+          {navBtn(
+            'notifications',
+            locale === 'en' ? 'Notifications' : 'Уведомления',
+            <Bell size={14} />,
+          )}
           {navBtn('privacy', t('tabPrivacy'), <Lock size={14} />)}
           {navBtn('security', t('tabSecurity'), <Shield size={14} />)}
           {navBtn('vault', t('tabVault'), <HardDrive size={14} />)}
@@ -342,29 +363,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               paddingLeft: 10,
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
             }}
           >
             <span style={{ fontSize: 11, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)' }}>
-              v{currentAppVersion}
+              Rune v{currentAppVersion}
             </span>
-            <div className="lang-segmented" role="group" aria-label={t('language')}>
-              <button
-                type="button"
-                className={`lang-pill-btn ${locale === 'ru' ? 'active' : ''}`}
-                onClick={() => handleSwitchLocale('ru')}
-              >
-                RU
-              </button>
-              <button
-                type="button"
-                className={`lang-pill-btn ${locale === 'en' ? 'active' : ''}`}
-                onClick={() => handleSwitchLocale('en')}
-              >
-                EN
-              </button>
-            </div>
           </div>
         </nav>
 
@@ -389,6 +392,77 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
               <div className="profile-editor-grid">
                 <div className="profile-editor-col">
+                  <input
+                    ref={avatarInputRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) {
+                        void compressAvatarFile(f)
+                          .then((dataUrl) => {
+                            onUpdateProfile({ avatarUrl: dataUrl });
+                            onNotify(
+                              locale === 'en' ? 'Avatar updated' : 'Аватар обновлён',
+                            );
+                          })
+                          .catch(() => {
+                            onNotify(
+                              locale === 'en'
+                                ? 'Failed to process image'
+                                : 'Не удалось обработать изображение',
+                            );
+                          });
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+
+                  <div className="editor-field">
+                    <label className="nav-section-title" style={{ paddingLeft: 2 }}>
+                      {locale === 'en' ? 'Avatar (3D Rune fallback)' : 'Аватар (по умолчанию — ваша руна)'}
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                      <AvatarMark
+                        name={profile.displayName || t('unnamedUser')}
+                        crystalSeed={profile.runeId}
+                        avatarUrl={profile.avatarUrl}
+                        size={48}
+                        ringColor="rgba(160, 132, 71, 0.45)"
+                      />
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ height: 32, fontSize: 12 }}
+                          onClick={() => avatarInputRef.current?.click()}
+                        >
+                          <ImageIcon size={13} />
+                          <span>{locale === 'en' ? 'Upload avatar' : 'Загрузить фото'}</span>
+                        </button>
+                        {profile.avatarUrl && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ height: 32, fontSize: 12 }}
+                            onClick={() => {
+                              onUpdateProfile({ avatarUrl: undefined });
+                              onNotify(
+                                locale === 'en'
+                                  ? 'Avatar reset to personal Rune'
+                                  : 'Аватар сброшен на личную руну',
+                              );
+                            }}
+                          >
+                            <Trash2 size={13} />
+                            <span>{locale === 'en' ? 'Use Rune' : 'Вернуть руну'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="editor-field">
                     <label className="nav-section-title" style={{ paddingLeft: 2 }}>
                       {t('displayNameLabel')}
@@ -545,6 +619,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     displayName={profile.displayName || t('unnamedUser')}
                     title={profile.title}
                     bio={profile.bio}
+                    avatarUrl={profile.avatarUrl}
                     status={profile.status}
                     devices={profile.devices}
                     crystalSeed={profile.runeId}
@@ -744,6 +819,228 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     </div>
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* ==================== SETTINGS: NOTIFICATIONS ==================== */}
+          {section === 'notifications' && (
+            <div className="profile-section-view" key="notifications" style={{ maxWidth: 640 }}>
+              <h1 className="profile-page-heading">
+                {locale === 'en' ? 'Notifications' : 'Уведомления'}
+              </h1>
+              <p className="profile-page-lead">
+                {locale === 'en'
+                  ? 'Configure sound chimes and desktop alerts for friend messages, whispers, and incoming calls.'
+                  : 'Настройте звуковые и системные уведомления о сообщениях от друзей, шёпотах и входящих звонках.'}
+              </p>
+
+              <div className="setting-row" style={{ paddingTop: 0 }}>
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Enable notifications' : 'Включить уведомления'}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    {locale === 'en'
+                      ? 'Master switch for all alerts and chimes'
+                      : 'Общий переключатель всех уведомлений и звуков'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={notificationSettings.enabled ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 28, fontSize: 12 }}
+                  onClick={() =>
+                    onUpdateNotificationSettings({ enabled: !notificationSettings.enabled })
+                  }
+                >
+                  {notificationSettings.enabled ? t('on') : t('off')}
+                </button>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Direct messages from friends' : 'Личные сообщения от друзей'}
+                  </div>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                    {locale === 'en'
+                      ? 'Notify on new Common, Shadow, Secret, and Ephemeral DMs'
+                      : 'Оповещать о новых сообщениях в ЛС (без раскрытия текста секретных чатов)'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={notificationSettings.dmMessages ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 28, fontSize: 12 }}
+                  disabled={!notificationSettings.enabled}
+                  onClick={() =>
+                    onUpdateNotificationSettings({ dmMessages: !notificationSettings.dmMessages })
+                  }
+                >
+                  {notificationSettings.dmMessages ? t('on') : t('off')}
+                </button>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Mentions & Whispers (/w)' : 'Упоминания и шёпоты (/w)'}
+                  </div>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                    {locale === 'en'
+                      ? 'Notify when someone whispers to you or mentions you in a guild/group'
+                      : 'Оповещать, когда вам шепчут через /w или упоминают в гильдии или группе'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={notificationSettings.whispersAndMentions ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 28, fontSize: 12 }}
+                  disabled={!notificationSettings.enabled}
+                  onClick={() =>
+                    onUpdateNotificationSettings({
+                      whispersAndMentions: !notificationSettings.whispersAndMentions,
+                    })
+                  }
+                >
+                  {notificationSettings.whispersAndMentions ? t('on') : t('off')}
+                </button>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'All guild & group messages' : 'Все сообщения в гильдиях и группах'}
+                  </div>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                    {locale === 'en'
+                      ? 'Alert on every message in active guilds, not just mentions'
+                      : 'Уведомлять о каждом новом сообщении, а не только об упоминаниях'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={notificationSettings.guildMessages ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 28, fontSize: 12 }}
+                  disabled={!notificationSettings.enabled}
+                  onClick={() =>
+                    onUpdateNotificationSettings({
+                      guildMessages: !notificationSettings.guildMessages,
+                    })
+                  }
+                >
+                  {notificationSettings.guildMessages ? t('on') : t('off')}
+                </button>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Incoming call invites' : 'Приглашения в звонки'}
+                  </div>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                    {locale === 'en'
+                      ? 'Show banner and chime when invited to a voice room or call'
+                      : 'Показывать баннер и звук, когда друг зовёт в голосовой канал или звонок'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={notificationSettings.incomingCalls ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 28, fontSize: 12 }}
+                  disabled={!notificationSettings.enabled}
+                  onClick={() =>
+                    onUpdateNotificationSettings({
+                      incomingCalls: !notificationSettings.incomingCalls,
+                    })
+                  }
+                >
+                  {notificationSettings.incomingCalls ? t('on') : t('off')}
+                </button>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Sound chime' : 'Звуковой сигнал'}
+                  </div>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                    {locale === 'en'
+                      ? 'Subtle acoustic chime on incoming messages and calls'
+                      : 'Мягкий звуковой сигнал при входящих сообщениях и звонках'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={notificationSettings.soundEnabled ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 28, fontSize: 12 }}
+                  disabled={!notificationSettings.enabled}
+                  onClick={() =>
+                    onUpdateNotificationSettings({
+                      soundEnabled: !notificationSettings.soundEnabled,
+                    })
+                  }
+                >
+                  {notificationSettings.soundEnabled ? t('on') : t('off')}
+                </button>
+              </div>
+
+              <div className="setting-row">
+                <div>
+                  <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'System desktop banners' : 'Системные уведомления ОС'}
+                  </div>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                    {locale === 'en'
+                      ? 'Show OS notification when window is unfocused'
+                      : 'Показывать системное уведомление, когда окно свёрнуто'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={notificationSettings.desktopNotifications ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 28, fontSize: 12 }}
+                  disabled={!notificationSettings.enabled}
+                  onClick={() => {
+                    const next = !notificationSettings.desktopNotifications;
+                    if (next) {
+                      void requestOsNotificationPermission();
+                    }
+                    onUpdateNotificationSettings({ desktopNotifications: next });
+                  }}
+                >
+                  {notificationSettings.desktopNotifications ? t('on') : t('off')}
+                </button>
+              </div>
+
+              <div style={{ marginTop: 16 }}>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ height: 32, fontSize: 12 }}
+                  onClick={() => {
+                    if (notificationSettings.soundEnabled) playNotificationChime('message');
+                    if (notificationSettings.desktopNotifications) {
+                      void requestOsNotificationPermission().then((ok) => {
+                        if (ok) {
+                          showOsNotification(
+                            'Rune',
+                            locale === 'en'
+                              ? 'Notifications are configured and working'
+                              : 'Уведомления настроены и работают',
+                          );
+                        }
+                      });
+                    }
+                    onNotify(
+                      locale === 'en' ? 'Test notification sent' : 'Тестовое уведомление отправлено',
+                    );
+                  }}
+                >
+                  <Volume2 size={13} color="var(--gold-hover)" />
+                  <span>{locale === 'en' ? 'Test notification' : 'Проверить звук и уведомление'}</span>
+                </button>
               </div>
             </div>
           )}

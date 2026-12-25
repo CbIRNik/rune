@@ -31,18 +31,36 @@ export const RuneBrandMark: React.FC<RuneBrandMarkProps> = ({ size = 26 }) => {
 
 interface GuildMarkProps {
   seed: string;
+  avatarUrl?: string;
   size?: number;
   active?: boolean;
 }
 
 /**
- * Deterministic 3D `rune-gen` crystal emblem unique to each Guild.
+ * Deterministic 3D `rune-gen` crystal emblem unique to each Guild, or custom guild avatar when set.
  */
 export const GuildMark: React.FC<GuildMarkProps> = ({
   seed,
+  avatarUrl,
   size = 24,
   active = false,
 }) => {
+  if (avatarUrl) {
+    return (
+      <img
+        src={avatarUrl}
+        alt=""
+        style={{
+          width: '100%',
+          height: '100%',
+          objectFit: 'cover',
+          borderRadius: 'inherit',
+          display: 'block',
+          opacity: active ? 1 : 0.88,
+        }}
+      />
+    );
+  }
   return (
     <RuneCrystalIcon
       seed={`guild:${seed}`}
@@ -56,17 +74,20 @@ interface AvatarMarkProps {
   name: string;
   /** User's personal identity seed / RuneId — renders the exact generated personal 3D crystal. */
   crystalSeed?: string;
+  /** Optional custom uploaded avatar image (replaces crystal fallback in circular avatar slot). */
+  avatarUrl?: string;
   runeId?: string;
   size?: number;
   ringColor?: string;
 }
 
 /**
- * Minimalist circular obsidian medallion cradling a real WebGL2-rendered 3D `rune-gen` crystal.
+ * Minimalist circular obsidian medallion cradling a custom avatar or real WebGL2-rendered 3D `rune-gen` crystal.
  */
 export const AvatarMark: React.FC<AvatarMarkProps> = ({
   name,
   crystalSeed,
+  avatarUrl,
   runeId,
   size = 34,
   ringColor,
@@ -99,7 +120,13 @@ export const AvatarMark: React.FC<AvatarMarkProps> = ({
       }}
       aria-hidden="true"
     >
-      {usePersonalSeed ? (
+      {avatarUrl ? (
+        <img
+          src={avatarUrl}
+          alt={name}
+          style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+        />
+      ) : usePersonalSeed ? (
         <RuneCrystalIcon seed={crystalSeed!} size={crystalSize} />
       ) : (
         <RuneCrystalIcon

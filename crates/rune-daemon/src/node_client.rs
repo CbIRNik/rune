@@ -5,9 +5,9 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, StatusCode, header::HeaderMap, redirect};
 use rune_core::{CoreError, keys::IdentityKeyPair, traits::Transport};
 use rune_proto::{
-    AccountTombstone, BlobId, Envelope, EnvelopeDelete, ExploreGuildEntry, GuildConfig, GuildId,
-    Hash32, KnockRequest, MessageId, NodeAccessTicket, NodeEndpoint, NodeId, ProfileVaultBlob,
-    PublicKeyBytes, RuneId, UserProfileCard,
+    AccountTombstone, BlobId, CallSignalPacket, Envelope, EnvelopeDelete, ExploreGuildEntry,
+    GuildConfig, GuildId, Hash32, KnockRequest, MessageId, NodeAccessTicket, NodeEndpoint, NodeId,
+    ProfileVaultBlob, PublicKeyBytes, RuneId, UserProfileCard, VoiceState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -287,6 +287,153 @@ impl NodeHttpClient {
         let mut req = self.http.get(format!("{base}{path}"));
         if let Some(id) = identity {
             req = req.headers(Self::signed_headers(id, "GET", &path, &[], ticket)?);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn get_guild_config_history(
+        &self,
+        node: &NodeEndpoint,
+        guild_id: &GuildId,
+        after_version: u64,
+        identity: Option<&IdentityKeyPair>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<Vec<GuildConfig>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/config/history", guild_id.0.to_hex());
+        let mut req = self
+            .http
+            .get(format!("{base}{path}?after_version={after_version}"));
+        if let Some(id) = identity {
+            req = req.headers(Self::signed_headers(id, "GET", &path, &[], ticket)?);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn post_voice_state(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        state: &VoiceState,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = "/v1/voice/state";
+        let body = serde_json::to_vec(state)
+            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let headers = Self::signed_headers(identity, "POST", path, &body, ticket)?;
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn get_room_voice_states(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        room_id: &str,
+    ) -> Result<Vec<VoiceState>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = "/v1/voice/peers";
+        let headers = Self::signed_headers(identity, "GET", path, &[], None)?;
+        let resp = self
+            .http
+            .get(format!("{base}{path}"))
+            .query(&[("room_id", room_id)])
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn get_guild_voice_states(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        guild_id: &GuildId,
+    ) -> Result<Vec<VoiceState>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/voice-states", guild_id.0.to_hex());
+        let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        let resp = self
+            .http
+            .get(format!("{base}{path}"))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn post_call_signal(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        room_id: &str,
+        target: &RuneId,
+        signal_json: &str,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = "/v1/voice/signal";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "room_id": room_id,
+            "target": target,
+            "signal_json": signal_json,
+        }))
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let headers = Self::signed_headers(identity, "POST", path, &body, None)?;
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn poll_call_signals(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        room_id: Option<&str>,
+    ) -> Result<Vec<CallSignalPacket>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = "/v1/voice/signal/poll";
+        let headers = Self::signed_headers(identity, "GET", path, &[], None)?;
+        let mut req = self.http.get(format!("{base}{path}")).headers(headers);
+        if let Some(rid) = room_id {
+            req = req.query(&[("room_id", rid)]);
         }
         let resp = req
             .send()

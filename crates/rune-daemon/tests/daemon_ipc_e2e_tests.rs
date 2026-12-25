@@ -1965,3 +1965,554 @@ async fn v013_ephemeral_relay_privacy_tiers_read_receipts_node_url_blobs_and_del
     bob_ipc.handle.abort();
     node_task.abort();
 }
+
+#[tokio::test]
+async fn v014_guild_config_chain_jump_live_voice_rooms_whispers_and_roles_e2e() {
+    use rune_proto::{ChannelKind, RoleDef, RoleId, RolePermissions};
+
+    let tmp = TempDir::new().unwrap();
+    let (node_ep, node_task) = spawn_node(&tmp).await;
+
+    let alice_ipc = spawn_ipc_daemon(&tmp, "alice_v014").await;
+    let bob_ipc = spawn_ipc_daemon(&tmp, "bob_v014").await;
+    let charlie_ipc = spawn_ipc_daemon(&tmp, "charlie_v014").await;
+
+    let mut alice_ws = connect_ws(alice_ipc.addr, &alice_ipc.token, None).await;
+    let mut bob_ws = connect_ws(bob_ipc.addr, &bob_ipc.token, None).await;
+    let mut charlie_ws = connect_ws(charlie_ipc.addr, &charlie_ipc.token, None).await;
+
+    for ws in [&mut alice_ws, &mut bob_ws, &mut charlie_ws] {
+        send_cmd(
+            ws,
+            &ClientCommand::Handshake {
+                client_name: "test-v014".into(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| {
+            matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+        })
+        .await;
+    }
+
+    // 1. Create Alice, Bob, Charlie
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Alice".into(),
+            local_password: "pass-a".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let alice_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Bob".into(),
+            local_password: "pass-b".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let bob_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut charlie_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Charlie".into(),
+            local_password: "pass-c".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let charlie_id = recv_until(&mut charlie_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    // Connect all 3 to the node and publish KeyPackages + UserProfileCards
+    for (ws, name) in [
+        (&mut alice_ws, "Alice"),
+        (&mut bob_ws, "Bob"),
+        (&mut charlie_ws, "Charlie"),
+    ] {
+        send_cmd(ws, &ClientCommand::AddKnownNode { node: node_ep.clone() }).await;
+        let _ = recv_until(ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+        send_cmd(ws, &ClientCommand::PublishKeyPackage { node: node_ep.clone() }).await;
+        let _ = recv_until(ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+        send_cmd(
+            ws,
+            &ClientCommand::UpdateProfile {
+                display_name: name.into(),
+                bio: format!("{name} bio"),
+                publish_to_nodes: vec![node_ep.clone()],
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| matches!(ev, DaemonEvent::ProfileUpdated { .. }).then_some(())).await;
+    }
+
+    // 2. Alice creates a public guild & invites Bob and Charlie (v1 -> v2 -> v3)
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateGuild {
+            name: "Runehall".into(),
+            primary_node: node_ep.clone(),
+            backup_nodes: vec![],
+            auto_failover: true,
+            join_policy: JoinPolicy::Public,
+            history_visibility: HistoryVisibility::Shared,
+        },
+    )
+    .await;
+    let (guild_id, default_ch_id) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::GuildCreated {
+            guild_id,
+            default_channel_id,
+        } => Some((guild_id, default_channel_id)),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::InviteMember {
+            guild_id,
+            member: bob_id,
+            role_id: ROLE_ID_MEMBER,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "invite_member").then_some(())
+    })
+    .await;
+
+    // Bob receives welcome and joins at v2
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::SyncMailbox {
+            node: node_ep.clone(),
+            after_seq: 0,
+        },
+    )
+    .await;
+    let bob_welcome = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::GuildWelcomeReceived { welcome_bytes, .. } => Some(welcome_bytes),
+        _ => None,
+    })
+    .await;
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::JoinGuildWelcome {
+            guild_id,
+            primary_node: node_ep.clone(),
+            welcome_bytes: bob_welcome,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::GuildJoined { .. }).then_some(())).await;
+
+    // Alice invites Charlie (v3), then performs 5 MORE consecutive GuildConfig updates (v4..v8)
+    // WITHOUT Bob syncing in between! (Reproduces the exact `expected version 3, got 8` bug!)
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::InviteMember {
+            guild_id,
+            member: charlie_id,
+            role_id: ROLE_ID_MEMBER,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "invite_member").then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut charlie_ws,
+        &ClientCommand::SyncMailbox {
+            node: node_ep.clone(),
+            after_seq: 0,
+        },
+    )
+    .await;
+    let charlie_welcome = recv_until(&mut charlie_ws, |ev| match ev {
+        DaemonEvent::GuildWelcomeReceived { welcome_bytes, .. } => Some(welcome_bytes),
+        _ => None,
+    })
+    .await;
+    send_cmd(
+        &mut charlie_ws,
+        &ClientCommand::JoinGuildWelcome {
+            guild_id,
+            primary_node: node_ep.clone(),
+            welcome_bytes: charlie_welcome,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut charlie_ws, |ev| {
+        matches!(ev, DaemonEvent::GuildJoined { .. }).then_some(())
+    })
+    .await;
+
+    // v4: create Voice channel
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateChannel {
+            guild_id,
+            name: "Tavern Voice".into(),
+            kind: ChannelKind::Voice,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "create_channel").then_some(())
+    })
+    .await;
+
+    // v5: create Text channel
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateChannel {
+            guild_id,
+            name: "announcements".into(),
+            kind: ChannelKind::Text,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "create_channel").then_some(())
+    })
+    .await;
+
+    // v6: custom role + restrict @everyone default permissions (only SPEAK, no WRITE!)
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::UpdateGuildConfig {
+            guild_id,
+            name: Some("Runehall Upgraded".into()),
+            description: Some("Updated guild desc".into()),
+            join_policy: None,
+            history_visibility: None,
+            auto_failover: None,
+            roles: Some(vec![
+                RoleDef {
+                    id: RoleId(1),
+                    name: "Everyone".into(),
+                    permissions: RolePermissions::SPEAK,
+                    color: None,
+                },
+                RoleDef {
+                    id: RoleId(10),
+                    name: "Architect".into(),
+                    permissions: RolePermissions::DEFAULT_MEMBER | RolePermissions::MANAGE_CHANNELS,
+                    color: Some(0xC4A25C),
+                },
+            ]),
+            default_role_permissions: Some(RolePermissions::SPEAK.bits()),
+            channel_allowed_roles: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "update_guild_config")
+            .then_some(())
+    })
+    .await;
+
+    // v7: SetMemberRoles granting Bob the custom Architect role (id 10)
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SetMemberRoles {
+            guild_id,
+            member: bob_id,
+            role_ids: vec![RoleId(10)],
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "set_member_roles")
+            .then_some(())
+    })
+    .await;
+
+    // v8: SetMemberRoles clearing Charlie's extra roles (only @everyone applies!)
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SetMemberRoles {
+            guild_id,
+            member: charlie_id,
+            role_ids: vec![],
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "set_member_roles")
+            .then_some(())
+    })
+    .await;
+
+    // 3. Bob jumps straight from v2 -> v8 with ZERO `expected version` errors!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::SyncGuild {
+            guild_id,
+            after_seq: 0,
+        },
+    )
+    .await;
+    let bob_cfg_ver = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::GuildConfigUpdated {
+            guild_id: g,
+            version,
+        } if g == guild_id => Some(version),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_cfg_ver, 8);
+
+    // Bob's workspace snapshot must contain the new Voice channel, Text channel, updated name/desc & custom role!
+    send_cmd(&mut bob_ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let bob_snap = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(*s),
+        _ => None,
+    })
+    .await;
+    let bob_guild = bob_snap
+        .guilds
+        .iter()
+        .find(|g| g.guild_id == guild_id)
+        .expect("bob sees guild");
+    assert_eq!(bob_guild.name, "Runehall Upgraded");
+    assert_eq!(bob_guild.description, "Updated guild desc");
+    let voice_ch = bob_guild
+        .channels
+        .iter()
+        .find(|c| c.name == "Tavern Voice" && c.kind == ChannelKind::Voice)
+        .expect("bob sees newly created voice channel");
+    assert!(bob_guild.channels.iter().any(|c| c.name == "announcements"));
+    assert!(bob_guild.roles.iter().any(|r| r.id == RoleId(10) && r.name == "Architect"));
+    let voice_ch_id = voice_ch.id;
+
+    // 4. Live RAM-only Voice Room Presence + WebRTC Signaling!
+    let voice_room_id = format!("voice:guild:{}:{}", guild_id.0.to_hex(), voice_ch_id.0);
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::JoinVoice {
+            room_id: voice_room_id.clone(),
+            muted: false,
+            deafened: false,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::VoiceStateUpdated { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::JoinVoice {
+            room_id: voice_room_id.clone(),
+            muted: true,
+            deafened: false,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::VoiceStateUpdated { .. }).then_some(())
+    })
+    .await;
+
+    // Both Alice and Bob sync guild voice states and see BOTH participants!
+    send_cmd(&mut bob_ws, &ClientCommand::SyncGuildVoiceStates { guild_id }).await;
+    let voice_states = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::GuildVoiceStates {
+            guild_id: g,
+            states,
+        } if g == guild_id => Some(states),
+        _ => None,
+    })
+    .await;
+    assert_eq!(voice_states.len(), 2);
+    assert!(voice_states.iter().any(|s| s.rune_id == alice_id && !s.muted));
+    assert!(voice_states.iter().any(|s| s.rune_id == bob_id && s.muted));
+
+    // WebRTC SDP offer signal relayed strictly in RAM from Alice -> Bob!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendCallSignal {
+            room_id: voice_room_id.clone(),
+            target: bob_id,
+            signal_json: r#"{"kind":"offer","sdp":{"type":"offer","sdp":"v=0..."}}"#.into(),
+            node: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "send_call_signal")
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PollCallSignals {
+            room_id: Some(voice_room_id.clone()),
+            node: None,
+        },
+    )
+    .await;
+    let sigs = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::CallSignals { signals, .. } => Some(signals),
+        _ => None,
+    })
+    .await;
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].sender, alice_id);
+    assert!(sigs[0].signal_json.contains("offer"));
+
+    // 5. Cryptographically private Whisper (`/w`) ONLY to Bob — Charlie MUST NEVER see it!
+    let guild_scope = format!("guild:{}", guild_id.0.to_hex());
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendWhisper {
+            scope_id: guild_scope.clone(),
+            channel_id: default_ch_id,
+            recipients: vec![bob_id],
+            body: "secret whisper for Bob only".into(),
+            ttl_secs: None,
+        },
+    )
+    .await;
+    let whisper_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageReceived { msg_id, .. } => Some(msg_id),
+        _ => None,
+    })
+    .await;
+
+    // Bob polls relay + mailbox -> receives Alice's whisper!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PollEphemeralRelay {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::SyncMailbox {
+            node: node_ep.clone(),
+            after_seq: 0,
+        },
+    )
+    .await;
+    let bob_whisper = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::MessageReceived {
+            msg_id,
+            body,
+            sender,
+            ..
+        } if msg_id == whisper_id => Some((sender, body)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_whisper.0, alice_id);
+    assert_eq!(bob_whisper.1, "secret whisper for Bob only");
+
+    // Charlie syncs guild + relay + mailbox -> MUST NOT see the whisper!
+    send_cmd(
+        &mut charlie_ws,
+        &ClientCommand::SyncGuild {
+            guild_id,
+            after_seq: 0,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut charlie_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "sync_guild").then_some(())
+    })
+    .await;
+    send_cmd(
+        &mut charlie_ws,
+        &ClientCommand::PollEphemeralRelay {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut charlie_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "poll_ephemeral_relay")
+            .then_some(())
+    })
+    .await;
+    send_cmd(
+        &mut charlie_ws,
+        &ClientCommand::SyncMailbox {
+            node: node_ep.clone(),
+            after_seq: 0,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut charlie_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "sync_mailbox").then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut charlie_ws,
+        &ClientCommand::ListMessages {
+            scope_id: guild_scope.clone(),
+            channel_id: default_ch_id,
+            include_secret: false,
+        },
+    )
+    .await;
+    let charlie_msgs = recv_until(&mut charlie_ws, |ev| match ev {
+        DaemonEvent::MessageHistory { messages, .. } => Some(messages),
+        _ => None,
+    })
+    .await;
+    assert!(
+        !charlie_msgs.iter().any(|m| m.msg_id == whisper_id || m.body.contains("whisper")),
+        "Charlie MUST NEVER see Alice's private whisper to Bob!"
+    );
+
+    // 6. Strict Edit Authorship: Bob CANNOT edit Alice's message!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::EditMessage {
+            scope_id: guild_scope,
+            channel_id: default_ch_id,
+            target_msg_id: whisper_id,
+            new_body: "forged edit by Bob".into(),
+        },
+    )
+    .await;
+    let edit_err = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::Error { message, .. } => Some(message),
+        _ => None,
+    })
+    .await;
+    assert!(edit_err.contains("cannot edit another user's message"));
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    charlie_ipc.handle.abort();
+    node_task.abort();
+}

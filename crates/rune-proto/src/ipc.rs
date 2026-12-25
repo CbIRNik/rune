@@ -91,6 +91,8 @@ pub struct GuildMemberSnapshot {
 pub struct GuildSnapshot {
     pub guild_id: GuildId,
     pub name: String,
+    #[serde(default)]
+    pub description: String,
     pub local_alias: Option<String>,
     pub pinned: bool,
     pub version: u64,
@@ -104,6 +106,15 @@ pub struct GuildSnapshot {
     pub roles: Vec<RoleDef>,
     pub channels: Vec<ChannelDef>,
     pub members: Vec<GuildMemberSnapshot>,
+}
+
+/// Strictly RAM-only WebRTC SDP/ICE or call-invite packet relayed between online call peers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSignalPacket {
+    pub sender: RuneId,
+    pub room_id: String,
+    pub signal_json: String,
+    pub created_at: i64,
 }
 
 /// Complete hydrated snapshot of the unlocked local profile returned by `GetWorkspaceSnapshot`.
@@ -381,6 +392,29 @@ pub enum ClientCommand {
         name: String,
         kind: ChannelKind,
     },
+    DeleteChannel {
+        guild_id: GuildId,
+        channel_id: ChannelId,
+    },
+    UpdateGuildConfig {
+        guild_id: GuildId,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        join_policy: Option<JoinPolicy>,
+        #[serde(default)]
+        history_visibility: Option<HistoryVisibility>,
+        #[serde(default)]
+        auto_failover: Option<bool>,
+        #[serde(default)]
+        roles: Option<Vec<RoleDef>>,
+        #[serde(default)]
+        default_role_permissions: Option<u32>,
+        #[serde(default)]
+        channel_allowed_roles: Option<(ChannelId, Option<Vec<RoleId>>)>,
+    },
     BanMember {
         guild_id: GuildId,
         member: RuneId,
@@ -389,6 +423,45 @@ pub enum ClientCommand {
         guild_id: GuildId,
         member: RuneId,
         role_id: RoleId,
+    },
+    SetMemberRoles {
+        guild_id: GuildId,
+        member: RuneId,
+        role_ids: Vec<RoleId>,
+    },
+    /// Sends a cryptographically private Whisper (`/w`) inside a Guild or Group ONLY to `recipients`.
+    SendWhisper {
+        scope_id: String,
+        channel_id: ChannelId,
+        recipients: Vec<RuneId>,
+        body: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+    },
+    /// Fetches live RAM-only voice room participants across all voice channels of a guild.
+    SyncGuildVoiceStates {
+        guild_id: GuildId,
+    },
+    /// Fetches live RAM-only participants inside a single DM/Group/Guild voice room.
+    SyncRoomVoiceStates {
+        room_id: String,
+        #[serde(default)]
+        node: Option<NodeEndpoint>,
+    },
+    /// Relays an ephemeral WebRTC SDP/ICE or call-invite packet strictly in RAM.
+    SendCallSignal {
+        room_id: String,
+        target: RuneId,
+        signal_json: String,
+        #[serde(default)]
+        node: Option<NodeEndpoint>,
+    },
+    /// Polls ephemeral WebRTC SDP/ICE and incoming call-invite packets strictly from RAM.
+    PollCallSignals {
+        #[serde(default)]
+        room_id: Option<String>,
+        #[serde(default)]
+        node: Option<NodeEndpoint>,
     },
     SendGuildMessage {
         guild_id: GuildId,
@@ -560,6 +633,22 @@ pub enum DaemonEvent {
     GuildJoined {
         guild_id: GuildId,
         default_channel_id: ChannelId,
+    },
+    GuildConfigUpdated {
+        guild_id: GuildId,
+        version: u64,
+    },
+    GuildVoiceStates {
+        guild_id: GuildId,
+        states: Vec<VoiceState>,
+    },
+    RoomVoiceStates {
+        room_id: String,
+        states: Vec<VoiceState>,
+    },
+    CallSignals {
+        room_id: Option<String>,
+        signals: Vec<CallSignalPacket>,
     },
     GuildWelcomeReceived {
         sender: RuneId,

@@ -25,18 +25,19 @@ use rune_core::{
     lock::KdfParams,
     mls::{MlsClient, ProcessedMlsEvent},
     outbox::{SealedPeerPacket, open_from_peer, seal_for_peer},
-    voice::{VoiceRoomTracker, VoiceStateOutcome, sign_voice_state},
+    voice::{VoiceRoomTracker, VoiceStateOutcome, sign_voice_state, verify_voice_state},
 };
 use rune_proto::{
-    BlobLocation, ChannelDef, ChannelId, ChannelKind, ChatId, ChatPayload, ContentPayload,
-    DEFAULT_INLINE_THRESHOLD_BYTES, DaemonEvent, DmChatRecord, Envelope, EnvelopeKind,
-    ExploreGuildEntry, ExternalBlobRef, ForwardMeta, FriendRecord, GroupConfig, GroupId,
-    GroupMembershipRecord, GroupPermissions, GuildConfig, GuildId, GuildMembershipRecord,
+    BlobLocation, CallSignalPacket, ChannelDef, ChannelId, ChannelKind, ChatId, ChatPayload,
+    ContentPayload, DEFAULT_INLINE_THRESHOLD_BYTES, DaemonEvent, DmChatRecord, Envelope,
+    EnvelopeKind, ExploreGuildEntry, ExternalBlobRef, ForwardMeta, FriendRecord, GroupConfig,
+    GroupId, GroupMembershipRecord, GroupPermissions, GuildConfig, GuildId, GuildMembershipRecord,
     GuildRuneLink, Hash32, HistoryVisibility, JoinPolicy, KnockRequest, LargeFileStrategy,
     LinkPreview, LocalProfileSummary, MentionTarget, MessageId, NodeEndpoint, PrivacyLevel,
-    ReceiptStatus, RoleId, RolePermissions, RuneId, RuneLink, SearchHit, SidebarItemRef,
-    UserPrivacySettings, UserProfileCard, UserRuneLink, VaultSyncMode, VoiceMessageMeta,
-    VoiceState, validate_chat_level_transition, validate_forward_allowed, validate_message_level,
+    PublicListingMeta, ReceiptStatus, RoleDef, RoleId, RolePermissions, RuneId, RuneLink,
+    SearchHit, SidebarItemRef, UserPrivacySettings, UserProfileCard, UserRuneLink, VaultSyncMode,
+    VoiceMessageMeta, VoiceState, validate_chat_level_transition, validate_forward_allowed,
+    validate_message_level,
 };
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
@@ -152,6 +153,8 @@ pub struct DaemonEngine {
     /// Monotonic local `VoiceState` sequence counter for this device.
     voice_session_seq: u64,
     peer_addrs: HashMap<RuneId, EndpointAddr>,
+    /// Rate-limits periodic `UserProfileCard` background fetches per `RuneId` (seconds).
+    profile_fetch_ts: HashMap<RuneId, i64>,
     p2p_bind_addr: Option<SocketAddr>,
     events_tx: broadcast::Sender<DaemonEvent>,
     updater: DaemonUpdater,
@@ -178,6 +181,7 @@ impl DaemonEngine {
             voice_tracker: VoiceRoomTracker::new(),
             voice_session_seq: 0,
             peer_addrs: HashMap::new(),
+            profile_fetch_ts: HashMap::new(),
             p2p_bind_addr,
             events_tx,
             updater,
@@ -357,6 +361,7 @@ impl DaemonEngine {
         self.ephemeral_super_secret_chats.clear();
         self.voice_tracker = VoiceRoomTracker::new();
         self.voice_session_seq = 0;
+        self.profile_fetch_ts.clear();
         if let Some(p2p) = self.p2p.take() {
             p2p.shutdown().await;
         }
@@ -743,12 +748,33 @@ impl DaemonEngine {
         if !allow_mailbox_fallback {
             return;
         }
-        let target_opt = self.profiles.active_session().and_then(|s| {
-            let f = s.social_graph.friends.get(peer)?;
-            let node = resolve_peer_mailbox_node(&s.social_graph, peer, preferred_node)?;
-            Some((node, f.x25519_pubkey?))
-        });
-        if let Some((node, x25519)) = target_opt {
+        let (pid, node_opt, friend_x25519) = {
+            let Some(s) = self.profiles.active_session() else {
+                return;
+            };
+            let node = resolve_peer_mailbox_node(&s.social_graph, peer, preferred_node);
+            let x = s
+                .social_graph
+                .friends
+                .get(peer)
+                .and_then(|f| f.x25519_pubkey);
+            (s.profile_id, node, x)
+        };
+        let Some(node) = node_opt else {
+            return;
+        };
+        let mut x25519 = friend_x25519;
+        if x25519.is_none()
+            && let Ok(Some(card)) = self.profiles.storage().load_user_profile(pid, peer).await
+        {
+            x25519 = card.devices.first().map(|d| d.device_x25519_pubkey);
+        }
+        if x25519.is_none()
+            && let Ok(Some(card)) = self.fetch_user_profile(&node, peer).await
+        {
+            x25519 = card.devices.first().map(|d| d.device_x25519_pubkey);
+        }
+        if let Some(x25519) = x25519 {
             let payload = MailboxWirePayload::PeerControl { control };
             if let Ok(raw) = postcard::to_allocvec(&payload)
                 && let Ok(sealed) = seal_for_peer(&x25519, &raw, AAD_COMMON_MAILBOX_DM)
@@ -1866,6 +1892,33 @@ impl DaemonEngine {
             let res = self.node_client.put_user_profile(node, &card, None).await;
             self.handle_node_result(res).await?;
         }
+        if publish_to_nodes.is_empty() {
+            let auto_nodes: Vec<NodeEndpoint> = self
+                .profiles
+                .active_session()
+                .map(|s| {
+                    let mut list: Vec<NodeEndpoint> = Vec::new();
+                    let mut push_unique = |ep: NodeEndpoint| {
+                        if !list.iter().any(|n| n.node_id == ep.node_id) {
+                            list.push(ep);
+                        }
+                    };
+                    for g in s.social_graph.guilds.values() {
+                        push_unique(g.primary_node.clone());
+                    }
+                    for n in s.social_graph.known_nodes.iter().filter(|n| !is_loopback_node(n)) {
+                        push_unique(n.clone());
+                    }
+                    list
+                })
+                .unwrap_or_default();
+            for node in &auto_nodes {
+                let res = self.node_client.put_user_profile(node, &card, None).await;
+                if let Err(DaemonError::AccountTombstoned) = self.handle_node_result(res).await {
+                    return Err(DaemonError::AccountTombstoned);
+                }
+            }
+        }
 
         // Push updated card to online P2P friends best-effort.
         let friend_ids: Vec<RuneId> = self
@@ -2148,11 +2201,259 @@ impl DaemonEngine {
                 )
                 .await;
         }
+        // Publish signed VoiceState to node RAM-only live voice rooms so all members see us!
+        let voice_nodes = self.resolve_voice_nodes(&state.room_id);
+        for node in &voice_nodes {
+            let res = {
+                let Some(s) = self.profiles.active_session() else {
+                    break;
+                };
+                self.node_client
+                    .post_voice_state(node, &s.identity, &state, None)
+                    .await
+            };
+            if let Err(DaemonError::AccountTombstoned) = self.handle_node_result(res).await {
+                return Err(DaemonError::AccountTombstoned);
+            }
+        }
         let _ = self.events_tx.send(DaemonEvent::VoiceStateUpdated {
             state: state.clone(),
             transferred_from_other_device: transferred,
         });
         Ok((state, transferred))
+    }
+
+    fn resolve_voice_nodes(&self, room_id: &str) -> Vec<NodeEndpoint> {
+        let Some(s) = self.profiles.active_session() else {
+            return Vec::new();
+        };
+        let mut nodes = Vec::new();
+        let mut push_unique = |ep: NodeEndpoint| {
+            if !nodes.iter().any(|n: &NodeEndpoint| n.node_id == ep.node_id) {
+                nodes.push(ep);
+            }
+        };
+        if let Some(rest) = room_id.strip_prefix("voice:guild:")
+            && let Some((guild_hex, _)) = rest.split_once(':')
+            && let Ok(pk) = rune_proto::PublicKeyBytes::from_hex(guild_hex)
+            && let Some(rec) = s.social_graph.guilds.get(&GuildId(pk))
+        {
+            push_unique(rec.primary_node.clone());
+            for b in &rec.backup_nodes {
+                push_unique(b.clone());
+            }
+            return nodes;
+        }
+        if let Some(rest) = room_id.strip_prefix("voice:group:")
+            && let Ok(pk) = rune_proto::PublicKeyBytes::from_hex(rest)
+            && let Some(rec) = s.social_graph.groups.get(&GroupId(pk))
+            && let Some(ep) = &rec.primary_node
+        {
+            push_unique(ep.clone());
+        }
+        for n in s.social_graph.known_nodes.iter().filter(|n| !is_loopback_node(n)) {
+            push_unique(n.clone());
+        }
+        drop(push_unique);
+        if nodes.is_empty() {
+            for n in &s.social_graph.known_nodes {
+                if !nodes.iter().any(|x| x.node_id == n.node_id) {
+                    nodes.push(n.clone());
+                }
+            }
+        }
+        nodes
+    }
+
+    /// Fetches all active verified `VoiceState` participants across all voice channels of `guild_id`.
+    pub async fn sync_guild_voice_states(
+        &mut self,
+        guild_id: &GuildId,
+    ) -> Result<Vec<VoiceState>, DaemonError> {
+        let node = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph
+                .guilds
+                .get(guild_id)
+                .map(|g| g.primary_node.clone())
+                .ok_or_else(|| DaemonError::InvalidState("not in guild".into()))?
+        };
+        let res = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            self.node_client
+                .get_guild_voice_states(&node, &s.identity, guild_id)
+                .await
+        };
+        let raw_states = self.handle_node_result(res).await?;
+        let mut verified = Vec::with_capacity(raw_states.len());
+        for st in raw_states {
+            if verify_voice_state(&st).is_ok() {
+                let _ = self.voice_tracker.apply(st.clone());
+                verified.push(st);
+            }
+        }
+        Ok(verified)
+    }
+
+    /// Fetches all active verified `VoiceState` participants inside a specific room (`voice:dm:...` / `voice:group:...` / `voice:guild:...`).
+    pub async fn sync_room_voice_states(
+        &mut self,
+        room_id: &str,
+        preferred_node: Option<NodeEndpoint>,
+    ) -> Result<Vec<VoiceState>, DaemonError> {
+        let mut nodes = Vec::new();
+        if let Some(n) = preferred_node {
+            nodes.push(n);
+        }
+        for n in self.resolve_voice_nodes(room_id) {
+            if !nodes.iter().any(|x| x.node_id == n.node_id) {
+                nodes.push(n);
+            }
+        }
+        let mut by_user: HashMap<RuneId, VoiceState> = HashMap::new();
+        for node in &nodes {
+            let res = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                self.node_client
+                    .get_room_voice_states(node, &s.identity, room_id)
+                    .await
+            };
+            match self.handle_node_result(res).await {
+                Ok(list) => {
+                    for st in list {
+                        if verify_voice_state(&st).is_ok() {
+                            let _ = self.voice_tracker.apply(st.clone());
+                            by_user
+                                .entry(st.rune_id)
+                                .and_modify(|cur| {
+                                    if st.session_seq >= cur.session_seq {
+                                        *cur = st.clone();
+                                    }
+                                })
+                                .or_insert(st);
+                        }
+                    }
+                    break;
+                }
+                Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
+                Err(_) => continue,
+            }
+        }
+        Ok(by_user.into_values().collect())
+    }
+
+    /// Sends an ephemeral WebRTC SDP/ICE or call-invite packet strictly via RAM-only node signaling.
+    pub async fn send_call_signal(
+        &mut self,
+        room_id: String,
+        target: RuneId,
+        signal_json: String,
+        preferred_node: Option<NodeEndpoint>,
+    ) -> Result<(), DaemonError> {
+        let mut nodes = Vec::new();
+        if let Some(n) = preferred_node {
+            nodes.push(n);
+        }
+        for n in self.resolve_voice_nodes(&room_id) {
+            if !nodes.iter().any(|x| x.node_id == n.node_id) {
+                nodes.push(n);
+            }
+        }
+        if let Some(s) = self.profiles.active_session()
+            && let Some(f) = s.social_graph.friends.get(&target)
+        {
+            for h in &f.routing_hints {
+                if !nodes.iter().any(|x| x.node_id == h.node_id) {
+                    nodes.push(h.clone());
+                }
+            }
+        }
+        if nodes.is_empty() {
+            return Err(DaemonError::Network("no connected node available for call signaling".into()));
+        }
+        let mut last_err = None;
+        for node in &nodes {
+            let res = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                self.node_client
+                    .post_call_signal(node, &s.identity, &room_id, &target, &signal_json)
+                    .await
+            };
+            match self.handle_node_result(res).await {
+                Ok(()) => return Ok(()),
+                Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| DaemonError::Network("failed to deliver call signal".into())))
+    }
+
+    /// Polls ephemeral WebRTC SDP/ICE & incoming call-invite packets across connected signaling nodes.
+    pub async fn poll_call_signals(
+        &mut self,
+        room_id: Option<&str>,
+        preferred_node: Option<NodeEndpoint>,
+    ) -> Result<Vec<CallSignalPacket>, DaemonError> {
+        let mut nodes = Vec::new();
+        if let Some(n) = preferred_node {
+            nodes.push(n);
+        }
+        if let Some(rid) = room_id {
+            for n in self.resolve_voice_nodes(rid) {
+                if !nodes.iter().any(|x| x.node_id == n.node_id) {
+                    nodes.push(n);
+                }
+            }
+        }
+        if let Some(s) = self.profiles.active_session() {
+            for g in s.social_graph.guilds.values() {
+                if !nodes.iter().any(|x| x.node_id == g.primary_node.node_id) {
+                    nodes.push(g.primary_node.clone());
+                }
+            }
+            for n in s.social_graph.known_nodes.iter().filter(|n| !is_loopback_node(n)) {
+                if !nodes.iter().any(|x| x.node_id == n.node_id) {
+                    nodes.push(n.clone());
+                }
+            }
+            if nodes.is_empty() {
+                for n in &s.social_graph.known_nodes {
+                    if !nodes.iter().any(|x| x.node_id == n.node_id) {
+                        nodes.push(n.clone());
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for node in &nodes {
+            let res = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                self.node_client
+                    .poll_call_signals(node, &s.identity, room_id)
+                    .await
+            };
+            match self.handle_node_result(res).await {
+                Ok(mut list) => out.append(&mut list),
+                Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
+                Err(_) => continue,
+            }
+        }
+        Ok(out)
     }
 
     /// Verifies and applies a remote `VoiceState` update (e.g. from another device of our own
@@ -2812,6 +3113,7 @@ impl DaemonEngine {
         member: &RuneId,
         role_id: RoleId,
     ) -> Result<Vec<u8>, DaemonError> {
+        let _ = self.refresh_latest_guild_config(guild_id).await;
         let pid = self
             .profiles
             .active_session()
@@ -2845,6 +3147,10 @@ impl DaemonEngine {
             .storage()
             .save_guild_config(pid, &saved_cfg)
             .await?;
+        let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+            guild_id: *guild_id,
+            version: saved_cfg.version,
+        });
 
         // 2. Claim member's single-use KeyPackage from node.
         let kp_res = {
@@ -3160,6 +3466,7 @@ impl DaemonEngine {
         guild_id: &GuildId,
         target: &RuneId,
     ) -> Result<(), DaemonError> {
+        let _ = self.refresh_latest_guild_config(guild_id).await;
         let pid = self
             .profiles
             .active_session()
@@ -3192,6 +3499,10 @@ impl DaemonEngine {
             .storage()
             .save_guild_config(pid, &saved_cfg)
             .await?;
+        let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+            guild_id: *guild_id,
+            version: saved_cfg.version,
+        });
 
         let removal_bundle = {
             let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
@@ -3262,6 +3573,7 @@ impl DaemonEngine {
         name: String,
         kind: ChannelKind,
     ) -> Result<ChannelId, DaemonError> {
+        let _ = self.refresh_latest_guild_config(guild_id).await;
         let pid = self
             .profiles
             .active_session()
@@ -3277,6 +3589,7 @@ impl DaemonEngine {
 
         let channel_id = ChannelId::new();
         let mut next_draft = prev_cfg.clone();
+        next_draft.updated_at = unix_now();
         next_draft.channels.insert(
             channel_id,
             ChannelDef {
@@ -3297,16 +3610,72 @@ impl DaemonEngine {
             .await;
         let saved = self.handle_node_result(res).await?;
         self.profiles.storage().save_guild_config(pid, &saved).await?;
+        let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+            guild_id: *guild_id,
+            version: saved.version,
+        });
         Ok(channel_id)
     }
 
-    /// Assigns an existing guild role to a member by signing `GuildConfig` v+1.
-    pub async fn assign_role(
+    /// Removes a channel from a guild (must leave at least 1 channel remaining).
+    pub async fn delete_channel(
         &mut self,
         guild_id: &GuildId,
-        member: &RuneId,
-        role_id: RoleId,
+        channel_id: ChannelId,
     ) -> Result<(), DaemonError> {
+        let _ = self.refresh_latest_guild_config(guild_id).await;
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev_cfg = self
+            .profiles
+            .storage()
+            .load_latest_guild_config(pid, guild_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("guild config not cached".into()))?;
+        if prev_cfg.channels.len() <= 1 {
+            return Err(DaemonError::InvalidState(
+                "cannot delete the last remaining channel in a guild".into(),
+            ));
+        }
+        let node = prev_cfg.primary_node.clone();
+        let mut next_draft = prev_cfg.clone();
+        next_draft.updated_at = unix_now();
+        next_draft.channels.remove(&channel_id);
+        let next_cfg = {
+            let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
+            sign_guild_config_update(&prev_cfg, next_draft, &s.identity)?
+        };
+        let res = self
+            .node_client
+            .submit_guild_config(&node, &next_cfg, None)
+            .await;
+        let saved = self.handle_node_result(res).await?;
+        self.profiles.storage().save_guild_config(pid, &saved).await?;
+        let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+            guild_id: *guild_id,
+            version: saved.version,
+        });
+        Ok(())
+    }
+
+    /// Updates guild settings, custom roles, `@everyone` default permissions, or channel role ACLs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_guild_config(
+        &mut self,
+        guild_id: &GuildId,
+        name: Option<String>,
+        description: Option<String>,
+        join_policy: Option<JoinPolicy>,
+        history_visibility: Option<HistoryVisibility>,
+        auto_failover: Option<bool>,
+        roles: Option<Vec<RoleDef>>,
+        default_role_permissions: Option<u32>,
+        channel_allowed_roles: Option<(ChannelId, Option<Vec<RoleId>>)>,
+    ) -> Result<GuildConfig, DaemonError> {
+        let _ = self.refresh_latest_guild_config(guild_id).await;
         let pid = self
             .profiles
             .active_session()
@@ -3321,6 +3690,116 @@ impl DaemonEngine {
         let node = prev_cfg.primary_node.clone();
 
         let mut next_draft = prev_cfg.clone();
+        next_draft.updated_at = unix_now();
+
+        if let Some(jp) = join_policy {
+            next_draft.join_policy = jp;
+        }
+        if let Some(hv) = history_visibility {
+            next_draft.history_visibility = hv;
+        }
+        if let Some(af) = auto_failover {
+            next_draft.auto_failover = af;
+            next_draft.failover_timeout_secs = if af { 60 } else { 0 };
+        }
+        if name.is_some() || description.is_some() {
+            let mut meta = next_draft.public_meta.clone().unwrap_or(PublicListingMeta {
+                name: self
+                    .profiles
+                    .active_session()
+                    .and_then(|s| s.social_graph.guilds.get(guild_id))
+                    .and_then(|g| g.local_alias.clone())
+                    .unwrap_or_else(|| format!("Guild {}", &guild_id.0.to_hex()[..8])),
+                description: String::new(),
+                tags: Vec::new(),
+            });
+            if let Some(new_name) = name {
+                let trimmed = new_name.trim().to_string();
+                if !trimmed.is_empty() {
+                    meta.name = trimmed;
+                }
+            }
+            if let Some(new_desc) = description {
+                meta.description = new_desc;
+            }
+            next_draft.public_meta = Some(meta);
+        }
+        if let Some(new_roles) = roles {
+            let mut role_map = BTreeMap::new();
+            for r in new_roles {
+                role_map.insert(r.id, r);
+            }
+            // Guarantee the default role (`@everyone`) always exists so non-role restrictions work.
+            if !role_map.contains_key(&next_draft.default_role_id)
+                && let Some(existing_def) = prev_cfg.roles.get(&prev_cfg.default_role_id)
+            {
+                role_map.insert(existing_def.id, existing_def.clone());
+            }
+            // Clean up member references to deleted roles.
+            for assigned in next_draft.member_roles.values_mut() {
+                assigned.retain(|rid| role_map.contains_key(rid));
+            }
+            next_draft.roles = role_map;
+        }
+        if let Some(bits) = default_role_permissions
+            && let Some(def_role) = next_draft.roles.get_mut(&next_draft.default_role_id)
+        {
+            def_role.permissions = RolePermissions::from_bits_truncate(bits);
+        }
+        if let Some((cid, allowed)) = channel_allowed_roles
+            && let Some(ch) = next_draft.channels.get_mut(&cid)
+        {
+            ch.allowed_roles = allowed.map(|v| v.into_iter().collect());
+        }
+
+        let next_cfg = {
+            let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
+            sign_guild_config_update(&prev_cfg, next_draft, &s.identity)?
+        };
+        let res = self
+            .node_client
+            .submit_guild_config(&node, &next_cfg, None)
+            .await;
+        let saved = self.handle_node_result(res).await?;
+        self.profiles.storage().save_guild_config(pid, &saved).await?;
+        if saved.public_meta.is_some() {
+            if let Some(s) = self.profiles.active_session_mut()
+                && let Some(rec) = s.social_graph.guilds.get_mut(guild_id)
+            {
+                rec.local_alias = None;
+            }
+            let _ = self.profiles.save_active_social_graph(unix_now()).await;
+        }
+        let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+            guild_id: *guild_id,
+            version: saved.version,
+        });
+        Ok(saved)
+    }
+
+    /// Assigns an existing guild role to a member by signing `GuildConfig` v+1.
+    pub async fn assign_role(
+        &mut self,
+        guild_id: &GuildId,
+        member: &RuneId,
+        role_id: RoleId,
+    ) -> Result<(), DaemonError> {
+        let _ = self.refresh_latest_guild_config(guild_id).await;
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev_cfg = self
+            .profiles
+            .storage()
+            .load_latest_guild_config(pid, guild_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("guild config not cached".into()))?;
+        let node = prev_cfg.primary_node.clone();
+
+        let mut next_draft = prev_cfg.clone();
+        next_draft.updated_at = unix_now();
         next_draft
             .member_roles
             .entry(*member)
@@ -3336,7 +3815,153 @@ impl DaemonEngine {
             .await;
         let saved = self.handle_node_result(res).await?;
         self.profiles.storage().save_guild_config(pid, &saved).await?;
+        let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+            guild_id: *guild_id,
+            version: saved.version,
+        });
         Ok(())
+    }
+
+    /// Replaces the full role set of a guild member (an empty list leaves only `@everyone` default permissions).
+    pub async fn set_member_roles(
+        &mut self,
+        guild_id: &GuildId,
+        member: &RuneId,
+        role_ids: Vec<RoleId>,
+    ) -> Result<(), DaemonError> {
+        let _ = self.refresh_latest_guild_config(guild_id).await;
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev_cfg = self
+            .profiles
+            .storage()
+            .load_latest_guild_config(pid, guild_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("guild config not cached".into()))?;
+        let node = prev_cfg.primary_node.clone();
+
+        let mut next_draft = prev_cfg.clone();
+        next_draft.updated_at = unix_now();
+        let valid_set: BTreeSet<RoleId> = role_ids
+            .into_iter()
+            .filter(|rid| next_draft.roles.contains_key(rid))
+            .collect();
+        next_draft.member_roles.insert(*member, valid_set);
+        let next_cfg = {
+            let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
+            sign_guild_config_update(&prev_cfg, next_draft, &s.identity)?
+        };
+        let res = self
+            .node_client
+            .submit_guild_config(&node, &next_cfg, None)
+            .await;
+        let saved = self.handle_node_result(res).await?;
+        self.profiles.storage().save_guild_config(pid, &saved).await?;
+        let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+            guild_id: *guild_id,
+            version: saved.version,
+        });
+        Ok(())
+    }
+
+    /// Sends a cryptographically private Whisper (`/w`) inside a Guild or Group ONLY to `recipients`.
+    /// Never touches the shared guild MLS timeline — non-recipients and nodes are 100% blind!
+    pub async fn send_whisper(
+        &mut self,
+        scope_id: String,
+        channel_id: ChannelId,
+        recipients: Vec<RuneId>,
+        body: String,
+        ttl_secs: Option<u64>,
+    ) -> Result<MessageId, DaemonError> {
+        if body.trim().is_empty() {
+            return Err(DaemonError::InvalidState("whisper body must not be empty".into()));
+        }
+        let (my_id, preferred_node, chat_level) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let my_id = s.identity.rune_id();
+            if let Some(hex_part) = scope_id.strip_prefix("guild:") {
+                let pk = rune_proto::PublicKeyBytes::from_hex(hex_part)?;
+                let node = s
+                    .social_graph
+                    .guilds
+                    .get(&GuildId(pk))
+                    .map(|g| g.primary_node.clone());
+                (my_id, node, PrivacyLevel::Common)
+            } else if let Some(hex_part) = scope_id.strip_prefix("group:") {
+                let pk = rune_proto::PublicKeyBytes::from_hex(hex_part)
+                    .map_err(|_| DaemonError::InvalidState("invalid group scope_id".into()))?;
+                let rec = s.social_graph.groups.get(&GroupId(pk));
+                (
+                    my_id,
+                    rec.and_then(|r| r.primary_node.clone()),
+                    rec.map(|r| r.chat_level).unwrap_or(PrivacyLevel::Common),
+                )
+            } else {
+                return Err(DaemonError::InvalidState(
+                    "whispers are only supported in guild and group chats".into(),
+                ));
+            }
+        };
+
+        let mut unique_targets: Vec<RuneId> = Vec::new();
+        for r in recipients {
+            if r != my_id && !unique_targets.contains(&r) {
+                unique_targets.push(r);
+            }
+        }
+        if unique_targets.is_empty() {
+            return Err(DaemonError::InvalidState(
+                "select at least one whisper recipient".into(),
+            ));
+        }
+
+        let now = unix_now();
+        let expires_at = ttl_secs.map(|s| now.saturating_add(s as i64));
+        let msg_id = MessageId::new();
+
+        // Store locally for sender only (encrypted at rest).
+        self.profiles
+            .record_local_message_with_ttl(
+                &scope_id,
+                channel_id,
+                msg_id,
+                chat_level,
+                chat_level,
+                my_id,
+                &body,
+                None,
+                now,
+                expires_at,
+            )
+            .await?;
+
+        let allow_mailbox = chat_level == PrivacyLevel::Common;
+        let control = PeerChatControlKind::WhisperMessage {
+            scope_id: scope_id.clone(),
+            channel_id,
+            msg_id,
+            recipients: unique_targets.clone(),
+            body: body.clone(),
+            created_at: now,
+            expires_at,
+        };
+        for target in &unique_targets {
+            self.send_peer_control_or_mailbox_via(
+                target,
+                control.clone(),
+                allow_mailbox,
+                preferred_node.as_ref(),
+            )
+            .await;
+        }
+        Ok(msg_id)
     }
 
     /// Sends an E2EE text message to a guild channel via OpenMLS + blind `rune-node`.
@@ -3603,6 +4228,21 @@ impl DaemonEngine {
         new_body: impl Into<String>,
     ) -> Result<(), DaemonError> {
         let new_body = new_body.into();
+        let (pid, my_id) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            (s.profile_id, s.identity.rune_id())
+        };
+        // Enforce strict authorship BEFORE sending an MLS edit envelope!
+        if let Some(existing) = self.profiles.storage().get_message(pid, &target_msg_id).await?
+            && existing.sender_pubkey != my_id
+        {
+            return Err(DaemonError::InvalidState(
+                "cannot edit another user's message".into(),
+            ));
+        }
         let now = unix_now();
         let payload = ChatPayload::MessageEdit {
             target_msg_id,
@@ -3613,7 +4253,6 @@ impl DaemonEngine {
         self.send_guild_payload(guild_id, MessageId::new(), &payload, None)
             .await?;
 
-        let my_id = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?.identity.rune_id();
         let _ = self
             .profiles
             .edit_local_message(
@@ -3719,14 +4358,14 @@ impl DaemonEngine {
         Ok(saved)
     }
 
-    /// Pulls new envelopes from `primary_node`, follows seamless guild migrations automatically,
-    /// processes MLS Commits & Application messages, verifies edit/delete permissions, and updates SQLite.
-    pub async fn sync_guild(
+    /// Fetches the latest `GuildConfig` from `primary_node` (or `backup_nodes`), verifying every
+    /// intermediate version transition via `/v1/guilds/{id}/config/history` when catching up across
+    /// multiple admin edits (prevents `expected version N+1, got M` errors!), and emits `GuildConfigUpdated`.
+    async fn refresh_latest_guild_config(
         &mut self,
         guild_id: &GuildId,
-        after_seq: u64,
-    ) -> Result<Vec<ChatPayload>, DaemonError> {
-        let (pid, mut node, backup_nodes, my_id) = {
+    ) -> Result<(GuildConfig, NodeEndpoint, bool), DaemonError> {
+        let (pid, mut node, backup_nodes) = {
             let s = self
                 .profiles
                 .active_session()
@@ -3736,23 +4375,14 @@ impl DaemonEngine {
                 .guilds
                 .get(guild_id)
                 .ok_or_else(|| DaemonError::InvalidState("not in guild".into()))?;
-            (
-                s.profile_id,
-                rec.primary_node.clone(),
-                rec.backup_nodes.clone(),
-                s.identity.rune_id(),
-            )
+            (s.profile_id, rec.primary_node.clone(), rec.backup_nodes.clone())
         };
 
-        let _ = self
-            .profiles
-            .storage()
-            .purge_expired_messages(pid, unix_now())
-            .await?;
-
-        // Fetch GuildConfig from primary_node; if unreachable, seamlessly probe backup_nodes!
         let mut cfg_res = {
-            let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
             self.node_client
                 .get_guild_config(&node, guild_id, Some(&s.identity), None)
                 .await
@@ -3760,7 +4390,10 @@ impl DaemonEngine {
         if matches!(cfg_res, Err(DaemonError::Network(_))) {
             for backup in &backup_nodes {
                 let probe = {
-                    let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
+                    let s = self
+                        .profiles
+                        .active_session()
+                        .ok_or(DaemonError::ProfileLocked)?;
                     self.node_client
                         .get_guild_config(backup, guild_id, Some(&s.identity), None)
                         .await
@@ -3778,6 +4411,8 @@ impl DaemonEngine {
                 "node returned GuildConfig for mismatched guild_id".into(),
             ));
         }
+
+        let changed;
         if let Some(prev_cfg) = self
             .profiles
             .storage()
@@ -3785,11 +4420,93 @@ impl DaemonEngine {
             .await?
         {
             if latest_cfg.version > prev_cfg.version {
-                verify_guild_config_transition(&prev_cfg, &latest_cfg)?;
-                self.profiles
-                    .storage()
-                    .save_guild_config(pid, &latest_cfg)
-                    .await?;
+                if latest_cfg.version == prev_cfg.version + 1 {
+                    verify_guild_config_transition(&prev_cfg, &latest_cfg)?;
+                    self.profiles
+                        .storage()
+                        .save_guild_config(pid, &latest_cfg)
+                        .await?;
+                } else {
+                    // Multi-version catchup (e.g. v6 -> v12): fetch & verify EVERY intermediate transition!
+                    let hist_res = {
+                        let s = self
+                            .profiles
+                            .active_session()
+                            .ok_or(DaemonError::ProfileLocked)?;
+                        self.node_client
+                            .get_guild_config_history(
+                                &node,
+                                guild_id,
+                                prev_cfg.version,
+                                Some(&s.identity),
+                                None,
+                            )
+                            .await
+                    };
+                    let mut cur = prev_cfg.clone();
+                    let mut verified_chain = false;
+                    if let Ok(steps) = hist_res
+                        && !steps.is_empty()
+                    {
+                        verified_chain = true;
+                        for step in steps {
+                            if step.version <= cur.version {
+                                continue;
+                            }
+                            if verify_guild_config_transition(&cur, &step).is_err() {
+                                verified_chain = false;
+                                break;
+                            }
+                            self.profiles.storage().save_guild_config(pid, &step).await?;
+                            cur = step;
+                        }
+                    }
+                    if !verified_chain || cur.version < latest_cfg.version {
+                        // Fallback for older nodes that do not expose `/config/history`:
+                        // verify signature directly against a known authorized admin/owner in `cur`.
+                        if latest_cfg.version <= cur.version {
+                            return Ok((cur, node, false));
+                        }
+                        if latest_cfg.banned.contains(&latest_cfg.owner_pubkey) {
+                            return Err(DaemonError::Core(
+                                rune_core::CoreError::GuildConfigInvalid(
+                                    "guild owner cannot be in banned list".into(),
+                                ),
+                            ));
+                        }
+                        let signer_ok = latest_cfg.signed_by == cur.owner_pubkey
+                            || cur.has_permission(
+                                &latest_cfg.signed_by,
+                                RolePermissions::MANAGE_CONFIG,
+                            )
+                            || latest_cfg.signed_by == latest_cfg.owner_pubkey
+                                && latest_cfg.owner_pubkey == cur.owner_pubkey;
+                        if !signer_ok {
+                            return Err(DaemonError::Core(
+                                rune_core::CoreError::PermissionDenied(
+                                    "GuildConfig jump signer lacks MANAGE_CONFIG".into(),
+                                ),
+                            ));
+                        }
+                        let sb = latest_cfg.canonical_signing_bytes()?;
+                        rune_core::keys::verify_ed25519(
+                            &latest_cfg.signed_by.0,
+                            &sb,
+                            &latest_cfg.signature,
+                        )?;
+                        self.profiles
+                            .storage()
+                            .save_guild_config(pid, &latest_cfg)
+                            .await?;
+                    }
+                }
+                changed = true;
+                let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+                    guild_id: *guild_id,
+                    version: latest_cfg.version,
+                });
+            } else {
+                return Ok((prev_cfg, node, false));
             }
         } else {
             verify_guild_config_chain_or_genesis(&latest_cfg)?;
@@ -3797,6 +4514,84 @@ impl DaemonEngine {
                 .storage()
                 .save_guild_config(pid, &latest_cfg)
                 .await?;
+            changed = true;
+            let _ = self.events_tx.send(DaemonEvent::GuildConfigUpdated {
+                guild_id: *guild_id,
+                version: latest_cfg.version,
+            });
+        }
+        Ok((latest_cfg, node, changed))
+    }
+
+    /// Pulls new envelopes from `primary_node`, follows seamless guild migrations automatically,
+    /// processes MLS Commits & Application messages, verifies edit/delete permissions, and updates SQLite.
+    pub async fn sync_guild(
+        &mut self,
+        guild_id: &GuildId,
+        after_seq: u64,
+    ) -> Result<Vec<ChatPayload>, DaemonError> {
+        let (pid, my_id) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            if !s.social_graph.guilds.contains_key(guild_id) {
+                return Err(DaemonError::InvalidState("not in guild".into()));
+            }
+            (s.profile_id, s.identity.rune_id())
+        };
+
+        let now = unix_now();
+        let _ = self.profiles.storage().purge_expired_messages(pid, now).await?;
+
+        let (latest_cfg, mut node, _cfg_changed) =
+            self.refresh_latest_guild_config(guild_id).await?;
+
+        // Best-effort publish own profile card + hydrate member profile cards (names, custom avatars, X25519 keys for /w).
+        let my_last_pub = self.profile_fetch_ts.get(&my_id).copied().unwrap_or(0);
+        if now.saturating_sub(my_last_pub) > 300 {
+            self.profile_fetch_ts.insert(my_id, now);
+            let my_card = self
+                .profiles
+                .storage()
+                .load_user_profile(pid, &my_id)
+                .await
+                .ok()
+                .flatten();
+            let card_to_pub = match my_card {
+                Some(c) => Some(c),
+                None => self.profiles.active_session().and_then(|s| {
+                    sign_user_profile_card(
+                        &s.identity,
+                        1,
+                        s.display_name.clone(),
+                        s.social_graph.bio.clone(),
+                        s.social_graph.avatar_ref.clone(),
+                        vec![s.device_cert.clone()],
+                        vec![],
+                        now,
+                    )
+                    .ok()
+                }),
+            };
+            if let Some(c) = card_to_pub {
+                let _ = self.profiles.storage().save_user_profile(pid, &c).await;
+                let _ = self.node_client.put_user_profile(&node, &c, None).await;
+            }
+        }
+        let mut fetched_count = 0usize;
+        for member in latest_cfg.member_roles.keys() {
+            if *member == my_id || fetched_count >= 8 {
+                continue;
+            }
+            let last_ts = self.profile_fetch_ts.get(member).copied().unwrap_or(0);
+            if now.saturating_sub(last_ts) > 60 {
+                self.profile_fetch_ts.insert(*member, now);
+                fetched_count += 1;
+                if let Ok(Some(card)) = self.fetch_user_profile(&node, member).await {
+                    let _ = self.events_tx.send(DaemonEvent::ProfileUpdated { card });
+                }
+            }
         }
 
         // Seamless node migration follow: if signed GuildConfig switched `primary_node`, follow it!
@@ -5047,6 +5842,96 @@ impl DaemonEngine {
                     }
                 }
                 Ok(None)
+            }
+            PeerChatControlKind::WhisperMessage {
+                scope_id,
+                channel_id,
+                msg_id,
+                recipients,
+                body,
+                created_at,
+                expires_at,
+            } => {
+                if !recipients.contains(&my_id) && sender_rune_id != my_id {
+                    return Ok(None);
+                }
+                if expires_at.is_some_and(|e| e <= unix_now()) {
+                    return Ok(None);
+                }
+                // Verify sender belongs to the target guild or group (and is not banned).
+                let chat_level = if let Some(hex_part) = scope_id.strip_prefix("guild:") {
+                    let Ok(pk) = rune_proto::PublicKeyBytes::from_hex(hex_part) else {
+                        return Ok(None);
+                    };
+                    let Some(cfg) = self
+                        .profiles
+                        .storage()
+                        .load_latest_guild_config(pid, &GuildId(pk))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    if cfg.is_banned(&sender_rune_id) || !cfg.is_member(&sender_rune_id) {
+                        return Ok(None);
+                    }
+                    PrivacyLevel::Common
+                } else if let Some(hex_part) = scope_id.strip_prefix("group:") {
+                    let Ok(pk) = rune_proto::PublicKeyBytes::from_hex(hex_part) else {
+                        return Ok(None);
+                    };
+                    let Some(cfg) = self
+                        .profiles
+                        .storage()
+                        .load_latest_group_config(pid, &GroupId(pk))
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    if !cfg.is_member(&sender_rune_id) || !cfg.is_member(&my_id) {
+                        return Ok(None);
+                    }
+                    cfg.chat_level
+                } else {
+                    return Ok(None);
+                };
+
+                self.profiles
+                    .record_local_message_with_ttl(
+                        &scope_id,
+                        channel_id,
+                        msg_id,
+                        chat_level,
+                        chat_level,
+                        sender_rune_id,
+                        &body,
+                        None,
+                        created_at,
+                        expires_at,
+                    )
+                    .await?;
+                let _ = self.events_tx.send(DaemonEvent::MessageReceived {
+                    scope_id: scope_id.clone(),
+                    channel_id,
+                    msg_id,
+                    sender: sender_rune_id,
+                    privacy_level: chat_level,
+                    body: body.clone(),
+                    created_at,
+                    expires_at,
+                    receipt_status: None,
+                });
+                Ok(Some(DecryptedLocalMessage {
+                    msg_id,
+                    scope_id,
+                    channel_id,
+                    privacy_level: chat_level,
+                    sender_pubkey: sender_rune_id,
+                    body,
+                    created_at,
+                    edited_at: None,
+                    is_deleted: false,
+                    expires_at,
+                }))
             }
         }
     }

@@ -211,10 +211,12 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
     assert_eq!(bob_msgs_edited[0].created_at, original_created_at);
     assert!(bob_msgs_edited[0].edited_at.is_some());
 
-    // Bob (normal member) tries to forge an edit of Alice's message -> MUST be ignored by Alice!
-    bob.edit_guild_message(&guild_id, general_chan, m1_id, "FORGED BY BOB")
-        .await
-        .unwrap();
+    // Bob (normal member) tries to forge an edit of Alice's message -> MUST be rejected immediately & never alter Alice's copy!
+    assert!(
+        bob.edit_guild_message(&guild_id, general_chan, m1_id, "FORGED BY BOB")
+            .await
+            .is_err()
+    );
     let _ = alice.sync_guild(&guild_id, 0).await.unwrap();
     let alice_msgs_after_forge = alice
         .profiles()
@@ -239,7 +241,7 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
     assert_eq!(node_env.kind, rune_proto::EnvelopeKind::Tombstone);
     assert!(node_env.ciphertext.is_empty());
 
-    let _ = bob.sync_guild(&guild_id, 4).await.unwrap();
+    let _ = bob.sync_guild(&guild_id, 0).await.unwrap();
     let bob_msgs_del = bob
         .profiles()
         .read_decrypted_messages(&format!("guild:{}", guild_id.0), &general_chan)

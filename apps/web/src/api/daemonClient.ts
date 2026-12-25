@@ -279,9 +279,17 @@ export interface GuildMemberSnapshotWire {
   role_ids: number[];
 }
 
+export interface CallSignalPacketWire {
+  sender: string;
+  room_id: string;
+  signal_json: string;
+  created_at: number;
+}
+
 export interface GuildSnapshotWire {
   guild_id: string;
   name: string;
+  description?: string;
   local_alias: string | null;
   pinned: boolean;
   version: number;
@@ -477,8 +485,40 @@ export type ClientCommand =
   | { type: 'drain_p2p_inbox' }
   | { type: 'drain_p2p_outbox'; peer: string }
   | { type: 'create_channel'; guild_id: string; name: string; kind: WireChannelKind }
+  | { type: 'delete_channel'; guild_id: string; channel_id: string }
+  | {
+      type: 'update_guild_config';
+      guild_id: string;
+      name?: string | null;
+      description?: string | null;
+      join_policy?: WireJoinPolicy | null;
+      history_visibility?: WireHistoryVisibility | null;
+      auto_failover?: boolean | null;
+      roles?: RoleDefWire[] | null;
+      default_role_permissions?: number | null;
+      channel_allowed_roles?: [string, number[] | null] | null;
+    }
   | { type: 'ban_member'; guild_id: string; member: string }
   | { type: 'assign_role'; guild_id: string; member: string; role_id: number }
+  | { type: 'set_member_roles'; guild_id: string; member: string; role_ids: number[] }
+  | {
+      type: 'send_whisper';
+      scope_id: string;
+      channel_id: string;
+      recipients: string[];
+      body: string;
+      ttl_secs: number | null;
+    }
+  | { type: 'sync_guild_voice_states'; guild_id: string }
+  | { type: 'sync_room_voice_states'; room_id: string; node?: NodeEndpointWire | null }
+  | {
+      type: 'send_call_signal';
+      room_id: string;
+      target: string;
+      signal_json: string;
+      node?: NodeEndpointWire | null;
+    }
+  | { type: 'poll_call_signals'; room_id?: string | null; node?: NodeEndpointWire | null }
   | {
       type: 'send_guild_message';
       guild_id: string;
@@ -576,6 +616,10 @@ export type DaemonEvent =
   | { type: 'contact_rune_generated'; link: string }
   | { type: 'guild_created'; guild_id: string; default_channel_id: string }
   | { type: 'guild_joined'; guild_id: string; default_channel_id: string }
+  | { type: 'guild_config_updated'; guild_id: string; version: number }
+  | { type: 'guild_voice_states'; guild_id: string; states: VoiceStateWire[] }
+  | { type: 'room_voice_states'; room_id: string; states: VoiceStateWire[] }
+  | { type: 'call_signals'; room_id: string | null; signals: CallSignalPacketWire[] }
   | {
       type: 'guild_welcome_received';
       sender: string;

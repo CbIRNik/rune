@@ -13,6 +13,7 @@ import {
   ReceiptStatus,
   VaultSyncMode,
 } from '../types/rune';
+import { decodeBioWithAvatar } from '../utils/profileMeta';
 import { decodeRichMessage } from '../utils/richMessage';
 import {
   fromWirePrivacy,
@@ -180,11 +181,13 @@ export function hydrateWorkspaceSnapshot(
     fingerprint: `ed25519:${snap.device_cert.device_pubkey.slice(0, 8)}…${snap.device_cert.device_pubkey.slice(-4)}`,
   };
 
+  const selfBioParsed = decodeBioWithAvatar(snap.bio || snap.social_graph.bio || '');
   const profile: LocalProfile = {
     id: snap.profile_id,
     displayName: snap.display_name,
     title: 'Rune',
-    bio: snap.bio || snap.social_graph.bio || '',
+    bio: selfBioParsed.text,
+    avatarUrl: selfBioParsed.avatarUrl,
     runeId: snap.rune_id,
     contactRuneLink: snap.contact_rune_link,
     status: 'online',
@@ -226,11 +229,13 @@ export function hydrateWorkspaceSnapshot(
     .sort((a, b) => a.sort_order - b.sort_order || b.added_at - a.added_at)
     .map((f) => {
       const card = userProfileMap.get(f.rune_id);
+      const parsedBio = decodeBioWithAvatar(card?.bio ?? '');
       return {
         id: f.rune_id,
         displayName: card?.display_name || f.display_name || `${f.rune_id.slice(0, 8)}…`,
         petname: f.petname ?? undefined,
-        bio: card?.bio ?? '',
+        bio: parsedBio.text,
+        avatarUrl: parsedBio.avatarUrl,
         status: 'online',
         runeId: f.rune_id,
         pinned: f.pinned,
@@ -260,6 +265,7 @@ export function hydrateWorkspaceSnapshot(
         peerId: chat.peer,
         peerRuneId: chat.peer,
         peerName: peer?.petname || peer?.displayName || `${chat.peer.slice(0, 8)}…`,
+        peerAvatarUrl: peer?.avatarUrl,
         peerStatus: peer?.status ?? 'online',
         chatType: lvl,
         title: chat.title ?? undefined,
@@ -276,21 +282,30 @@ export function hydrateWorkspaceSnapshot(
     const roles = g.roles
       .slice()
       .sort((a, b) => b.permissions - a.permissions)
-      .map((r) => ({ id: String(r.id), name: r.name }));
+      .map((r) => ({
+        id: String(r.id),
+        name: r.name,
+        permissions: r.permissions,
+        color: r.color,
+      }));
 
     const members = g.members.map((m) => {
       const isMe = m.rune_id === snap.rune_id;
       const card = userProfileMap.get(m.rune_id);
       const contact = contactById.get(m.rune_id);
-      const roleId = String(m.role_ids[0] ?? g.default_role_id);
+      const parsedBio = isMe ? selfBioParsed : decodeBioWithAvatar(card?.bio ?? '');
+      const roleIds = m.role_ids.map((r) => String(r));
+      const roleId = roleIds[0] ?? String(g.default_role_id);
       return {
         id: isMe ? 'me' : m.rune_id,
         displayName: isMe
           ? snap.display_name
           : card?.display_name || contact?.displayName || `${m.rune_id.slice(0, 8)}…`,
         title: m.rune_id === g.owner_pubkey ? (locale === 'en' ? 'Keeper' : 'Хранитель') : 'Rune',
-        bio: isMe ? snap.bio : card?.bio || '',
+        bio: parsedBio.text,
+        avatarUrl: parsedBio.avatarUrl ?? contact?.avatarUrl,
         roleId,
+        roleIds,
         status: 'online' as const,
         devices: isMe
           ? [selfDevice]
@@ -313,12 +328,18 @@ export function hydrateWorkspaceSnapshot(
       category: ch.kind === 'Voice' ? 'Голосовые' : 'Текстовые',
       topic: g.name,
       privacyType: ch.kind === 'Text' ? ('common' as const) : undefined,
+      isPrivate: Boolean(ch.allowed_roles && ch.allowed_roles.length > 0),
       voicePeers: ch.kind === 'Voice' ? [] : undefined,
     }));
+
+    const parsedGuildDesc = decodeBioWithAvatar(g.description ?? '');
 
     return {
       id: g.guild_id,
       name: g.name,
+      description: parsedGuildDesc.text,
+      avatarUrl: parsedGuildDesc.avatarUrl,
+      defaultRoleId: String(g.default_role_id),
       localAlias: g.local_alias ?? undefined,
       pinned: g.pinned,
       runeSeed: g.guild_id,
@@ -331,7 +352,7 @@ export function hydrateWorkspaceSnapshot(
       isOwner: g.owner_pubkey === snap.rune_id,
       unreadTotal: 0,
       channels,
-      roles: roles.length > 0 ? roles : [{ id: '1', name: 'Member' }],
+      roles: roles.length > 0 ? roles : [{ id: '1', name: 'Member', permissions: 48 }],
       members,
       knockRequests: [],
     };
@@ -346,12 +367,14 @@ export function hydrateWorkspaceSnapshot(
       const isMe = runeId === snap.rune_id;
       const card = userProfileMap.get(runeId);
       const contact = contactById.get(runeId);
+      const parsedBio = isMe ? selfBioParsed : decodeBioWithAvatar(card?.bio ?? '');
       const isOwner = runeId === gc.owner_pubkey;
       return {
         id: isMe ? 'me' : runeId,
         displayName: isMe
           ? snap.display_name
           : card?.display_name || contact?.displayName || `${runeId.slice(0, 8)}…`,
+        avatarUrl: parsedBio.avatarUrl ?? contact?.avatarUrl,
         status: 'online' as const,
         permissions: isOwner ? GROUP_PERM.OWNER_ALL : perms,
         isOwner,
@@ -408,14 +431,22 @@ export function hydrateMessages(
   guilds: Guild[],
 ): ChatMessage[] {
   const nameMap = new Map<string, string>();
+  const avatarMap = new Map<string, string>();
   nameMap.set(selfRuneId, selfDisplayName);
   for (const c of contacts) {
     if (c.runeId) nameMap.set(c.runeId, c.petname || c.displayName);
     nameMap.set(c.id, c.petname || c.displayName);
+    if (c.avatarUrl) {
+      if (c.runeId) avatarMap.set(c.runeId, c.avatarUrl);
+      avatarMap.set(c.id, c.avatarUrl);
+    }
   }
   for (const g of guilds) {
     for (const m of g.members) {
-      if (m.id !== 'me') nameMap.set(m.id, m.displayName);
+      if (m.id !== 'me') {
+        nameMap.set(m.id, m.displayName);
+        if (m.avatarUrl) avatarMap.set(m.id, m.avatarUrl);
+      }
     }
   }
 
@@ -435,12 +466,14 @@ export function hydrateMessages(
         scopeId: uiScopeKey,
         senderId: isMe ? 'me' : m.sender,
         senderName: isMe ? selfDisplayName : nameMap.get(m.sender) || `${m.sender.slice(0, 8)}…`,
+        senderAvatarUrl: isMe ? undefined : avatarMap.get(m.sender),
         body: rich.text,
         createdAt: formatUnixClock(m.created_at),
         edited: Boolean(m.edited_at),
         privacyLevel: fromWirePrivacy(m.privacy_level),
         receiptStatus,
         expiresAtMs: typeof m.expires_at === 'number' && m.expires_at > 0 ? m.expires_at * 1000 : undefined,
+        whisperTo: rich.whisperTo,
         replyTo: rich.replyTo,
         forwardedFrom: rich.forwardedFrom,
         voiceNote: rich.voiceNote,
