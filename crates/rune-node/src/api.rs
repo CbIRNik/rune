@@ -18,8 +18,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use rune_proto::{
-    AccountTombstone, BlobId, Envelope, EnvelopeDelete, GuildConfig, GuildId, Hash32, MessageId,
-    NodeAccessTicket, ProfileVaultBlob, PublicKeyBytes, RuneId, RuneLink, SignatureBytes,
+    AccountTombstone, BlobId, Envelope, EnvelopeDelete, GuildConfig, GuildId, Hash32, KnockRequest,
+    MessageId, NodeAccessTicket, ProfileVaultBlob, PublicKeyBytes, RuneId, RuneLink,
+    SignatureBytes, UserProfileCard,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast::error::RecvError};
@@ -70,11 +71,23 @@ pub fn build_router(service: NodeService) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/info", get(get_info))
+        .route("/v1/explore", get(explore_guilds))
         .route("/join/{kind}/{payload}", get(web_invite_page))
-        // Guild configs
+        // Signed User Profile Cards
+        .route("/v1/profiles", put(put_user_profile))
+        .route("/v1/profiles/{rune_id}", get(get_user_profile))
+        // Guild configs & Knock join applications
         .route(
             "/v1/guilds/{guild_id}/config",
             put(submit_guild_config).get(get_guild_config),
+        )
+        .route(
+            "/v1/guilds/{guild_id}/knock",
+            post(submit_knock_request).get(list_knock_requests),
+        )
+        .route(
+            "/v1/guilds/{guild_id}/knock/{applicant}",
+            axum::routing::delete(delete_knock_request),
         )
         // Blind envelopes & deletion
         .route(
@@ -276,6 +289,133 @@ async fn health() -> impl IntoResponse {
 
 async fn get_info(State(service): State<NodeService>) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(service.info().await?))
+}
+
+#[derive(Deserialize)]
+struct ExploreQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default = "default_explore_limit")]
+    limit: u32,
+}
+
+fn default_explore_limit() -> u32 {
+    50
+}
+
+async fn explore_guilds(
+    State(service): State<NodeService>,
+    Query(q): Query<ExploreQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = unix_now();
+    let requester = extract_optional_auth(&headers, "GET", "/v1/explore", &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .explore_guilds(
+            q.q.as_deref(),
+            q.tag.as_deref(),
+            q.limit,
+            requester.as_ref(),
+            ticket.as_ref(),
+            now,
+        )
+        .await
+    {
+        Ok(list) => Ok(Json(list)),
+        Err(e) => Err(map_service_err(&service, requester.as_ref(), e).await),
+    }
+}
+
+async fn put_user_profile(
+    State(service): State<NodeService>,
+    headers: HeaderMap,
+    Json(card): Json<UserProfileCard>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ticket = parse_access_ticket(&headers)?;
+    let owner = card.rune_id;
+    match service.put_user_profile(card, ticket.as_ref(), unix_now()).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&owner), e).await),
+    }
+}
+
+async fn get_user_profile(
+    State(service): State<NodeService>,
+    AxumPath(rune_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let target = parse_rune_id(&rune_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/profiles/{rune_hex}");
+    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .get_user_profile(&target, requester.as_ref(), ticket.as_ref(), now)
+        .await
+    {
+        Ok(card) => Ok(Json(card)),
+        Err(e) => Err(map_service_err(&service, requester.as_ref().or(Some(&target)), e).await),
+    }
+}
+
+async fn submit_knock_request(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<KnockRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    if req.guild_id != guild_id {
+        return Err(
+            NodeError::BadRequest("path guild_id does not match knock.guild_id".into()).into(),
+        );
+    }
+    let ticket = parse_access_ticket(&headers)?;
+    let applicant = req.applicant;
+    match service
+        .submit_knock_request(req, ticket.as_ref(), unix_now())
+        .await
+    {
+        Ok(()) => Ok(StatusCode::CREATED),
+        Err(e) => Err(map_service_err(&service, Some(&applicant), e).await),
+    }
+}
+
+async fn list_knock_requests(
+    State(service): State<NodeService>,
+    AxumPath(guild_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/knock");
+    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    match service.list_knock_requests(&requester, &guild_id).await {
+        Ok(list) => Ok(Json(list)),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn delete_knock_request(
+    State(service): State<NodeService>,
+    AxumPath((guild_hex, applicant_hex)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let guild_id = parse_guild_id(&guild_hex)?;
+    let applicant = parse_rune_id(&applicant_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/guilds/{guild_hex}/knock/{applicant_hex}");
+    let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
+    match service
+        .delete_knock_request(&requester, &guild_id, &applicant)
+        .await
+    {
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
 }
 
 /// Safe HTML invite landing page for `https://<node>/join/<kind>/<payload>` (strictly XSS-escaped + CSP).

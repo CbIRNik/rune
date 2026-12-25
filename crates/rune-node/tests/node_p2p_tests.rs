@@ -101,6 +101,8 @@ async fn iroh_quic_zero_n0_relay_direct_rpc_chunked_blobs_and_tombstone() {
             join_policy: JoinPolicy::Private,
             history_visibility: HistoryVisibility::Strict,
             max_file_size_bytes: 2 * 1024 * 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
             now: now_secs(),
         },
     )
@@ -131,6 +133,7 @@ async fn iroh_quic_zero_n0_relay_direct_rpc_chunked_blobs_and_tombstone() {
         kind: EnvelopeKind::MlsApplication,
         ciphertext: b"quic-mls-ciphertext".to_vec(),
         created_at: now_secs(),
+        expires_at: None,
     };
     let env_bytes = postcard::to_allocvec(&env).unwrap();
     let env_auth = QuicAuth::sign(&alice, "submit_envelope", &env_bytes, now_secs());

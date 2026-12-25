@@ -1,10 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::ProtoError,
-    ids::{DeviceId, GuildId, NodeEndpoint, NodeId, RuneId, SignatureBytes, X25519PublicKeyBytes},
+    ids::{
+        ChatId, DeviceId, GroupId, GuildId, NodeEndpoint, NodeId, RuneId, SignatureBytes,
+        X25519PublicKeyBytes,
+    },
+    message::ExternalBlobRef,
     privacy::PrivacyLevel,
 };
 
@@ -13,6 +17,7 @@ pub const DOMAIN_DEVICE_REVOKE: &[u8] = b"rune:v1:device-revoke:";
 pub const DOMAIN_ACCOUNT_TOMBSTONE: &[u8] = b"rune:v1:account-tombstone:";
 pub const DOMAIN_VAULT_BLOB: &[u8] = b"rune:v1:vault-blob:";
 pub const DOMAIN_NODE_ACCESS_TICKET: &[u8] = b"rune:v1:node-access-ticket:";
+pub const DOMAIN_USER_PROFILE: &[u8] = b"rune:v1:user-profile:";
 
 fn canonical_with_domain<T: Serialize>(domain: &[u8], value: &T) -> Result<Vec<u8>, ProtoError> {
     let payload = postcard::to_allocvec(value).map_err(|e| ProtoError::Serialization(e.to_string()))?;
@@ -185,9 +190,42 @@ pub struct FriendRecord {
     pub display_name: String,
     pub petname: Option<String>,
     pub routing_hints: Vec<NodeEndpoint>,
-    /// Shared agreed privacy level of the DM chat with this friend (identical on both sides).
+    /// Default/primary DM privacy level with this friend (individual sub-chats live in `SocialGraph.dm_chats`).
     pub chat_level: PrivacyLevel,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub sort_order: u32,
     pub added_at: i64,
+}
+
+/// Individual DM chat listed inside a friend's collapsible sub-list in the left sidebar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmChatRecord {
+    pub chat_id: ChatId,
+    pub peer: RuneId,
+    pub chat_level: PrivacyLevel,
+    pub title: Option<String>,
+    pub local_alias: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub sort_order: u32,
+    pub created_at: i64,
+}
+
+/// Group DM membership stored in the user's encrypted `SocialGraph`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMembershipRecord {
+    pub group_id: GroupId,
+    pub primary_node: Option<NodeEndpoint>,
+    pub chat_level: PrivacyLevel,
+    pub local_alias: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub sort_order: u32,
+    pub joined_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,7 +233,41 @@ pub struct GuildMembershipRecord {
     pub guild_id: GuildId,
     pub primary_node: NodeEndpoint,
     pub backup_nodes: Vec<NodeEndpoint>,
+    #[serde(default)]
+    pub local_alias: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub sort_order: u32,
     pub joined_at: i64,
+}
+
+/// Per-profile privacy, auto-lock, receipt, link-preview, and per-peer voice volume settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPrivacySettings {
+    /// Auto-lock the entire profile after N seconds of inactivity (`None` = disabled).
+    pub auto_lock_secs: Option<u64>,
+    /// Auto-lock the local `Secret` layer after N seconds of inactivity (`None` = disabled).
+    pub secret_auto_lock_secs: Option<u64>,
+    /// Whether to send `Read` receipts to peers (`Delivered` still works).
+    pub send_read_receipts: bool,
+    /// Whether sender fetches & attaches encrypted `LinkPreview`s (disabled by default for privacy).
+    pub auto_link_previews: bool,
+    /// Per-user local voice playback gain percentage (0..=200, default 100).
+    #[serde(default)]
+    pub peer_volumes: BTreeMap<RuneId, u16>,
+}
+
+impl Default for UserPrivacySettings {
+    fn default() -> Self {
+        Self {
+            auto_lock_secs: None,
+            secret_auto_lock_secs: Some(300),
+            send_read_receipts: true,
+            auto_link_previews: false,
+            peer_volumes: BTreeMap::new(),
+        }
+    }
 }
 
 /// User's encrypted social graph (synced to Vault nodes and `.rune-profile` backups).
@@ -203,10 +275,23 @@ pub struct GuildMembershipRecord {
 pub struct SocialGraph {
     pub version: u64,
     pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub avatar_ref: Option<ExternalBlobRef>,
     pub friends: BTreeMap<RuneId, FriendRecord>,
+    /// Multi-chat sub-lists keyed by `ChatId` (grouped under each friend `peer` in the UI).
+    #[serde(default)]
+    pub dm_chats: BTreeMap<ChatId, DmChatRecord>,
+    #[serde(default)]
+    pub groups: BTreeMap<GroupId, GroupMembershipRecord>,
     pub guilds: BTreeMap<GuildId, GuildMembershipRecord>,
+    #[serde(default)]
+    pub blocked_users: BTreeSet<RuneId>,
     pub known_nodes: Vec<NodeEndpoint>,
     pub vault_config: VaultConfig,
+    #[serde(default)]
+    pub privacy_settings: UserPrivacySettings,
     pub updated_at: i64,
 }
 
@@ -215,12 +300,65 @@ impl SocialGraph {
         Self {
             version: 1,
             display_name: display_name.into(),
+            bio: String::new(),
+            avatar_ref: None,
             friends: BTreeMap::new(),
+            dm_chats: BTreeMap::new(),
+            groups: BTreeMap::new(),
             guilds: BTreeMap::new(),
+            blocked_users: BTreeSet::new(),
             known_nodes: Vec::new(),
             vault_config: VaultConfig::default(),
+            privacy_settings: UserPrivacySettings::default(),
             updated_at: now,
         }
+    }
+}
+
+/// Versioned, self-signed public/peer profile card (`IdentityKey`-signed).
+///
+/// Propagated on P2P contact / guild sync and optionally published to a `rune-node` so friends
+/// see avatar/nickname updates and active `DeviceCertificate`s even while the user is offline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfileCard {
+    pub rune_id: RuneId,
+    pub version: u64,
+    pub display_name: String,
+    pub bio: String,
+    pub avatar_ref: Option<ExternalBlobRef>,
+    pub devices: Vec<DeviceCertificate>,
+    pub revoked_devices: Vec<DeviceRevocation>,
+    pub updated_at: i64,
+    pub signature: SignatureBytes,
+}
+
+#[derive(Serialize)]
+struct UserProfileCardSignable<'a> {
+    rune_id: RuneId,
+    version: u64,
+    display_name: &'a str,
+    bio: &'a str,
+    avatar_ref: &'a Option<ExternalBlobRef>,
+    devices: &'a [DeviceCertificate],
+    revoked_devices: &'a [DeviceRevocation],
+    updated_at: i64,
+}
+
+impl UserProfileCard {
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        canonical_with_domain(
+            DOMAIN_USER_PROFILE,
+            &UserProfileCardSignable {
+                rune_id: self.rune_id,
+                version: self.version,
+                display_name: &self.display_name,
+                bio: &self.bio,
+                avatar_ref: &self.avatar_ref,
+                devices: &self.devices,
+                revoked_devices: &self.revoked_devices,
+                updated_at: self.updated_at,
+            },
+        )
     }
 }
 

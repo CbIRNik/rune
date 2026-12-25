@@ -19,7 +19,7 @@ use rune_node::{
 };
 use rune_proto::{
     ClientCommand, DaemonEvent, HistoryVisibility, IPC_PROTOCOL_VERSION, JoinPolicy, NodeEndpoint,
-    PrivacyLevel,
+    PrivacyLevel, SidebarItemRef,
 };
 use tempfile::TempDir;
 use tokio::sync::Mutex;
@@ -492,58 +492,44 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
     .await;
     let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
 
-    // 4. Shared agreed DM chat privacy lifecycle over WebSocket IPC:
-    //    - Alice creates a `Secret` chat -> Bob receives `DmChatInviteReceived` and accepts ->
-    //      BOTH Alice & Bob synchronously receive `ChatPrivacyChanged { new_level: Secret }`!
-    //    - Locking Secret layer blocks proposing downgrade `Secret -> Shadow`.
-    //    - Unlocking Secret allows Alice to propose `Secret -> Shadow`, Bob accepts ->
-    //      BOTH synchronously transition to `Shadow`!
+    // 4. v1.1 1-Click DM Sub-chat Creation & Unilateral 1-Click Downgrade over WebSocket IPC:
+    //    - Alice creates a `Secret` sub-chat in 1 click -> BOTH Alice & Bob immediately get `DmChatCreated`!
+    //    - Locking Secret layer blocks downgrading `Secret -> Shadow`.
+    //    - Unlocking Secret allows Alice to unilaterally downgrade `Secret -> Shadow` in 1 click!
     //    - Raising `Shadow -> Secret` is REJECTED (`invalid_chat_privacy_transition`).
-    //    - Mutual downgrade `Shadow -> Common` updates BOTH sides to `Common`.
+    //    - Unilateral downgrade `Shadow -> Common` updates BOTH sides!
     send_cmd(
         &mut alice_ws,
         &ClientCommand::CreateDmChat {
             peer: bob_id,
             chat_level: PrivacyLevel::Secret,
+            title: Some("Secret Subchat".into()),
         },
     )
     .await;
-    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+    let secret_chat_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::DmChatCreated {
+            chat_id,
+            chat_level: PrivacyLevel::Secret,
+            ..
+        } => Some(chat_id),
+        _ => None,
+    })
+    .await;
 
     tokio::time::sleep(Duration::from_millis(80)).await;
     send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
-    let inv_level = recv_until(&mut bob_ws, |ev| match ev {
-        DaemonEvent::DmChatInviteReceived { peer, chat_level } if peer == alice_id => {
-            Some(chat_level)
-        }
-        _ => None,
-    })
-    .await;
-    assert_eq!(inv_level, PrivacyLevel::Secret);
-
-    send_cmd(
-        &mut bob_ws,
-        &ClientCommand::AcceptDmChat {
-            peer: alice_id,
+    let bob_chat_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::DmChatCreated {
+            chat_id,
+            peer,
             chat_level: PrivacyLevel::Secret,
-        },
-    )
-    .await;
-    let bob_agreed = recv_until(&mut bob_ws, |ev| match ev {
-        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
+            ..
+        } if peer == alice_id => Some(chat_id),
         _ => None,
     })
     .await;
-    assert_eq!(bob_agreed, PrivacyLevel::Secret);
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    send_cmd(&mut alice_ws, &ClientCommand::DrainP2pInbox).await;
-    let alice_agreed = recv_until(&mut alice_ws, |ev| match ev {
-        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
-        _ => None,
-    })
-    .await;
-    assert_eq!(alice_agreed, PrivacyLevel::Secret);
+    assert_eq!(bob_chat_id, secret_chat_id);
 
     // Locking Secret layer blocks downgrading out of Secret.
     send_cmd(&mut alice_ws, &ClientCommand::LockSecretLayer).await;
@@ -551,7 +537,8 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
 
     send_cmd(
         &mut alice_ws,
-        &ClientCommand::ProposeChatDowngrade {
+        &ClientCommand::DowngradeDmChat {
+            chat_id: secret_chat_id,
             peer: bob_id,
             new_level: PrivacyLevel::Shadow,
         },
@@ -573,58 +560,45 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
     .await;
     let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
 
-    // Mutual downgrade Secret -> Shadow.
+    // Unilateral 1-click downgrade Secret -> Shadow!
     send_cmd(
         &mut alice_ws,
-        &ClientCommand::ProposeChatDowngrade {
+        &ClientCommand::DowngradeDmChat {
+            chat_id: secret_chat_id,
             peer: bob_id,
             new_level: PrivacyLevel::Shadow,
         },
     )
     .await;
-    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
-    let (prop_from, prop_to) = recv_until(&mut bob_ws, |ev| match ev {
-        DaemonEvent::ChatDowngradeProposed {
-            peer,
-            from_level,
-            to_level,
-        } if peer == alice_id => Some((from_level, to_level)),
-        _ => None,
-    })
-    .await;
-    assert_eq!((prop_from, prop_to), (PrivacyLevel::Secret, PrivacyLevel::Shadow));
-
-    send_cmd(
-        &mut bob_ws,
-        &ClientCommand::AcceptChatDowngrade {
-            peer: alice_id,
-            new_level: PrivacyLevel::Shadow,
-        },
-    )
-    .await;
-    let bob_shadow = recv_until(&mut bob_ws, |ev| match ev {
-        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
-        _ => None,
-    })
-    .await;
-    assert_eq!(bob_shadow, PrivacyLevel::Shadow);
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    send_cmd(&mut alice_ws, &ClientCommand::DrainP2pInbox).await;
     let alice_shadow = recv_until(&mut alice_ws, |ev| match ev {
-        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
+        DaemonEvent::ChatPrivacyChanged {
+            chat_id: Some(cid),
+            new_level,
+            ..
+        } if cid == secret_chat_id => Some(new_level),
         _ => None,
     })
     .await;
     assert_eq!(alice_shadow, PrivacyLevel::Shadow);
 
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
+    let bob_shadow = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ChatPrivacyChanged {
+            chat_id: Some(cid),
+            new_level,
+            ..
+        } if cid == secret_chat_id => Some(new_level),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_shadow, PrivacyLevel::Shadow);
+
     // Raising Shadow -> Secret MUST be rejected!
     send_cmd(
         &mut alice_ws,
-        &ClientCommand::ProposeChatDowngrade {
+        &ClientCommand::DowngradeDmChat {
+            chat_id: secret_chat_id,
             peer: bob_id,
             new_level: PrivacyLevel::Secret,
         },
@@ -637,46 +611,70 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
     .await;
     assert_eq!(raise_err, "invalid_chat_privacy_transition");
 
-    // Mutual downgrade Shadow -> Common!
+    // Unilateral 1-click downgrade Shadow -> Common!
     send_cmd(
         &mut alice_ws,
-        &ClientCommand::ProposeChatDowngrade {
+        &ClientCommand::DowngradeDmChat {
+            chat_id: secret_chat_id,
             peer: bob_id,
             new_level: PrivacyLevel::Common,
         },
     )
     .await;
-    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    send_cmd(&mut bob_ws, &ClientCommand::DrainP2pInbox).await;
-    let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::ChatDowngradeProposed { .. }).then_some(())).await;
-
-    send_cmd(
-        &mut bob_ws,
-        &ClientCommand::AcceptChatDowngrade {
-            peer: alice_id,
-            new_level: PrivacyLevel::Common,
-        },
-    )
-    .await;
-    let _ = recv_until(&mut bob_ws, |ev| match ev {
-        DaemonEvent::ChatPrivacyChanged {
-            new_level: PrivacyLevel::Common,
-            ..
-        } => Some(()),
-        _ => None,
-    })
-    .await;
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    send_cmd(&mut alice_ws, &ClientCommand::DrainP2pInbox).await;
     let lowered_common = recv_until(&mut alice_ws, |ev| match ev {
-        DaemonEvent::ChatPrivacyChanged { new_level, .. } => Some(new_level),
+        DaemonEvent::ChatPrivacyChanged {
+            chat_id: Some(cid),
+            new_level,
+            ..
+        } if cid == secret_chat_id => Some(new_level),
         _ => None,
     })
     .await;
     assert_eq!(lowered_common, PrivacyLevel::Common);
+
+    // Pin & Rename the DM sub-chat locally + UpdateProfile + JoinVoice/LeaveVoice over IPC!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::PinItem {
+            item: SidebarItemRef::DmChat {
+                chat_id: secret_chat_id,
+            },
+            pinned: true,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::UpdateProfile {
+            display_name: "Alice IPC".into(),
+            bio: "Online".into(),
+            publish_to_nodes: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::ProfileUpdated { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::JoinVoice {
+            room_id: "ipc-voice-1".into(),
+            muted: false,
+            deafened: false,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::VoiceStateUpdated { .. }).then_some(())).await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::LeaveVoice {
+            room_id: "ipc-voice-1".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| matches!(ev, DaemonEvent::VoiceStateUpdated { .. }).then_some(())).await;
 
     // 5. Full E2EE Guild lifecycle over WebSocket IPC:
     //    KeyPackage -> CreateGuild -> InviteMember -> SyncMailbox -> JoinGuildWelcome -> Send/Edit/Delete!
@@ -694,6 +692,8 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
         &ClientCommand::CreateGuild {
             name: "IPC Guild".into(),
             primary_node: node_ep.clone(),
+            backup_nodes: vec![],
+            auto_failover: false,
             join_policy: JoinPolicy::Private,
             history_visibility: HistoryVisibility::Strict,
         },
@@ -758,6 +758,10 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
             channel_id: chan_id,
             body: "Привет через WebSocket IPC!".into(),
             reply_to: None,
+            mentions: vec![],
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
         },
     )
     .await;
@@ -814,15 +818,35 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
     .await;
     assert_eq!(edited_body, "Привет через WS IPC (edited)");
 
-    // 6. Direct P2P `Secret` & `SuperSecret` DM + `BurnForBoth` over WebSocket IPC!
+    // 6. Direct P2P `Secret` & `SuperSecret` DM + `BurnForBoth` + SearchMessages over WebSocket IPC!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SearchMessages {
+            query: "WS IPC".into(),
+            include_secret: false,
+            limit: 10,
+        },
+    )
+    .await;
+    let search_count = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::SearchResults { hits } => Some(hits.len()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(search_count, 1);
+
     send_cmd(
         &mut alice_ws,
         &ClientCommand::SendDirectMessage {
             peer: bob_id,
+            chat_id: None,
             privacy_level: PrivacyLevel::SuperSecret,
             body: "RAM-only IPC SuperSecret".into(),
             reply_to: None,
             large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
         },
     )
     .await;

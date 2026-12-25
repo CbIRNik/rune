@@ -1,8 +1,9 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use rune_proto::{
-    AccountTombstone, BlobId, Envelope, EnvelopeKind, GuildConfig, GuildId, Hash32,
-    HistorySegmentMeta, MessageId, ProfileVaultBlob, PublicKeyBytes, RuneId,
+    AccountTombstone, BlobId, Envelope, EnvelopeKind, ExploreGuildEntry, GuildConfig, GuildId,
+    Hash32, HistorySegmentMeta, JoinPolicy, KnockRequest, MessageId, ProfileVaultBlob,
+    PublicKeyBytes, RuneId, UserProfileCard,
 };
 use sqlx::{
     Row, SqlitePool,
@@ -63,6 +64,7 @@ impl NodeStorage {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
+            .pragma("secure_delete", "ON")
             .busy_timeout(Duration::from_secs(5));
 
         let pool = SqlitePoolOptions::new()
@@ -137,12 +139,17 @@ impl NodeStorage {
                 kind            INTEGER NOT NULL,
                 ciphertext      BLOB NOT NULL,
                 created_at      INTEGER NOT NULL,
+                expires_at      INTEGER,
                 is_tombstone    INTEGER NOT NULL DEFAULT 0,
                 deleted_by      BLOB,
                 deleted_at      INTEGER,
                 PRIMARY KEY (guild_id, seq),
                 UNIQUE (guild_id, msg_id)
             );
+            "#,
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_envelopes_expires
+                ON envelopes (expires_at) WHERE expires_at IS NOT NULL AND is_tombstone = 0;
             "#,
             r#"
             CREATE TABLE IF NOT EXISTS history_segments (
@@ -228,6 +235,23 @@ impl NodeStorage {
                 kind            TEXT NOT NULL,
                 raw_listing     BLOB NOT NULL,
                 expires_at      INTEGER NOT NULL
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                rune_id         BLOB PRIMARY KEY,
+                version         INTEGER NOT NULL,
+                raw_card        BLOB NOT NULL,
+                updated_at      INTEGER NOT NULL
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS knock_requests (
+                guild_id        BLOB NOT NULL,
+                applicant       BLOB NOT NULL,
+                raw_request     BLOB NOT NULL,
+                created_at      INTEGER NOT NULL,
+                PRIMARY KEY (guild_id, applicant)
             );
             "#,
         ];
@@ -363,9 +387,9 @@ impl NodeStorage {
             r#"
             INSERT INTO envelopes (
                 guild_id, seq, msg_id, prev_hash, envelope_hash, sender_pubkey,
-                mls_epoch, kind, ciphertext, created_at, is_tombstone
+                mls_epoch, kind, ciphertext, created_at, expires_at, is_tombstone
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
             "#,
         )
         .bind(env.guild_id.0.as_bytes().as_slice())
@@ -378,6 +402,7 @@ impl NodeStorage {
         .bind(envelope_kind_to_i64(env.kind))
         .bind(&env.ciphertext)
         .bind(env.created_at)
+        .bind(env.expires_at)
         .execute(&mut *tx)
         .await
         .map_err(map_unique_conflict)?;
@@ -396,7 +421,7 @@ impl NodeStorage {
         let clamped_limit = i64::from(limit.clamp(1, 500));
         let rows = sqlx::query(
             r#"
-            SELECT guild_id, seq, msg_id, prev_hash, sender_pubkey, mls_epoch, kind, ciphertext, created_at
+            SELECT guild_id, seq, msg_id, prev_hash, sender_pubkey, mls_epoch, kind, ciphertext, created_at, expires_at
             FROM envelopes
             WHERE guild_id = ?1 AND seq > ?2
             ORDER BY seq ASC
@@ -419,7 +444,7 @@ impl NodeStorage {
     ) -> Result<Option<Envelope>, NodeError> {
         let row = sqlx::query(
             r#"
-            SELECT guild_id, seq, msg_id, prev_hash, sender_pubkey, mls_epoch, kind, ciphertext, created_at
+            SELECT guild_id, seq, msg_id, prev_hash, sender_pubkey, mls_epoch, kind, ciphertext, created_at, expires_at
             FROM envelopes
             WHERE guild_id = ?1 AND msg_id = ?2
             "#,
@@ -430,6 +455,28 @@ impl NodeStorage {
         .await?;
 
         row.map(row_to_envelope).transpose()
+    }
+
+    /// Physically shreds ciphertexts of all expired TTL envelopes while preserving `envelope_hash`
+    /// so the guild's hash chain remains unbroken!
+    pub async fn purge_expired_envelopes(&self, now: i64) -> Result<u64, NodeError> {
+        let empty: &[u8] = &[];
+        let res = sqlx::query(
+            r#"
+            UPDATE envelopes
+            SET ciphertext = ?1,
+                kind = ?2,
+                is_tombstone = 1,
+                deleted_at = ?3
+            WHERE expires_at IS NOT NULL AND expires_at <= ?3 AND is_tombstone = 0
+            "#,
+        )
+        .bind(empty)
+        .bind(envelope_kind_to_i64(EnvelopeKind::Tombstone))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Physically wipes the envelope's ciphertext in SQLite and converts it to a `Tombstone` marker,
@@ -1170,8 +1217,223 @@ impl NodeStorage {
             .execute(&mut *tx)
             .await?;
 
+        sqlx::query("DELETE FROM user_profiles WHERE rune_id = ?1")
+            .bind(pk)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM knock_requests WHERE applicant = ?1")
+            .bind(pk)
+            .execute(&mut *tx)
+            .await?;
+
         tx.commit().await?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Signed User Profile Cards (`UserProfileCard`)
+    // -------------------------------------------------------------------------
+
+    pub async fn put_user_profile(&self, card: &UserProfileCard) -> Result<(), NodeError> {
+        let raw = postcard::to_allocvec(card)
+            .map_err(|e| NodeError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+        let ver_i64 = u64_to_i64(card.version, "user_profile.version")?;
+        let pk = card.rune_id.0.as_bytes().as_slice();
+
+        let mut tx = self.begin_immediate().await?;
+        Self::ensure_not_tombstoned_tx(&mut tx, &card.rune_id).await?;
+
+        let existing_ver: Option<i64> =
+            sqlx::query_scalar("SELECT version FROM user_profiles WHERE rune_id = ?1")
+                .bind(pk)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(prev) = existing_ver
+            && ver_i64 <= prev
+        {
+            return Err(NodeError::Conflict(format!(
+                "profile version {} must exceed current version {prev}",
+                card.version
+            )));
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO user_profiles (rune_id, version, raw_card, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(rune_id) DO UPDATE SET
+                version = excluded.version,
+                raw_card = excluded.raw_card,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(pk)
+        .bind(ver_i64)
+        .bind(&raw)
+        .bind(card.updated_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn get_user_profile(
+        &self,
+        rune_id: &RuneId,
+    ) -> Result<Option<UserProfileCard>, NodeError> {
+        let row: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT raw_card FROM user_profiles WHERE rune_id = ?1")
+                .bind(rune_id.0.as_bytes().as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        match row {
+            Some((raw,)) => Ok(Some(postcard::from_bytes(&raw).map_err(|e| {
+                NodeError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+            })?)),
+            None => Ok(None),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Knock Join Requests (`JoinPolicy::Knock`)
+    // -------------------------------------------------------------------------
+
+    pub async fn put_knock_request(&self, req: &KnockRequest) -> Result<(), NodeError> {
+        let raw = postcard::to_allocvec(req)
+            .map_err(|e| NodeError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+        let mut tx = self.begin_immediate().await?;
+        Self::ensure_not_tombstoned_tx(&mut tx, &req.applicant).await?;
+        sqlx::query(
+            r#"
+            INSERT INTO knock_requests (guild_id, applicant, raw_request, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(guild_id, applicant) DO UPDATE SET
+                raw_request = excluded.raw_request,
+                created_at = excluded.created_at
+            "#,
+        )
+        .bind(req.guild_id.0.as_bytes().as_slice())
+        .bind(req.applicant.0.as_bytes().as_slice())
+        .bind(&raw)
+        .bind(req.created_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_knock_requests(
+        &self,
+        guild_id: &GuildId,
+    ) -> Result<Vec<KnockRequest>, NodeError> {
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+            r#"
+            SELECT raw_request FROM knock_requests
+            WHERE guild_id = ?1
+            ORDER BY created_at ASC
+            LIMIT 200
+            "#,
+        )
+        .bind(guild_id.0.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (raw,) in rows {
+            out.push(postcard::from_bytes(&raw).map_err(|e| {
+                NodeError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+            })?);
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_knock_request(
+        &self,
+        guild_id: &GuildId,
+        applicant: &RuneId,
+    ) -> Result<bool, NodeError> {
+        let res = sqlx::query(
+            "DELETE FROM knock_requests WHERE guild_id = ?1 AND applicant = ?2",
+        )
+        .bind(guild_id.0.as_bytes().as_slice())
+        .bind(applicant.0.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Guild Discovery Catalog (`GET /v1/explore`)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_explore_guilds(
+        &self,
+        query: Option<&str>,
+        tag: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<ExploreGuildEntry>, NodeError> {
+        let max_items = limit.clamp(1, 100) as usize;
+        let q_lower = query
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let tag_lower = tag
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+            r#"
+            SELECT gc.raw_signed_blob
+            FROM guild_configs gc
+            INNER JOIN (
+                SELECT guild_id, MAX(version) AS max_ver
+                FROM guild_configs
+                GROUP BY guild_id
+            ) latest ON gc.guild_id = latest.guild_id AND gc.version = latest.max_ver
+            ORDER BY gc.updated_at DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::new();
+        for (raw,) in rows {
+            if out.len() >= max_items {
+                break;
+            }
+            let Ok(cfg) = postcard::from_bytes::<GuildConfig>(&raw) else {
+                continue;
+            };
+            if !matches!(cfg.join_policy, JoinPolicy::Public | JoinPolicy::Knock) {
+                continue;
+            }
+            let Some(meta) = cfg.public_meta else {
+                continue;
+            };
+            if let Some(ref t) = tag_lower
+                && !meta.tags.iter().any(|x| x.to_lowercase() == *t)
+            {
+                continue;
+            }
+            if let Some(ref q) = q_lower {
+                let in_name = meta.name.to_lowercase().contains(q);
+                let in_desc = meta.description.to_lowercase().contains(q);
+                let in_tags = meta.tags.iter().any(|x| x.to_lowercase().contains(q));
+                if !in_name && !in_desc && !in_tags {
+                    continue;
+                }
+            }
+            out.push(ExploreGuildEntry {
+                guild_id: cfg.guild_id,
+                primary_node: cfg.primary_node,
+                meta,
+                join_policy: cfg.join_policy,
+                member_count: cfg.member_roles.len().max(1) as u32,
+                updated_at: cfg.updated_at,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn get_account_tombstone(
@@ -1379,6 +1641,7 @@ fn row_to_envelope(row: sqlx::sqlite::SqliteRow) -> Result<Envelope, NodeError> 
         kind: i64_to_envelope_kind(row.try_get::<i64, _>("kind")?)?,
         ciphertext: row.try_get("ciphertext")?,
         created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
     })
 }
 

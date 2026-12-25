@@ -92,6 +92,17 @@ pub fn validate_chat_level_transition(
     Ok(())
 }
 
+/// Strictly forbids forwarding messages out of `Secret` or `SuperSecret` tiers to prevent leaks.
+pub fn validate_forward_allowed(source_level: PrivacyLevel) -> Result<(), ProtoError> {
+    if matches!(
+        source_level,
+        PrivacyLevel::Secret | PrivacyLevel::SuperSecret
+    ) {
+        return Err(ProtoError::ForwardNotAllowed(source_level));
+    }
+    Ok(())
+}
+
 /// Granular categories to wipe on wrong-password threshold or duress password trigger.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WipeTarget {

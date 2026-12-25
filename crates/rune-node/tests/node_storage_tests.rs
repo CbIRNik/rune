@@ -1,7 +1,9 @@
 use rune_core::{
     blob::encrypt_blob,
-    guild::{NewGuildParams, create_genesis_guild_config},
-    identity::{encrypt_vault_blob, sign_account_tombstone},
+    guild::{NewGuildParams, create_genesis_guild_config, sign_knock_request},
+    identity::{
+        encrypt_vault_blob, sign_account_tombstone, sign_device_certificate, sign_user_profile_card,
+    },
     keys::{DeviceKeyPair, MasterSeed, SeedWordCount},
 };
 use rune_node::{
@@ -121,6 +123,7 @@ async fn envelopes_hash_chain_survives_tombstone_and_concurrent_appends() {
             kind: EnvelopeKind::MlsApplication,
             ciphertext: b"ciphertext-1".to_vec(),
             created_at: 100,
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -155,6 +158,7 @@ async fn envelopes_hash_chain_survives_tombstone_and_concurrent_appends() {
             kind: EnvelopeKind::MlsApplication,
             ciphertext: b"ciphertext-2".to_vec(),
             created_at: 110,
+            expires_at: None,
         })
         .await
         .unwrap();
@@ -177,6 +181,7 @@ async fn envelopes_hash_chain_survives_tombstone_and_concurrent_appends() {
                 kind: EnvelopeKind::MlsApplication,
                 ciphertext: vec![i; 16],
                 created_at: 200 + i64::from(i),
+                expires_at: None,
             })
             .await
             .unwrap()
@@ -320,6 +325,8 @@ async fn vault_tombstone_mailbox_keypackages_and_vacuum_snapshot() {
             join_policy: JoinPolicy::Public,
             history_visibility: HistoryVisibility::Strict,
             max_file_size_bytes: 1024 * 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
             now: 1000,
         },
     )
@@ -409,4 +416,179 @@ async fn vault_tombstone_mailbox_keypackages_and_vacuum_snapshot() {
         storage.put_vault(&cfg, &v3, 2001).await,
         Err(NodeError::AccountDeleted)
     ));
+}
+
+#[tokio::test]
+async fn ttl_envelope_shredding_preserves_hash_chain_and_v11_storage_tables() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = NodeConfig::public_preset(tmp.path().to_path_buf(), None);
+    let storage = NodeStorage::open(&cfg.db_path(), &cfg.blobs_dir())
+        .await
+        .unwrap();
+
+    let (s_alice, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_bob, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let alice = s_alice.derive_identity_keypair().unwrap();
+    let bob = s_bob.derive_identity_keypair().unwrap();
+    let dev = DeviceKeyPair::generate();
+    let guild_id = GuildId(PublicKeyBytes([0x33; 32]));
+
+    // 1. Append TTL envelope expiring at t = 500 and a non-expiring envelope.
+    let e_ttl = storage
+        .append_envelope(Envelope {
+            guild_id,
+            seq: 0,
+            msg_id: MessageId::new(),
+            prev_hash: Hash32::ZERO,
+            sender_pubkey: alice.rune_id(),
+            mls_epoch: 1,
+            kind: EnvelopeKind::MlsApplication,
+            ciphertext: b"secret-ttl-ciphertext".to_vec(),
+            created_at: 400,
+            expires_at: Some(500),
+        })
+        .await
+        .unwrap();
+    let ttl_orig_hash = e_ttl.envelope_hash().unwrap();
+
+    // Before expiry: nothing shredded.
+    assert_eq!(storage.purge_expired_envelopes(499).await.unwrap(), 0);
+    // At expiry (500): physically shredded!
+    assert_eq!(storage.purge_expired_envelopes(500).await.unwrap(), 1);
+    let shredded = storage
+        .get_envelope_by_msg_id(&guild_id, &e_ttl.msg_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shredded.kind, EnvelopeKind::Tombstone);
+    assert!(shredded.ciphertext.is_empty());
+
+    // Subsequent envelope still links to original `ttl_orig_hash` (hash chain unbroken!).
+    let e_next = storage
+        .append_envelope(Envelope {
+            guild_id,
+            seq: 0,
+            msg_id: MessageId::new(),
+            prev_hash: Hash32::ZERO,
+            sender_pubkey: alice.rune_id(),
+            mls_epoch: 1,
+            kind: EnvelopeKind::MlsApplication,
+            ciphertext: b"next-msg".to_vec(),
+            created_at: 505,
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(e_next.prev_hash, ttl_orig_hash);
+
+    // 2. UserProfileCard monotonic versioning + rollback rejection.
+    let cert = sign_device_certificate(&alice, &dev, "Mac", 1000).unwrap();
+    let card_v2 = sign_user_profile_card(
+        &alice,
+        2,
+        "Alice v2",
+        "Rust hacker",
+        None,
+        vec![cert.clone()],
+        vec![],
+        1002,
+    )
+    .unwrap();
+    storage.put_user_profile(&card_v2).await.unwrap();
+    assert_eq!(
+        storage.get_user_profile(&alice.rune_id()).await.unwrap(),
+        Some(card_v2)
+    );
+
+    let card_v1 =
+        sign_user_profile_card(&alice, 1, "Old", "", None, vec![cert], vec![], 1001).unwrap();
+    assert!(matches!(
+        storage.put_user_profile(&card_v1).await,
+        Err(NodeError::Conflict(_))
+    ));
+
+    // 3. Explore directory only surfaces Public & Knock guilds, NEVER Private guilds.
+    let node_ep = NodeEndpoint {
+        node_id: NodeId(PublicKeyBytes([9; 32])),
+        relay_url: None,
+        api_url: None,
+        direct_addrs: vec![],
+    };
+    let (_, mut pub_g) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "Rust P2P Lounge".into(),
+            description: "Decentralized chat".into(),
+            primary_node: node_ep.clone(),
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Public,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 1024,
+            auto_failover: true,
+            failover_timeout_secs: 60,
+            now: 1000,
+        },
+    )
+    .unwrap();
+    if let Some(m) = pub_g.public_meta.as_mut() {
+        m.tags = vec!["rust".into(), "p2p".into()];
+    }
+    storage.put_guild_config(&pub_g).await.unwrap();
+
+    let (_, knock_g) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "Knock Club".into(),
+            description: "Apply to join".into(),
+            primary_node: node_ep.clone(),
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Knock,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
+            now: 1001,
+        },
+    )
+    .unwrap();
+    storage.put_guild_config(&knock_g).await.unwrap();
+
+    let (_, priv_g) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "Secret Private Guild".into(),
+            description: "Must not leak".into(),
+            primary_node: node_ep,
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Private,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
+            now: 1002,
+        },
+    )
+    .unwrap();
+    storage.put_guild_config(&priv_g).await.unwrap();
+
+    let all_explore = storage.list_explore_guilds(None, None, 50).await.unwrap();
+    assert_eq!(all_explore.len(), 2);
+    assert!(all_explore.iter().all(|e| e.guild_id != priv_g.guild_id));
+
+    let tag_filtered = storage.list_explore_guilds(None, Some("RUST"), 50).await.unwrap();
+    assert_eq!(tag_filtered.len(), 1);
+    assert_eq!(tag_filtered[0].guild_id, pub_g.guild_id);
+
+    // 4. KnockRequest storage + AccountTombstone purge of both profile & knock!
+    let knock = sign_knock_request(&bob, knock_g.guild_id, "Hi let me in", 1010).unwrap();
+    storage.put_knock_request(&knock).await.unwrap();
+    assert_eq!(storage.list_knock_requests(&knock_g.guild_id).await.unwrap().len(), 1);
+
+    let bob_card = sign_user_profile_card(&bob, 1, "Bob", "", None, vec![], vec![], 1010).unwrap();
+    storage.put_user_profile(&bob_card).await.unwrap();
+
+    let bob_ts = sign_account_tombstone(&bob, 1020).unwrap();
+    storage.record_account_tombstone(&bob_ts).await.unwrap();
+    assert!(storage.get_user_profile(&bob.rune_id()).await.unwrap().is_none());
+    assert!(storage.list_knock_requests(&knock_g.guild_id).await.unwrap().is_empty());
 }

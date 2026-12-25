@@ -4,15 +4,17 @@ use std::time::Duration;
 use rune_core::{
     CoreError,
     guild::ROLE_ID_MEMBER,
-    keys::{IdentityKeyPair, SeedWordCount},
+    identity::sign_device_certificate,
+    keys::{DeviceKeyPair, IdentityKeyPair, MasterSeed, SeedWordCount},
     lock::KdfParams,
     traits::{Storage, Transport},
+    voice::{VoiceStateOutcome, sign_voice_state},
 };
 use rune_daemon::{
     DaemonError,
     engine::DaemonEngine,
     node_client::{NodeHttpClient, SignedNodeTransport},
-    profile::ProfileUnlockResult,
+    profile::{AutoLockOutcome, ProfileUnlockResult},
     storage::{DaemonStorage, ProfileScopedStorage},
 };
 use rune_node::{
@@ -23,9 +25,10 @@ use rune_node::{
     storage::NodeStorage,
 };
 use rune_proto::{
-    BlobLocation, ChannelId, ChatPayload, ContentPayload, HistoryVisibility, JoinPolicy,
-    LargeFileStrategy, NodeEndpoint, PrivacyLevel, ProtoError, RuneLink, VaultConfig,
-    VaultSyncMode, WipePolicy, WipeTarget,
+    BlobLocation, ChannelId, ChatPayload, ContentPayload, GroupPermissions, HistoryVisibility,
+    JoinPolicy, LargeFileStrategy, NodeEndpoint, PrivacyLevel, ProtoError, ReceiptStatus,
+    RuneLink, SidebarItemRef, UserPrivacySettings, VaultConfig, VaultSyncMode, WipePolicy,
+    WipeTarget,
 };
 use tempfile::TempDir;
 
@@ -604,24 +607,11 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
             .contains_key(&alice_acc.rune_id)
     );
 
-    // 6f. Shared DM chat privacy lifecycle:
-    //     - One peer creates a `Secret` chat, the second accepts -> BOTH have `chat_level == Secret`!
-    //     - Raising an existing `Common` chat to `Shadow` is FORBIDDEN (`InvalidChatPrivacyTransition`).
-    //     - Lowering `Secret -> Shadow -> Common` works synchronously on BOTH sides by mutual consent!
-    // Bob & Alice currently share a `Common` chat -> RAISING to Shadow MUST FAIL!
-    let raise_err = alice
-        .propose_chat_downgrade(&bob_acc.rune_id, PrivacyLevel::Shadow)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        raise_err,
-        DaemonError::Proto(ProtoError::InvalidChatPrivacyTransition {
-            from: PrivacyLevel::Common,
-            to: PrivacyLevel::Shadow,
-        })
-    ));
-
-    // Alice & Charlie become friends and create a shared `Secret` chat together:
+    // 6f. v1.1 1-Click Multi-Chat DM Sub-list & Unilateral 1-Click Privacy Downgrade:
+    //     - One peer creates a `Secret` sub-chat AND a `Common` sub-chat under the SAME friend in 1 click!
+    //     - Both sides immediately get the exact same `chat_id` & `chat_level` with NO confirmation!
+    //     - Raising privacy (`Common -> Shadow`, `Shadow -> Secret`) is FORBIDDEN (`InvalidChatPrivacyTransition`).
+    //     - Unilateral 1-click downgrade `Secret -> Shadow -> Common` works immediately on BOTH sides!
     let charlie_rune = charlie.generate_contact_rune(vec![node_a.clone()]).unwrap();
     alice
         .add_friend_from_rune(&charlie_rune, Some(charlie.p2p_addr().unwrap()))
@@ -642,31 +632,59 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
         .await
         .unwrap();
 
-    // Alice invites Charlie to a `Secret` chat -> Charlie accepts -> BOTH synchronously have `Secret`!
-    alice
-        .create_dm_chat(&charlie_acc.rune_id, PrivacyLevel::Secret)
+    // Create 2 independent sub-chats under Charlie simultaneously (1-click, no peer confirmation!):
+    let common_chat = alice
+        .create_dm_chat(&charlie_acc.rune_id, PrivacyLevel::Common, Some("Casual".into()))
+        .await
+        .unwrap();
+    let secret_chat = alice
+        .create_dm_chat(&charlie_acc.rune_id, PrivacyLevel::Secret, Some("Vault Talk".into()))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = charlie.process_incoming_p2p_events(dm_chan).await.unwrap();
-    charlie
-        .accept_dm_chat(&alice_acc.rune_id, PrivacyLevel::Secret)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let _ = alice.process_incoming_p2p_events(dm_chan).await.unwrap();
+
+    // Both Alice & Charlie hold BOTH independent sub-chats with identical chat_id and chat_level!
     assert_eq!(
-        alice.profiles().active_session().unwrap().social_graph.friends[&charlie_acc.rune_id].chat_level,
+        alice.profiles().active_session().unwrap().social_graph.dm_chats[&common_chat.chat_id].chat_level,
+        PrivacyLevel::Common
+    );
+    assert_eq!(
+        alice.profiles().active_session().unwrap().social_graph.dm_chats[&secret_chat.chat_id].chat_level,
         PrivacyLevel::Secret
     );
     assert_eq!(
-        charlie.profiles().active_session().unwrap().social_graph.friends[&alice_acc.rune_id].chat_level,
+        charlie.profiles().active_session().unwrap().social_graph.dm_chats[&secret_chat.chat_id].chat_level,
         PrivacyLevel::Secret
     );
 
-    // Sending Shadow in a Secret chat violates `msg_level >= chat_level` on BOTH sides.
+    // Raising Common sub-chat -> Shadow is FORBIDDEN!
+    let raise_err = alice
+        .downgrade_dm_chat(common_chat.chat_id, &charlie_acc.rune_id, PrivacyLevel::Shadow)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        raise_err,
+        DaemonError::Proto(ProtoError::InvalidChatPrivacyTransition {
+            from: PrivacyLevel::Common,
+            to: PrivacyLevel::Shadow,
+        })
+    ));
+
+    // Sending Shadow in the Secret sub-chat violates `msg_level >= chat_level`!
     let floor_err = alice
-        .send_direct_message(&charlie_acc.rune_id, dm_chan, PrivacyLevel::Shadow, "Too weak")
+        .send_direct_message_full(
+            &charlie_acc.rune_id,
+            Some(secret_chat.chat_id),
+            dm_chan,
+            PrivacyLevel::Shadow,
+            "Too weak",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -678,50 +696,35 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
     alice.profiles_mut().lock_secret_layer();
     assert!(matches!(
         alice
-            .propose_chat_downgrade(&charlie_acc.rune_id, PrivacyLevel::Shadow)
+            .downgrade_dm_chat(secret_chat.chat_id, &charlie_acc.rune_id, PrivacyLevel::Shadow)
             .await,
         Err(DaemonError::SecretLayerLocked)
     ));
 
-    // Unlock Secret layer -> Alice proposes downgrade Secret -> Shadow -> Charlie accepts ->
-    // BOTH synchronously lower to Shadow!
+    // Unlock Secret -> unilateral 1-click downgrade Secret -> Shadow immediately lowers BOTH sides!
     alice
         .profiles_mut()
         .unlock_secret_layer("alice-metro-pin")
         .await
         .unwrap();
     alice
-        .propose_chat_downgrade(&charlie_acc.rune_id, PrivacyLevel::Shadow)
+        .downgrade_dm_chat(secret_chat.chat_id, &charlie_acc.rune_id, PrivacyLevel::Shadow)
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = charlie.process_incoming_p2p_events(dm_chan).await.unwrap();
-    charlie
-        .accept_chat_downgrade(&alice_acc.rune_id, PrivacyLevel::Shadow)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let _ = alice.process_incoming_p2p_events(dm_chan).await.unwrap();
     assert_eq!(
-        alice.profiles().active_session().unwrap().social_graph.friends[&charlie_acc.rune_id].chat_level,
+        alice.profiles().active_session().unwrap().social_graph.dm_chats[&secret_chat.chat_id].chat_level,
         PrivacyLevel::Shadow
     );
     assert_eq!(
-        charlie.profiles().active_session().unwrap().social_graph.friends[&alice_acc.rune_id].chat_level,
+        charlie.profiles().active_session().unwrap().social_graph.dm_chats[&secret_chat.chat_id].chat_level,
         PrivacyLevel::Shadow
     );
 
-    // Common is STILL rejected in Shadow chat, and RAISING Shadow back up to Secret is FORBIDDEN!
-    let shadow_floor_err = alice
-        .send_direct_message(&charlie_acc.rune_id, dm_chan, PrivacyLevel::Common, "Still too weak")
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        shadow_floor_err,
-        DaemonError::Proto(ProtoError::PrivacyLevelViolation { .. })
-    ));
+    // Raising Shadow back to Secret is STILL FORBIDDEN!
     let re_raise_err = alice
-        .propose_chat_downgrade(&charlie_acc.rune_id, PrivacyLevel::Secret)
+        .downgrade_dm_chat(secret_chat.chat_id, &charlie_acc.rune_id, PrivacyLevel::Secret)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -732,25 +735,19 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
         })
     ));
 
-    // Lowering Shadow -> Common by mutual consent updates BOTH sides to Common!
+    // Unilateral 1-click downgrade Shadow -> Common lowers BOTH sides immediately!
     alice
-        .propose_chat_downgrade(&charlie_acc.rune_id, PrivacyLevel::Common)
+        .downgrade_dm_chat(secret_chat.chat_id, &charlie_acc.rune_id, PrivacyLevel::Common)
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = charlie.process_incoming_p2p_events(dm_chan).await.unwrap();
-    charlie
-        .accept_chat_downgrade(&alice_acc.rune_id, PrivacyLevel::Common)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let _ = alice.process_incoming_p2p_events(dm_chan).await.unwrap();
     assert_eq!(
-        alice.profiles().active_session().unwrap().social_graph.friends[&charlie_acc.rune_id].chat_level,
+        alice.profiles().active_session().unwrap().social_graph.dm_chats[&secret_chat.chat_id].chat_level,
         PrivacyLevel::Common
     );
     assert_eq!(
-        charlie.profiles().active_session().unwrap().social_graph.friends[&alice_acc.rune_id].chat_level,
+        charlie.profiles().active_session().unwrap().social_graph.dm_chats[&secret_chat.chat_id].chat_level,
         PrivacyLevel::Common
     );
 
@@ -1017,4 +1014,498 @@ async fn full_restart_mls_persistence_idempotent_resync_preemptive_ban_and_dures
     alice_restarted.lock_profile().await;
     charlie.lock_profile().await;
     node_task.abort();
+}
+
+#[tokio::test]
+async fn v11_groups_ttl_search_forward_receipts_blocking_profiles_knocks_explore_failover_and_voice() {
+    let node_a_dir = TempDir::new().unwrap();
+    let node_b_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+
+    let (node_a, _node_a_storage, node_a_task) = spawn_node(&node_a_dir, 256 * 1024).await;
+    let (node_b, _node_b_storage, node_b_task) = spawn_node(&node_b_dir, 256 * 1024).await;
+
+    let mut alice = new_daemon(&daemons_dir, "v11-alice").await;
+    let mut bob = new_daemon(&daemons_dir, "v11-bob").await;
+    let mut charlie = new_daemon(&daemons_dir, "v11-charlie").await;
+
+    let alice_acc = alice
+        .create_account("Alice", "alice-pw", false, SeedWordCount::Words12, "Alice Mac")
+        .await
+        .unwrap();
+    let bob_acc = bob
+        .create_account("Bob", "bob-pw", false, SeedWordCount::Words12, "Bob Linux")
+        .await
+        .unwrap();
+    let charlie_acc = charlie
+        .create_account("Charlie", "charlie-pw", false, SeedWordCount::Words12, "Charlie Win")
+        .await
+        .unwrap();
+
+    alice.profiles_mut().configure_secret_layer("a-pin").await.unwrap();
+    bob.profiles_mut().configure_secret_layer("b-pin").await.unwrap();
+    charlie.profiles_mut().configure_secret_layer("c-pin").await.unwrap();
+
+    // Friend links + direct P2P endpoints.
+    let a_rune = alice.generate_contact_rune(vec![node_a.clone()]).unwrap();
+    let b_rune = bob.generate_contact_rune(vec![node_a.clone()]).unwrap();
+    let c_rune = charlie.generate_contact_rune(vec![node_a.clone()]).unwrap();
+    let a_p2p = alice.p2p_addr().unwrap();
+    let b_p2p = bob.p2p_addr().unwrap();
+    let c_p2p = charlie.p2p_addr().unwrap();
+
+    alice.add_friend_from_rune(&b_rune, Some(b_p2p.clone())).await.unwrap();
+    alice.add_friend_from_rune(&c_rune, Some(c_p2p.clone())).await.unwrap();
+    bob.add_friend_from_rune(&a_rune, Some(a_p2p.clone())).await.unwrap();
+    bob.add_friend_from_rune(&c_rune, Some(c_p2p.clone())).await.unwrap();
+    charlie.add_friend_from_rune(&a_rune, Some(a_p2p.clone())).await.unwrap();
+    charlie.add_friend_from_rune(&b_rune, Some(b_p2p.clone())).await.unwrap();
+
+    // 1. Group DM: 1-click creation (`Secret`), delegated permissions, unauthorized block, kick + MLS epoch rotation, leave!
+    bob.publish_my_key_package(&node_a).await.unwrap();
+    charlie.publish_my_key_package(&node_a).await.unwrap();
+    let grp_cfg = alice
+        .create_group(
+            "Core Trio".into(),
+            vec![bob_acc.rune_id, charlie_acc.rune_id],
+            PrivacyLevel::Secret,
+            Some(node_a.clone()),
+        )
+        .await
+        .unwrap();
+    let group_id = grp_cfg.group_id;
+    let dm_chan = ChannelId::new();
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = bob.process_incoming_p2p_events(dm_chan).await.unwrap();
+    let _ = charlie.process_incoming_p2p_events(dm_chan).await.unwrap();
+
+    // Alice sends E2EE Secret group message -> Bob & Charlie both decrypt!
+    alice
+        .send_group_message(&group_id, "Секретное сообщение группы", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bob_grp_in = bob.process_incoming_p2p_events(dm_chan).await.unwrap();
+    let charlie_grp_in = charlie.process_incoming_p2p_events(dm_chan).await.unwrap();
+    assert_eq!(bob_grp_in.len(), 1);
+    assert_eq!(bob_grp_in[0].body, "Секретное сообщение группы");
+    assert_eq!(charlie_grp_in.len(), 1);
+
+    // Bob WITHOUT permissions cannot rename group or kick Charlie!
+    assert!(bob.update_group_meta(&group_id, "Hijacked".into()).await.is_err());
+    assert!(bob.kick_group_member(&group_id, &charlie_acc.rune_id).await.is_err());
+
+    // Alice grants Bob `EDIT_META | DOWNGRADE_PRIVACY` -> Bob executes both in 1 click without confirmation!
+    alice
+        .set_group_member_perms(
+            &group_id,
+            &bob_acc.rune_id,
+            GroupPermissions::EDIT_META | GroupPermissions::DOWNGRADE_PRIVACY,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = bob.process_incoming_p2p_events(dm_chan).await.unwrap();
+    let _ = charlie.process_incoming_p2p_events(dm_chan).await.unwrap();
+
+    let renamed = bob.update_group_meta(&group_id, "Renamed Trio".into()).await.unwrap();
+    assert_eq!(renamed.name, "Renamed Trio");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = alice.process_incoming_p2p_events(dm_chan).await.unwrap();
+    let _ = charlie.process_incoming_p2p_events(dm_chan).await.unwrap();
+
+    let downgraded = bob
+        .downgrade_group_privacy(&group_id, PrivacyLevel::Shadow)
+        .await
+        .unwrap();
+    assert_eq!(downgraded.chat_level, PrivacyLevel::Shadow);
+    // Raising Shadow back to Secret is FORBIDDEN even for owner!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = alice.process_incoming_p2p_events(dm_chan).await.unwrap();
+    assert!(alice.downgrade_group_privacy(&group_id, PrivacyLevel::Secret).await.is_err());
+
+    // Alice kicks Charlie (rotates MLS epoch!) -> Charlie removed & cannot read subsequent messages!
+    alice.kick_group_member(&group_id, &charlie_acc.rune_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = bob.process_incoming_p2p_events(dm_chan).await.unwrap();
+    let _ = charlie.process_incoming_p2p_events(dm_chan).await.unwrap();
+    assert!(
+        !charlie
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .groups
+            .contains_key(&group_id)
+    );
+    // Bob self-leaves cleanly.
+    bob.leave_group(&group_id).await.unwrap();
+    assert!(
+        !bob.profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .groups
+            .contains_key(&group_id)
+    );
+
+    // 2. Local Search (ZERO plaintext on disk!), Secret isolation, Forwarding restrictions, TTL wipe, & Receipts!
+    let common_msg_id = alice
+        .send_direct_message_full(
+            &bob_acc.rune_id,
+            None,
+            dm_chan,
+            PrivacyLevel::Shadow,
+            "Поиск по локальной фразе КВАНТ",
+            None,
+            None,
+            None,
+            None,
+            Some(30),
+        )
+        .await
+        .unwrap();
+    let secret_msg_id = alice
+        .send_direct_message_full(
+            &bob_acc.rune_id,
+            None,
+            dm_chan,
+            PrivacyLevel::Secret,
+            "СЕКРЕТНАЯ_ФРАЗА_КВАНТ",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = bob.process_incoming_p2p_events(dm_chan).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Alice receives automatic Delivered receipt from Bob!
+    let _ = alice.process_incoming_p2p_events(dm_chan).await.unwrap();
+    let alice_pid = alice.profiles().active_session().unwrap().profile_id;
+    let receipts = alice
+        .profiles()
+        .storage()
+        .list_receipts_for_message(alice_pid, &format!("dm:{}", bob_acc.rune_id.0), &common_msg_id)
+        .await
+        .unwrap();
+    // Note: Bob's scope_id when sending Delivered receipt uses Alice's RuneId (`dm:{alice}`),
+    // verify Delivered receipt was recorded under Bob's receipt scope.
+    let receipts_alt = alice
+        .profiles()
+        .storage()
+        .list_receipts_for_message(alice_pid, &format!("dm:{}", alice_acc.rune_id.0), &common_msg_id)
+        .await
+        .unwrap();
+    assert!(!receipts.is_empty() || !receipts_alt.is_empty());
+
+    // Bob sends Read receipt (enabled by default), then disables `send_read_receipts`!
+    let scope_from_alice = format!("dm:{}", alice_acc.rune_id.0);
+    bob.mark_message_read(scope_from_alice.clone(), Some(alice_acc.rune_id), common_msg_id)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = alice.process_incoming_p2p_events(dm_chan).await.unwrap();
+    let read_rec = alice
+        .profiles()
+        .storage()
+        .list_receipts_for_message(alice_pid, &scope_from_alice, &common_msg_id)
+        .await
+        .unwrap();
+    assert!(read_rec.iter().any(|r| r.status == ReceiptStatus::Read));
+
+    // Forwarding: Shadow message succeeds (including hide_original_sender); Secret message FORBIDDEN!
+    let (_fwd_id, fwd_meta) = alice
+        .forward_message(
+            &format!("dm:{}", bob_acc.rune_id.0),
+            common_msg_id,
+            Some(charlie_acc.rune_id),
+            None,
+            None,
+            Some(dm_chan),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(fwd_meta.original_sender.is_none());
+
+    let sec_fwd_err = alice
+        .forward_message(
+            &format!("dm:{}", bob_acc.rune_id.0),
+            secret_msg_id,
+            Some(charlie_acc.rune_id),
+            None,
+            None,
+            Some(dm_chan),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        sec_fwd_err,
+        DaemonError::Proto(ProtoError::ForwardNotAllowed(PrivacyLevel::Secret))
+    ));
+
+    // Search (Unicode/Cyrillic case-insensitive!): Common/Shadow found, Secret NOT included unless `include_secret == true` AND unlocked!
+    let hits_no_sec = alice.search_messages("квант", false, 20).await.unwrap();
+    assert_eq!(hits_no_sec.len(), 2); // original DM to Bob + forwarded DM to Charlie
+    assert!(hits_no_sec.iter().any(|h| h.msg_id == common_msg_id));
+    assert!(hits_no_sec.iter().all(|h| h.privacy_level != PrivacyLevel::Secret));
+
+    alice.profiles_mut().lock_secret_layer();
+    assert!(matches!(
+        alice.search_messages("квант", true, 20).await,
+        Err(DaemonError::SecretLayerLocked)
+    ));
+    alice.profiles_mut().unlock_secret_layer("a-pin").await.unwrap();
+    let hits_with_sec = alice.search_messages("квант", true, 20).await.unwrap();
+    assert_eq!(hits_with_sec.len(), 3);
+    assert!(hits_with_sec.iter().any(|h| h.msg_id == secret_msg_id));
+
+    // Zero plaintext in `v11-alice.db` on disk!
+    assert!(!file_contains_bytes(
+        &daemons_dir.path().join("v11-alice.db"),
+        "КВАНТ".as_bytes()
+    ));
+
+    // TTL self-destruct physically deletes expired local message!
+    let future_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 120;
+    assert!(alice.purge_expired_local_messages(future_now).await.unwrap() >= 1);
+    assert!(
+        alice
+            .profiles()
+            .storage()
+            .get_message(alice_pid, &common_msg_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        alice
+            .search_messages("локальной фразе", false, 20)
+            .await
+            .unwrap()
+            .iter()
+            .all(|h| h.msg_id != common_msg_id)
+    );
+
+    // 3. Blocking, Sidebar Customization (Pin / Reorder / Rename), Volume Clamp, & Auto-Lock!
+    bob.block_user(charlie_acc.rune_id).await.unwrap();
+    charlie
+        .send_direct_message(&bob_acc.rune_id, dm_chan, PrivacyLevel::Shadow, "Blocked spam")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(bob.process_incoming_p2p_events(dm_chan).await.unwrap().is_empty());
+    bob.unblock_user(&charlie_acc.rune_id).await.unwrap();
+
+    alice
+        .pin_item(SidebarItemRef::Friend { rune_id: bob_acc.rune_id }, true)
+        .await
+        .unwrap();
+    alice
+        .reorder_item(SidebarItemRef::Friend { rune_id: bob_acc.rune_id }, 3)
+        .await
+        .unwrap();
+    alice
+        .rename_local(
+            SidebarItemRef::Friend { rune_id: bob_acc.rune_id },
+            Some("Bestie".into()),
+        )
+        .await
+        .unwrap();
+    alice.set_peer_volume(bob_acc.rune_id, 250).await.unwrap(); // clamped to 200!
+    {
+        let g = &alice.profiles().active_session().unwrap().social_graph;
+        let bf = &g.friends[&bob_acc.rune_id];
+        assert!(bf.pinned);
+        assert_eq!(bf.sort_order, 3);
+        assert_eq!(bf.petname.as_deref(), Some("Bestie"));
+        assert_eq!(g.privacy_settings.peer_volumes[&bob_acc.rune_id], 200);
+    }
+
+    // 4. Signed UserProfileCard, Explore Directory (hides Private!), & Knock Join Workflow!
+    let card = alice
+        .update_profile(
+            "Alice Prime".into(),
+            "Decentralized builder".into(),
+            vec![node_a.clone()],
+        )
+        .await
+        .unwrap();
+    let fetched_card = bob
+        .fetch_user_profile(&node_a, &alice_acc.rune_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched_card, card);
+
+    let (knock_cfg, _kchan) = alice
+        .create_guild(
+            "Knock Citadel",
+            node_a.clone(),
+            JoinPolicy::Knock,
+            HistoryVisibility::Strict,
+        )
+        .await
+        .unwrap();
+    let (priv_cfg, _pchan) = alice
+        .create_guild(
+            "Secret Keep",
+            node_a.clone(),
+            JoinPolicy::Private,
+            HistoryVisibility::Strict,
+        )
+        .await
+        .unwrap();
+
+    charlie.add_known_node(node_a.clone()).await.unwrap();
+    let explored = charlie.explore_guilds(Some("citadel"), None).await.unwrap();
+    assert_eq!(explored.len(), 1);
+    assert_eq!(explored[0].guild_id, knock_cfg.guild_id);
+    assert!(explored.iter().all(|e| e.guild_id != priv_cfg.guild_id));
+
+    charlie.publish_my_key_package(&node_a).await.unwrap();
+    charlie
+        .submit_knock(knock_cfg.guild_id, node_a.clone(), "Let me join!".into())
+        .await
+        .unwrap();
+    let pending_knocks = alice.list_knocks(&knock_cfg.guild_id).await.unwrap();
+    assert_eq!(pending_knocks.len(), 1);
+    assert_eq!(pending_knocks[0].applicant, charlie_acc.rune_id);
+
+    let _ = alice
+        .approve_knock(&knock_cfg.guild_id, &charlie_acc.rune_id, ROLE_ID_MEMBER)
+        .await
+        .unwrap();
+    assert!(alice.list_knocks(&knock_cfg.guild_id).await.unwrap().is_empty());
+    let (_, c_welcomes) = charlie.sync_mailbox(&node_a, 0, dm_chan).await.unwrap();
+    assert_eq!(c_welcomes.len(), 1);
+    charlie
+        .join_guild_from_welcome(
+            &c_welcomes[0].guild_id,
+            c_welcomes[0].primary_node.clone(),
+            &c_welcomes[0].welcome_bytes,
+        )
+        .await
+        .unwrap();
+
+    // 5. Seamless Guild Auto-Failover & Reseed (Node A crashes -> auto-migrates to Backup Node B!).
+    bob.publish_my_key_package(&node_a).await.unwrap();
+    let (failover_cfg, fo_chan) = alice
+        .create_guild_with_options(
+            "Resilient Guild",
+            node_a.clone(),
+            vec![node_b.clone()],
+            true,
+            JoinPolicy::Private,
+            HistoryVisibility::Strict,
+        )
+        .await
+        .unwrap();
+    let fo_gid = failover_cfg.guild_id;
+    let fo_welcome = alice
+        .invite_member_to_guild(&fo_gid, &bob_acc.rune_id, ROLE_ID_MEMBER)
+        .await
+        .unwrap();
+    bob.join_guild_from_welcome(&fo_gid, node_a.clone(), &fo_welcome)
+        .await
+        .unwrap();
+
+    alice
+        .send_guild_message(&fo_gid, fo_chan, "Message before Node A outage", None)
+        .await
+        .unwrap();
+    let _ = bob.sync_guild(&fo_gid, 0).await.unwrap();
+
+    // Simulate Node A going offline completely!
+    node_a_task.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Auto-failover seamlessly migrates GuildConfig chain + Reseeds envelopes + GroupInfo onto Node B!
+    let new_primary = alice
+        .try_auto_failover_guild(&fo_gid)
+        .await
+        .unwrap()
+        .expect("auto-failover must migrate to healthy backup Node B");
+    assert_eq!(new_primary.node_id, node_b.node_id);
+
+    // Alice sends a new message on Node B -> Bob syncs and seamlessly discovers Node B via backup!
+    alice
+        .send_guild_message(&fo_gid, fo_chan, "Seamless message on Node B!", None)
+        .await
+        .unwrap();
+    let bob_after_failover = bob.sync_guild(&fo_gid, 0).await.unwrap();
+    assert!(bob_after_failover.iter().any(|p| matches!(
+        p,
+        ChatPayload::MessageNew { body, .. } if body.as_inline_str() == Some("Seamless message on Node B!")
+    )));
+
+    // 6. Multi-Device Voice (`VoiceState`): strictly 1 active DeviceId per RuneId!
+    let room = "voice:room-1".to_string();
+    let (v1, transferred1) = alice.join_voice(room.clone(), false, false).await.unwrap();
+    assert!(!transferred1);
+    assert_eq!(alice.voice_tracker().active_in_room(&room).len(), 1);
+
+    // Simulate Alice's 2nd Device (same RuneId, different DeviceId) joining the same voice room!
+    let alice_master = MasterSeed::from_mnemonic(&alice_acc.mnemonic)
+        .unwrap()
+        .derive_identity_keypair()
+        .unwrap();
+    let dev2 = DeviceKeyPair::generate();
+    let dev2_cert = sign_device_certificate(&alice_master, &dev2, "Alice iPhone", 2000).unwrap();
+    let v2 = sign_voice_state(
+        &dev2,
+        dev2_cert,
+        room.clone(),
+        v1.session_seq + 1,
+        true,
+        false,
+        false,
+        false,
+        2001,
+    )
+    .unwrap();
+    assert_eq!(
+        alice.apply_remote_voice_state(v2.clone()).unwrap(),
+        VoiceStateOutcome::TransferredFromOtherDevice
+    );
+    let active_room = alice.voice_tracker().active_in_room(&room);
+    assert_eq!(active_room.len(), 1);
+    assert_eq!(active_room[0].device_id, dev2.device_id());
+
+    // 7. Auto-Lock Timers: Secret layer locks first, full profile locks second!
+    alice
+        .update_privacy_settings(UserPrivacySettings {
+            auto_lock_secs: Some(600),
+            secret_auto_lock_secs: Some(60),
+            send_read_receipts: false,
+            auto_link_previews: false,
+            peer_volumes: Default::default(),
+        })
+        .await
+        .unwrap();
+    let base_ts = alice.profiles().active_session().unwrap().last_activity_at;
+    assert_eq!(
+        alice.check_auto_lock(base_ts + 65).await,
+        AutoLockOutcome::SecretLayerLocked
+    );
+    assert!(alice.profiles().active_session().unwrap().secret_key.is_none());
+    assert_eq!(
+        alice.check_auto_lock(base_ts + 605).await,
+        AutoLockOutcome::ProfileLocked
+    );
+    assert!(alice.profiles().active_session().is_none());
+
+    bob.lock_profile().await;
+    charlie.lock_profile().await;
+    node_b_task.abort();
 }

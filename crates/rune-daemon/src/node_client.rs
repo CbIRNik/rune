@@ -5,8 +5,9 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, StatusCode, header::HeaderMap, redirect};
 use rune_core::{CoreError, keys::IdentityKeyPair, traits::Transport};
 use rune_proto::{
-    AccountTombstone, BlobId, Envelope, EnvelopeDelete, GuildConfig, GuildId, Hash32, MessageId,
-    NodeAccessTicket, NodeEndpoint, ProfileVaultBlob, PublicKeyBytes, RuneId,
+    AccountTombstone, BlobId, Envelope, EnvelopeDelete, ExploreGuildEntry, GuildConfig, GuildId,
+    Hash32, KnockRequest, MessageId, NodeAccessTicket, NodeEndpoint, ProfileVaultBlob,
+    PublicKeyBytes, RuneId, UserProfileCard,
 };
 use serde::{Deserialize, Serialize};
 
@@ -586,6 +587,158 @@ impl NodeHttpClient {
             .map_err(|e| DaemonError::Network(e.to_string()))?;
         let _ = Self::check_status(resp).await?;
         Ok(())
+    }
+
+    pub async fn put_user_profile(
+        &self,
+        node: &NodeEndpoint,
+        card: &UserProfileCard,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let mut req = self.http.put(format!("{base}/v1/profiles")).json(card);
+        if let Some(t) = ticket {
+            let raw = postcard::to_allocvec(t)
+                .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+            req = req.header(HEADER_ACCESS_TICKET, URL_SAFE_NO_PAD.encode(raw));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn get_user_profile(
+        &self,
+        node: &NodeEndpoint,
+        target: &RuneId,
+        identity: Option<&IdentityKeyPair>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<Option<UserProfileCard>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/profiles/{}", target.to_hex());
+        let mut req = self.http.get(format!("{base}{path}"));
+        if let Some(id) = identity {
+            req = req.headers(Self::signed_headers(id, "GET", &path, &[], ticket)?);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = Self::check_status(resp).await?;
+        let card: UserProfileCard = resp
+            .json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        Ok(Some(card))
+    }
+
+    pub async fn submit_knock_request(
+        &self,
+        node: &NodeEndpoint,
+        knock: &KnockRequest,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/knock", knock.guild_id.0.to_hex());
+        let mut req = self.http.post(format!("{base}{path}")).json(knock);
+        if let Some(t) = ticket {
+            let raw = postcard::to_allocvec(t)
+                .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+            req = req.header(HEADER_ACCESS_TICKET, URL_SAFE_NO_PAD.encode(raw));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn list_knock_requests(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        guild_id: &GuildId,
+    ) -> Result<Vec<KnockRequest>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/guilds/{}/knock", guild_id.0.to_hex());
+        let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        let resp = self
+            .http
+            .get(format!("{base}{path}"))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn delete_knock_request(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        guild_id: &GuildId,
+        applicant: &RuneId,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!(
+            "/v1/guilds/{}/knock/{}",
+            guild_id.0.to_hex(),
+            applicant.to_hex()
+        );
+        let headers = Self::signed_headers(identity, "DELETE", &path, &[], None)?;
+        let resp = self
+            .http
+            .delete(format!("{base}{path}"))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn explore_guilds(
+        &self,
+        node: &NodeEndpoint,
+        query: Option<&str>,
+        tag: Option<&str>,
+        limit: u32,
+        identity: Option<&IdentityKeyPair>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<Vec<ExploreGuildEntry>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = "/v1/explore";
+        let mut req = self
+            .http
+            .get(format!("{base}{path}"))
+            .query(&[("limit", limit.to_string())]);
+        if let Some(q) = query {
+            req = req.query(&[("q", q)]);
+        }
+        if let Some(t) = tag {
+            req = req.query(&[("tag", t)]);
+        }
+        if let Some(id) = identity {
+            req = req.headers(Self::signed_headers(id, "GET", path, &[], ticket)?);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
     }
 }
 

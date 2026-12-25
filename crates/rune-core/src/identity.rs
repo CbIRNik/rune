@@ -1,7 +1,8 @@
 use rand::{RngCore, rngs::OsRng};
 use rune_proto::{
     AccountTombstone, DeviceCertificate, DeviceId, DeviceRevocation, EncryptedProfileBackup,
-    NodeAccessTicket, NodeId, ProfileVaultBlob, RuneId, SignatureBytes, SocialGraph,
+    ExternalBlobRef, NodeAccessTicket, NodeId, ProfileVaultBlob, RuneId, SignatureBytes,
+    SocialGraph, UserProfileCard,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -242,4 +243,61 @@ pub fn import_profile_backup(
     let plain: ProfileBackupPlain =
         postcard::from_bytes(&raw).map_err(|e| CoreError::Serialization(e.to_string()))?;
     Ok((plain.social_graph, plain.mnemonic))
+}
+
+/// Signs a versioned `UserProfileCard` (display name, bio, avatar, and active/revoked devices).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_user_profile_card(
+    identity: &IdentityKeyPair,
+    version: u64,
+    display_name: impl Into<String>,
+    bio: impl Into<String>,
+    avatar_ref: Option<ExternalBlobRef>,
+    devices: Vec<DeviceCertificate>,
+    revoked_devices: Vec<DeviceRevocation>,
+    updated_at: i64,
+) -> Result<UserProfileCard, CoreError> {
+    let mut card = UserProfileCard {
+        rune_id: identity.rune_id(),
+        version,
+        display_name: display_name.into(),
+        bio: bio.into(),
+        avatar_ref,
+        devices,
+        revoked_devices,
+        updated_at,
+        signature: SignatureBytes([0u8; 64]),
+    };
+    let signing_bytes = card.canonical_signing_bytes()?;
+    card.signature = identity.sign(&signing_bytes);
+    Ok(card)
+}
+
+/// Verifies a `UserProfileCard`'s master `IdentityKey` signature and every embedded device record.
+pub fn verify_user_profile_card(card: &UserProfileCard) -> Result<(), CoreError> {
+    if card.version == 0 {
+        return Err(CoreError::GuildConfigInvalid(
+            "UserProfileCard version must be >= 1".into(),
+        ));
+    }
+    let signing_bytes = card.canonical_signing_bytes()?;
+    verify_ed25519(&card.rune_id.0, &signing_bytes, &card.signature)?;
+
+    for cert in &card.devices {
+        if cert.identity_pubkey != card.rune_id {
+            return Err(CoreError::PermissionDenied(
+                "embedded DeviceCertificate belongs to another RuneId".into(),
+            ));
+        }
+        verify_device_certificate(cert)?;
+    }
+    for rev in &card.revoked_devices {
+        if rev.identity_pubkey != card.rune_id {
+            return Err(CoreError::PermissionDenied(
+                "embedded DeviceRevocation belongs to another RuneId".into(),
+            ));
+        }
+        verify_device_revocation(rev)?;
+    }
+    Ok(())
 }

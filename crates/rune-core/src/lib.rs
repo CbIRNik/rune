@@ -2,6 +2,7 @@
 
 pub mod blob;
 pub mod error;
+pub mod group;
 pub mod guild;
 pub mod identity;
 pub mod keys;
@@ -9,5 +10,6 @@ pub mod lock;
 pub mod mls;
 pub mod outbox;
 pub mod traits;
+pub mod voice;
 
 pub use error::CoreError;

@@ -84,3 +84,42 @@
 - **Критерии проверки и ревью:**
   - Полный E2E-тест бэкенда через WebSocket IPC (2 демона + 1 нода).
   - Security-ревью IPC: защита от Cross-Site WebSocket Hijacking (CSWSH), DNS rebinding, неавторизованных локальных запросов без Bearer-токена, права `0600` на токен-файл.
+
+---
+
+## Расширение бэкенда v1.1 (Группы, Подсписки ЛС в 1 клик, Профили, TTL, Голосовые, Поиск, Explore, Авто-переезд и VoiceState)
+
+## Шаг 7 — `rune-proto` + `rune-core` v2: Контракты, Криптовалидация и Инварианты
+- **Статус:** Выполнен (тесты + clippy + проверка инвариантов пройдены)
+- **Модули:** `crates/rune-proto/src/{ids.rs, identity.rs, guild.rs, group.rs, message.rs, voice.rs, ipc.rs}`, `crates/rune-core/src/{identity.rs, guild.rs, group.rs, voice.rs}`
+- **Состав работ:**
+  - `DmChatRecord` (множественные ЛС-чаты под каждым другом: `chat_id`, `peer`, `chat_level`, `title`, `local_alias`, `pinned`, `sort_order`), `GroupConfig` + `GroupPermissions` (`INVITE | KICK | EDIT_META | DELETE_ANY | DOWNGRADE_PRIVACY`) и верификация цепочки `GroupConfig`.
+  - `UserProfileCard` (подписанная `IdentityKey`: ник, био, аватарка, `DeviceCertificate`s, `revoked_devices`), настройки `SocialGraph` (`blocked_users`, `local_alias`, `pinned`, `sort_order`, `auto_lock_secs`, `secret_auto_lock_secs`, `send_read_receipts`, `auto_link_previews`).
+  - Расширение `GuildConfig` (`auto_failover`, `failover_timeout_secs`) + `KnockRequest` (подпись и проверка).
+  - Расширение `ChatPayload` и `Envelope`: TTL (`expires_at`), голосовые `VoiceMessageMeta`, упоминания `MentionTarget`, пересылка `ForwardMeta` (с запретом `validate_forward_allowed` для `Secret`/`SuperSecret`), `LinkPreview` (генерируется и шифруется отправителем), `DeliveryReceipt` (`Delivered`/`Read`).
+  - `VoiceState` (подписанный `DeviceKey` + `DeviceCertificate`, монотонный `session_seq`, правило строго 1 активного устройства на `RuneId`).
+  - Расширение `ClientCommand` и `DaemonEvent` под весь новый функционал.
+- **Критерии проверки и ревью:**
+  - Unit-тесты всех новых типов, подписей, переходов `GroupConfig`, запрета пересылки `Secret`/`SuperSecret` и проверки `VoiceState`.
+
+## Шаг 8 — `rune-node` v2: TTL-очистка, Explore-каталог, Профили и Заявки `Knock`
+- **Статус:** Выполнен (тесты + clippy + проверка архитектуры + security-ревью пройдены)
+- **Модули:** `crates/rune-node/src/{storage.rs, service.rs, api.rs, p2p.rs}`
+- **Состав работ:**
+  - Поддержка `expires_at` в `envelopes` + автоматическое физическое стирание протухших TTL-конвертов (`Tombstone` + пустой шифротекст).
+  - Хранение и выдача подписанных `UserProfileCard` (`PUT/GET /v1/profiles/{rune_id}`, проверка подписи и монотонности `version`).
+  - Заявки `KnockRequest` (`POST /v1/guilds/{guild_id}/knock`, `GET`/`DELETE` только для `CREATE_INVITE`/`MANAGE_CONFIG`).
+  - Каталог поиска публичных гильдий `GET /v1/explore?q=...&tag=...` поверх `guild_configs` + `gossip_listings`.
+- **Критерии проверки и ревью:**
+  - Интеграционные тесты + security-ревью: защита от подделки профилей/отката `version`, защита списка `KnockRequest` от посторонних, физическое удаление TTL-конвертов.
+
+## Шаг 9 — `rune-daemon` v2: Подсписки ЛС в 1 клик, Группы, Локальный поиск, TTL, ЧС, Авто-переезд и `VoiceState` + IPC E2E
+- **Статус:** Выполнен (тесты + clippy + проверка архитектуры + security-ревью пройдены)
+- **Модули:** `crates/rune-daemon/src/{storage.rs, profile.rs, node_client.rs, p2p.rs, engine.rs, ipc.rs}` + E2E-тесты
+- **Состав работ:**
+  - Подсписки ЛС (`chat_id`) под каждым другом: **1-клик создание** и **единоличное 1-клик понижение приватности** (без подтверждений), сохраняя запрет повышения и неизменяемость `SuperSecret`.
+  - Полный цикл **Групп (Group DM)** с ролями «Владелец» и настраиваемыми правами участников (действия в 1 клик без подтверждений).
+  - Локальный Unicode-поиск в RAM поверх DEK-расшифрованных `Common`/`Shadow` (0 открытого текста в `daemon.db` на диске!) + изолированный RAM-поиск по `Secret` только при разблокированном `SecretLayerKey`, локальный TTL-чистильщик, квитанции `Delivered`/`Read` (с опцией выключения), пересылка `Forward` (с жёстким запретом `ForwardNotAllowed` из `Secret`/`SuperSecret`), голосовые метаданные, упоминания, приватные `LinkPreview`, ЧС/блокировка, локальные имена/закрепление/порядок, таймеры автоблокировки (`auto_lock_secs` / `secret_auto_lock_secs`).
+  - Обновление подписанных `UserProfileCard`, заявки `Knock`, каталог `Explore`, ручной и автоматический бесшовный переезд гильдии (`Auto-Failover` + `Reseed` с дедупликацией `msg_id` для сохранности OpenMLS forward secrecy), и голосовой сигналинг `VoiceState` (строго 1 активное устройство на `RuneId` + Transfer + локальная громкость собеседника `0..=200%`).
+- **Критерии проверки и ревью:**
+  - Сквозные E2E-тесты (включая WebSocket IPC) + security-ревью на отсутствие утечек `Secret`/`SuperSecret` в FTS5/пересылку/ноду, проверку прав в группах и защиту `VoiceState`.

@@ -11,10 +11,13 @@ use rune_core::{
     blob::encrypt_blob,
     guild::{
         NewGuildParams, ROLE_ID_ADMIN, ROLE_ID_MEMBER, create_genesis_guild_config,
-        sign_envelope_delete, sign_guild_config_update,
+        sign_envelope_delete, sign_guild_config_update, sign_knock_request, verify_knock_request,
     },
-    identity::{encrypt_vault_blob, sign_account_tombstone, sign_node_access_ticket},
-    keys::{IdentityKeyPair, MasterSeed, SeedWordCount},
+    identity::{
+        encrypt_vault_blob, sign_account_tombstone, sign_device_certificate,
+        sign_node_access_ticket, sign_user_profile_card,
+    },
+    keys::{DeviceKeyPair, IdentityKeyPair, MasterSeed, SeedWordCount},
 };
 use rune_node::{
     api::{
@@ -27,8 +30,9 @@ use rune_node::{
     ws::NodePushEvent,
 };
 use rune_proto::{
-    AccountTombstone, Envelope, EnvelopeKind, GuildRuneLink, Hash32, HistoryVisibility, JoinPolicy,
-    MessageId, NodeAccessTicket, NodeEndpoint, ProfileVaultBlob, RuneLink, SocialGraph,
+    AccountTombstone, Envelope, EnvelopeKind, ExploreGuildEntry, GuildRuneLink, Hash32,
+    HistoryVisibility, JoinPolicy, KnockRequest, MessageId, NodeAccessTicket, NodeEndpoint,
+    ProfileVaultBlob, RuneLink, SocialGraph, UserProfileCard,
 };
 use tempfile::TempDir;
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungMsg};
@@ -130,6 +134,8 @@ async fn public_node_full_http_ws_flow_and_security_checks() {
             join_policy: JoinPolicy::Private,
             history_visibility: HistoryVisibility::Strict,
             max_file_size_bytes: 64 * 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
             now: now_secs(),
         },
     )
@@ -240,6 +246,7 @@ async fn public_node_full_http_ws_flow_and_security_checks() {
         kind: EnvelopeKind::MlsApplication,
         ciphertext: b"mls-ciphertext-hello".to_vec(),
         created_at: now_secs(),
+        expires_at: None,
     };
     let env_body = serde_json::to_vec(&env).unwrap();
     let post_res = http
@@ -518,6 +525,363 @@ async fn private_node_enforces_owner_and_access_ticket_admission() {
             .unwrap()
             .status(),
         StatusCode::FORBIDDEN
+    );
+
+    // Private node /v1/explore requires auth (401 unauthenticated, 200 for owner).
+    assert_eq!(
+        http.get(format!("{base}/v1/explore"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.get(format!("{base}/v1/explore"))
+            .headers(signed_headers(&owner, "GET", "/v1/explore", &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn v11_ttl_profiles_knocks_and_explore_http_endpoints() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = NodeConfig::public_preset(tmp.path().to_path_buf(), None);
+    let kp = NodeKeyPair::load_or_generate(&cfg.key_path()).unwrap();
+    let node_id = kp.node_id();
+    let storage = NodeStorage::open(&cfg.db_path(), &cfg.blobs_dir())
+        .await
+        .unwrap();
+    let svc = NodeService::new(cfg, kp, storage);
+    let app = build_router(svc.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let http = Client::new();
+
+    let (s_a, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_b, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_c, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let alice = s_a.derive_identity_keypair().unwrap();
+    let bob = s_b.derive_identity_keypair().unwrap();
+    let charlie = s_c.derive_identity_keypair().unwrap();
+    let alice_dev = DeviceKeyPair::generate();
+
+    let node_ep = NodeEndpoint {
+        node_id,
+        relay_url: None,
+        api_url: Some(base.clone()),
+        direct_addrs: vec![],
+    };
+
+    // 1. Create one Public, one Knock (with Bob as normal Member), and one Private guild.
+    let (_, pub_g) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "Rune Public".into(),
+            description: "Open community".into(),
+            primary_node: node_ep.clone(),
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Public,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 64 * 1024,
+            auto_failover: true,
+            failover_timeout_secs: 30,
+            now: now_secs(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{}/config", pub_g.guild_id.0.to_hex()))
+            .json(&pub_g)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let (_, knock_v1) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "Knock Citadel".into(),
+            description: "Moderated guild".into(),
+            primary_node: node_ep.clone(),
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Knock,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 64 * 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
+            now: now_secs(),
+        },
+    )
+    .unwrap();
+    let mut knock_v2_draft = knock_v1.clone();
+    knock_v2_draft
+        .member_roles
+        .insert(bob.rune_id(), BTreeSet::from([ROLE_ID_MEMBER]));
+    let knock_v2 = sign_guild_config_update(&knock_v1, knock_v2_draft, &alice).unwrap();
+    let khex = knock_v1.guild_id.0.to_hex();
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{khex}/config"))
+            .json(&knock_v1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{khex}/config"))
+            .json(&knock_v2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let (_, priv_g) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "Hidden Vault".into(),
+            description: "Secret".into(),
+            primary_node: node_ep,
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Private,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 64 * 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
+            now: now_secs(),
+        },
+    )
+    .unwrap();
+    let phex = priv_g.guild_id.0.to_hex();
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{phex}/config"))
+            .json(&priv_g)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. GET /v1/explore returns Public & Knock, NEVER Private!
+    let explored: Vec<ExploreGuildEntry> = http
+        .get(format!("{base}/v1/explore"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(explored.len(), 2);
+    assert!(explored.iter().all(|g| g.guild_id != priv_g.guild_id));
+
+    let filtered: Vec<ExploreGuildEntry> = http
+        .get(format!("{base}/v1/explore?q=citadel"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].guild_id, knock_v1.guild_id);
+
+    // 3. TTL envelope: past expires_at rejected (400); future expires_at stored then shredded!
+    let env_path = format!("/v1/guilds/{khex}/envelopes");
+    let expired_env = Envelope {
+        guild_id: knock_v1.guild_id,
+        seq: 0,
+        msg_id: MessageId::new(),
+        prev_hash: Hash32::ZERO,
+        sender_pubkey: alice.rune_id(),
+        mls_epoch: 1,
+        kind: EnvelopeKind::MlsApplication,
+        ciphertext: b"already-expired".to_vec(),
+        created_at: now_secs(),
+        expires_at: Some(now_secs() - 10),
+    };
+    let expired_body = serde_json::to_vec(&expired_env).unwrap();
+    assert_eq!(
+        http.post(format!("{base}{env_path}"))
+            .headers(signed_headers(&alice, "POST", &env_path, &expired_body, None))
+            .body(expired_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let ttl_msg_id = MessageId::new();
+    let future_exp = now_secs() + 60;
+    let ttl_env = Envelope {
+        guild_id: knock_v1.guild_id,
+        seq: 0,
+        msg_id: ttl_msg_id,
+        prev_hash: Hash32::ZERO,
+        sender_pubkey: alice.rune_id(),
+        mls_epoch: 1,
+        kind: EnvelopeKind::MlsApplication,
+        ciphertext: b"ephemeral-ct".to_vec(),
+        created_at: now_secs(),
+        expires_at: Some(future_exp),
+    };
+    let ttl_body = serde_json::to_vec(&ttl_env).unwrap();
+    assert_eq!(
+        http.post(format!("{base}{env_path}"))
+            .headers(signed_headers(&alice, "POST", &env_path, &ttl_body, None))
+            .body(ttl_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    // Simulate time passing beyond `future_exp` -> ciphertext shredded to Tombstone!
+    assert_eq!(svc.purge_expired_envelopes(future_exp + 1).await.unwrap(), 1);
+    let fetched: Vec<Envelope> = http
+        .get(format!("{base}{env_path}"))
+        .headers(signed_headers(&alice, "GET", &env_path, &[], None))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].msg_id, ttl_msg_id);
+    assert_eq!(fetched[0].kind, EnvelopeKind::Tombstone);
+    assert!(fetched[0].ciphertext.is_empty());
+
+    // 4. Knock workflow: Charlie knocks on Knock guild -> 201, Private guild -> 403!
+    let knock_req = sign_knock_request(&charlie, knock_v1.guild_id, "Hey Alice!", now_secs() - 5).unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/guilds/{khex}/knock"))
+            .json(&knock_req)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let priv_knock = sign_knock_request(&charlie, priv_g.guild_id, "Sneak", now_secs()).unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/guilds/{phex}/knock"))
+            .json(&priv_knock)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Regular member Bob cannot list knocks (403); owner Alice CAN (200) and signature verifies!
+    let klist_path = format!("/v1/guilds/{khex}/knock");
+    assert_eq!(
+        http.get(format!("{base}{klist_path}"))
+            .headers(signed_headers(&bob, "GET", &klist_path, &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let knocks: Vec<KnockRequest> = http
+        .get(format!("{base}{klist_path}"))
+        .headers(signed_headers(&alice, "GET", &klist_path, &[], None))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(knocks.len(), 1);
+    assert_eq!(knocks[0].applicant, charlie.rune_id());
+    verify_knock_request(&knocks[0]).unwrap();
+
+    // Owner deletes knock -> 204!
+    let kdel_path = format!("/v1/guilds/{khex}/knock/{}", charlie.rune_id().to_hex());
+    assert_eq!(
+        http.delete(format!("{base}{kdel_path}"))
+            .headers(signed_headers(&alice, "DELETE", &kdel_path, &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // 5. UserProfileCard: PUT /v1/profiles, GET /v1/profiles/{id}, rollback 409, forged 401!
+    let cert = sign_device_certificate(&alice, &alice_dev, "MacBook", now_secs()).unwrap();
+    let card_v2 = sign_user_profile_card(
+        &alice,
+        2,
+        "Alice",
+        "Builder",
+        None,
+        vec![cert.clone()],
+        vec![],
+        now_secs(),
+    )
+    .unwrap();
+    assert_eq!(
+        http.put(format!("{base}/v1/profiles"))
+            .json(&card_v2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let got_card: UserProfileCard = http
+        .get(format!("{base}/v1/profiles/{}", alice.rune_id().to_hex()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got_card, card_v2);
+
+    // Rollback to v1 -> 409 Conflict!
+    let card_v1 =
+        sign_user_profile_card(&alice, 1, "Old", "", None, vec![cert], vec![], now_secs()).unwrap();
+    assert_eq!(
+        http.put(format!("{base}/v1/profiles"))
+            .json(&card_v1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Forged signature -> 401 Unauthorized!
+    let mut forged_card = card_v2.clone();
+    forged_card.version = 3;
+    forged_card.display_name = "Hacked".into();
+    assert_eq!(
+        http.put(format!("{base}/v1/profiles"))
+            .json(&forged_card)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
     );
 
     server_handle.abort();

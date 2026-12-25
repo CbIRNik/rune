@@ -10,6 +10,7 @@ use crate::{
 
 pub const DOMAIN_GUILD_CONFIG: &[u8] = b"rune:v1:guild-config:";
 pub const DOMAIN_INVITE_TICKET: &[u8] = b"rune:v1:invite-ticket:";
+pub const DOMAIN_KNOCK_REQUEST: &[u8] = b"rune:v1:knock-request:";
 
 bitflags! {
     /// Bitmask of permissions granted to a guild role.
@@ -125,6 +126,12 @@ pub struct GuildConfig {
 
     pub primary_node: NodeEndpoint,
     pub backup_nodes: Vec<NodeEndpoint>,
+    /// Whether admin/clients seamlessly failover to `backup_nodes` when `primary_node` goes down.
+    #[serde(default)]
+    pub auto_failover: bool,
+    /// Seconds `primary_node` must be unreachable before triggering automatic failover.
+    #[serde(default)]
+    pub failover_timeout_secs: u32,
 
     /// Encrypted `PrivateGuildMeta` for private guilds (node cannot read names).
     pub encrypted_meta: Option<Vec<u8>>,
@@ -152,6 +159,8 @@ struct GuildConfigSignable<'a> {
     max_file_size_bytes: u64,
     primary_node: &'a NodeEndpoint,
     backup_nodes: &'a [NodeEndpoint],
+    auto_failover: bool,
+    failover_timeout_secs: u32,
     encrypted_meta: &'a Option<Vec<u8>>,
     public_meta: &'a Option<PublicListingMeta>,
     updated_at: i64,
@@ -175,6 +184,8 @@ impl GuildConfig {
             max_file_size_bytes: self.max_file_size_bytes,
             primary_node: &self.primary_node,
             backup_nodes: &self.backup_nodes,
+            auto_failover: self.auto_failover,
+            failover_timeout_secs: self.failover_timeout_secs,
             encrypted_meta: &self.encrypted_meta,
             public_meta: &self.public_meta,
             updated_at: self.updated_at,
@@ -294,4 +305,49 @@ impl InviteTicket {
         out.extend_from_slice(&payload);
         Ok(out)
     }
+}
+
+/// Signed join application submitted for guilds with `JoinPolicy::Knock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnockRequest {
+    pub guild_id: GuildId,
+    pub applicant: RuneId,
+    pub intro_text: String,
+    pub created_at: i64,
+    pub signature: SignatureBytes,
+}
+
+#[derive(Serialize)]
+struct KnockRequestSignable<'a> {
+    guild_id: GuildId,
+    applicant: RuneId,
+    intro_text: &'a str,
+    created_at: i64,
+}
+
+impl KnockRequest {
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        let payload = postcard::to_allocvec(&KnockRequestSignable {
+            guild_id: self.guild_id,
+            applicant: self.applicant,
+            intro_text: &self.intro_text,
+            created_at: self.created_at,
+        })
+        .map_err(|e| ProtoError::Serialization(e.to_string()))?;
+        let mut out = Vec::with_capacity(DOMAIN_KNOCK_REQUEST.len() + payload.len());
+        out.extend_from_slice(DOMAIN_KNOCK_REQUEST);
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+}
+
+/// Publicly discoverable guild summary returned by `GET /v1/explore` on public nodes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploreGuildEntry {
+    pub guild_id: GuildId,
+    pub primary_node: NodeEndpoint,
+    pub meta: PublicListingMeta,
+    pub join_policy: JoinPolicy,
+    pub member_count: u32,
+    pub updated_at: i64,
 }

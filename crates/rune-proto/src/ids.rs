@@ -295,6 +295,28 @@ pub struct DeviceId(pub PublicKeyBytes);
 #[serde(transparent)]
 pub struct GuildId(pub PublicKeyBytes);
 
+/// Group DM identifier (`GroupPubKey`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GroupId(pub PublicKeyBytes);
+
+/// Individual DM chat identifier (a friend may have multiple DM chats in their sub-list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ChatId(pub Uuid);
+
+impl ChatId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for ChatId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Self-hosted / public node identifier (`NodeKey` / iroh NodeId).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

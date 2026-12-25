@@ -37,7 +37,7 @@ pub struct MlsCommitBundle {
 pub enum ProcessedMlsEvent {
     Application {
         sender: MlsMemberIdentity,
-        payload: ChatPayload,
+        payload: Box<ChatPayload>,
     },
     CommitMerged {
         new_epoch: u64,
@@ -403,7 +403,10 @@ impl MlsClient {
                 let sender = extract_member_identity(&sender_cred)?;
                 let payload: ChatPayload = postcard::from_bytes(&app_msg.into_bytes())
                     .map_err(|e| CoreError::Serialization(e.to_string()))?;
-                Ok(ProcessedMlsEvent::Application { sender, payload })
+                Ok(ProcessedMlsEvent::Application {
+                    sender,
+                    payload: Box::new(payload),
+                })
             }
             ProcessedMessageContent::StagedCommitMessage(staged_commit) => {
                 group

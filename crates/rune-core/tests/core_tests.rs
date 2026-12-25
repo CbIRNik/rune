@@ -3,17 +3,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use rune_core::{
     CoreError,
     blob::{ExternalContentMeta, decrypt_blob, prepare_content_payload},
+    group::{
+        NewGroupParams, create_genesis_group_config, sign_group_config_update,
+        verify_genesis_group_config, verify_group_config_transition,
+    },
     guild::{
         NewGuildParams, ROLE_ID_ADMIN, ROLE_ID_MEMBER, ROLE_ID_MODERATOR,
         create_genesis_guild_config, decrypt_private_guild_meta, encrypt_private_guild_meta,
-        sign_envelope_delete, sign_guild_config_update, sign_invite_ticket, verify_envelope_delete,
-        verify_genesis_guild_config, verify_guild_config_transition, verify_invite_ticket,
+        sign_envelope_delete, sign_guild_config_update, sign_invite_ticket, sign_knock_request,
+        verify_envelope_delete, verify_genesis_guild_config, verify_guild_config_transition,
+        verify_invite_ticket, verify_knock_request,
     },
     identity::{
         decrypt_vault_blob, encrypt_vault_blob, export_profile_backup, import_profile_backup,
         sign_account_tombstone, sign_device_certificate, sign_device_revocation,
-        sign_node_access_ticket, verify_account_tombstone, verify_device_certificate,
-        verify_device_revocation, verify_node_access_ticket,
+        sign_node_access_ticket, sign_user_profile_card, verify_account_tombstone,
+        verify_device_certificate, verify_device_revocation, verify_node_access_ticket,
+        verify_user_profile_card,
     },
     keys::{DeviceKeyPair, MasterSeed, SeedWordCount},
     lock::{
@@ -23,12 +29,13 @@ use rune_core::{
     outbox::{
         decrypt_secret_local_copy, encrypt_secret_local_copy, open_from_peer, seal_for_peer,
     },
+    voice::{VoiceRoomTracker, VoiceStateOutcome, sign_voice_state, verify_voice_state},
 };
 use rune_proto::{
     BlobLocation, ChannelDef, ChannelId, ChannelKind, ChatPayload, ContentPayload,
-    DEFAULT_INLINE_THRESHOLD_BYTES, FriendRecord, HistoryVisibility, JoinPolicy, MessageId,
-    NodeEndpoint, NodeId, PrivacyLevel, PrivateGuildMeta, PublicKeyBytes, RolePermissions,
-    SocialGraph, VaultConfig, VaultSyncMode, WipePolicy, WipeTarget,
+    DEFAULT_INLINE_THRESHOLD_BYTES, FriendRecord, GroupPermissions, HistoryVisibility, JoinPolicy,
+    MessageId, NodeEndpoint, NodeId, PrivacyLevel, PrivateGuildMeta, PublicKeyBytes,
+    RolePermissions, SocialGraph, VaultConfig, VaultSyncMode, WipePolicy, WipeTarget,
 };
 
 fn test_node_endpoint(seed: u8) -> NodeEndpoint {
@@ -245,6 +252,8 @@ fn device_certs_revocation_account_tombstone_vault_and_backup() {
             petname: Some("Boby".into()),
             routing_hints: vec![test_node_endpoint(2)],
             chat_level: PrivacyLevel::Shadow,
+            pinned: false,
+            sort_order: 0,
             added_at: 1_700_000_200,
         },
     );
@@ -286,6 +295,8 @@ fn guild_config_chain_rbac_anti_tamper_and_envelope_delete() {
             description: "Private E2EE guild".into(),
             primary_node: test_node_endpoint(1),
             backup_nodes: vec![test_node_endpoint(2)],
+            auto_failover: true,
+            failover_timeout_secs: 180,
             join_policy: JoinPolicy::Private,
             history_visibility: HistoryVisibility::Strict,
             max_file_size_bytes: 25 * 1024 * 1024,
@@ -535,6 +546,11 @@ fn openmls_e2ee_group_welcome_external_commit_sframe_and_kick_pcs() {
         reply_to: None,
         body: ContentPayload::inline_text("Привет из E2EE MLS!"),
         attachments: vec![],
+        voice_meta: None,
+        mentions: vec![],
+        forwarded_from: None,
+        link_preview: None,
+        expires_at: None,
         created_at: 1_700_000_000,
     };
     let ct1 = alice.encrypt_payload(&mut alice_group, &msg1).unwrap();
@@ -542,7 +558,7 @@ fn openmls_e2ee_group_welcome_external_commit_sframe_and_kick_pcs() {
         ProcessedMlsEvent::Application { sender, payload } => {
             assert_eq!(sender.rune_id, alice_id);
             assert_eq!(sender.device_id, alice_dev);
-            assert_eq!(payload, msg1);
+            assert_eq!(*payload, msg1);
         }
         other => panic!("expected Application, got {other:?}"),
     }
@@ -555,7 +571,7 @@ fn openmls_e2ee_group_welcome_external_commit_sframe_and_kick_pcs() {
     };
     let ct_edit = alice.encrypt_payload(&mut alice_group, &edit1).unwrap();
     match bob.process_incoming(&mut bob_group, &ct_edit).unwrap() {
-        ProcessedMlsEvent::Application { payload, .. } => assert_eq!(payload, edit1),
+        ProcessedMlsEvent::Application { payload, .. } => assert_eq!(*payload, edit1),
         other => panic!("expected Application edit, got {other:?}"),
     }
 
@@ -587,16 +603,21 @@ fn openmls_e2ee_group_welcome_external_commit_sframe_and_kick_pcs() {
         reply_to: None,
         body: ContentPayload::inline_text("Joined via External Commit!"),
         attachments: vec![],
+        voice_meta: None,
+        mentions: vec![],
+        forwarded_from: None,
+        link_preview: None,
+        expires_at: None,
         created_at: 1_700_000_020,
     };
     let ct_c = charlie.encrypt_payload(&mut charlie_group, &msg_c).unwrap();
     assert!(matches!(
         alice.process_incoming(&mut alice_group, &ct_c).unwrap(),
-        ProcessedMlsEvent::Application { sender, payload } if sender.rune_id == charlie_id && payload == msg_c
+        ProcessedMlsEvent::Application { sender, payload } if sender.rune_id == charlie_id && *payload == msg_c
     ));
     assert!(matches!(
         bob.process_incoming(&mut bob_group, &ct_c).unwrap(),
-        ProcessedMlsEvent::Application { sender, payload } if sender.rune_id == charlie_id && payload == msg_c
+        ProcessedMlsEvent::Application { sender, payload } if sender.rune_id == charlie_id && *payload == msg_c
     ));
 
     // 4. Alice bans/removes Charlie -> Post-Compromise Security rotates keys!
@@ -615,6 +636,11 @@ fn openmls_e2ee_group_welcome_external_commit_sframe_and_kick_pcs() {
         reply_to: None,
         body: ContentPayload::inline_text("Charlie must not read this"),
         attachments: vec![],
+        voice_meta: None,
+        mentions: vec![],
+        forwarded_from: None,
+        link_preview: None,
+        expires_at: None,
         created_at: 1_700_000_030,
     };
     let ct_post_kick = alice
@@ -624,7 +650,7 @@ fn openmls_e2ee_group_welcome_external_commit_sframe_and_kick_pcs() {
     // Bob decrypts the post-kick message...
     assert!(matches!(
         bob.process_incoming(&mut bob_group, &ct_post_kick).unwrap(),
-        ProcessedMlsEvent::Application { payload, .. } if payload == post_kick_msg
+        ProcessedMlsEvent::Application { payload, .. } if *payload == post_kick_msg
     ));
     // ...while Charlie CANNOT decrypt it!
     assert!(charlie.process_incoming(&mut charlie_group, &ct_post_kick).is_err());
@@ -634,4 +660,192 @@ fn openmls_e2ee_group_welcome_external_commit_sframe_and_kick_pcs() {
     let sframe_b_new = bob.export_sframe_secret(&bob_group, b"voice-1", 32).unwrap();
     assert_eq!(sframe_a_new, sframe_b_new);
     assert_ne!(sframe_a_new, sframe_c);
+}
+
+#[test]
+fn group_config_rbac_profile_card_knock_and_single_device_voice_transfer() {
+    let (s_owner, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_bob, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_charlie, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let owner = s_owner.derive_identity_keypair().unwrap();
+    let bob = s_bob.derive_identity_keypair().unwrap();
+    let charlie = s_charlie.derive_identity_keypair().unwrap();
+
+    // 1. GroupConfig: Owner creates Secret group with Bob (EDIT_META | DOWNGRADE_PRIVACY).
+    let (_gkp, g1) = create_genesis_group_config(
+        &owner,
+        NewGroupParams {
+            name: "Squad".into(),
+            avatar_ref: None,
+            chat_level: PrivacyLevel::Secret,
+            primary_node: None,
+            initial_members: BTreeMap::from([(
+                bob.rune_id(),
+                GroupPermissions::EDIT_META | GroupPermissions::DOWNGRADE_PRIVACY,
+            )]),
+            now: 1_700_000_000,
+        },
+    )
+    .unwrap();
+    verify_genesis_group_config(&g1).unwrap();
+
+    // Bob (has EDIT_META + DOWNGRADE_PRIVACY) can rename & lower Secret -> Shadow unilaterally!
+    let mut g2_draft = g1.clone();
+    g2_draft.name = "Squad Renamed".into();
+    g2_draft.chat_level = PrivacyLevel::Shadow;
+    let g2 = sign_group_config_update(&g1, g2_draft, &bob).unwrap();
+    verify_group_config_transition(&g1, &g2).unwrap();
+
+    // Even OWNER cannot raise Shadow back up to Secret!
+    let mut raise_draft = g2.clone();
+    raise_draft.chat_level = PrivacyLevel::Secret;
+    assert!(sign_group_config_update(&g2, raise_draft, &owner).is_err());
+
+    // Bob lacks INVITE -> cannot add Charlie!
+    let mut unauth_invite = g2.clone();
+    unauth_invite
+        .members
+        .insert(charlie.rune_id(), GroupPermissions::empty());
+    assert!(matches!(
+        sign_group_config_update(&g2, unauth_invite, &bob),
+        Err(CoreError::PermissionDenied(_))
+    ));
+
+    // Owner grants Bob INVITE -> Bob can add Charlie with empty perms, NOT with KICK perms!
+    let mut g3_draft = g2.clone();
+    g3_draft.members.insert(
+        bob.rune_id(),
+        GroupPermissions::EDIT_META | GroupPermissions::INVITE,
+    );
+    let g3 = sign_group_config_update(&g2, g3_draft, &owner).unwrap();
+
+    let mut escalated_add = g3.clone();
+    escalated_add
+        .members
+        .insert(charlie.rune_id(), GroupPermissions::KICK);
+    assert!(matches!(
+        sign_group_config_update(&g3, escalated_add, &bob),
+        Err(CoreError::PermissionDenied(_))
+    ));
+
+    let mut clean_add = g3.clone();
+    clean_add
+        .members
+        .insert(charlie.rune_id(), GroupPermissions::empty());
+    let g4 = sign_group_config_update(&g3, clean_add, &bob).unwrap();
+    verify_group_config_transition(&g3, &g4).unwrap();
+
+    // Charlie can ALWAYS leave voluntarily (self-leave), but cannot kick Owner!
+    let mut kick_owner = g4.clone();
+    kick_owner.members.remove(&owner.rune_id());
+    assert!(sign_group_config_update(&g4, kick_owner, &charlie).is_err());
+
+    let mut self_leave = g4.clone();
+    self_leave.members.remove(&charlie.rune_id());
+    let g5 = sign_group_config_update(&g4, self_leave, &charlie).unwrap();
+    verify_group_config_transition(&g4, &g5).unwrap();
+    assert!(!g5.is_member(&charlie.rune_id()));
+
+    // 2. UserProfileCard verification + cross-identity cert rejection.
+    let dev1 = DeviceKeyPair::generate();
+    let dev2 = DeviceKeyPair::generate();
+    let cert1 = sign_device_certificate(&owner, &dev1, "MacBook", 1_700_000_000).unwrap();
+    let cert2 = sign_device_certificate(&owner, &dev2, "Phone", 1_700_000_005).unwrap();
+    let card = sign_user_profile_card(
+        &owner,
+        1,
+        "Ivan",
+        "Rust & E2EE",
+        None,
+        vec![cert1.clone(), cert2.clone()],
+        vec![],
+        1_700_000_010,
+    )
+    .unwrap();
+    verify_user_profile_card(&card).unwrap();
+
+    // Tampered bio fails signature check.
+    let mut bad_card = card.clone();
+    bad_card.bio = "Tampered".into();
+    assert!(verify_user_profile_card(&bad_card).is_err());
+
+    // 3. KnockRequest verification.
+    let (_guild_kp, guild_v1) = create_genesis_guild_config(
+        &owner,
+        NewGuildParams {
+            name: "Private Club".into(),
+            description: "Knock to enter".into(),
+            primary_node: test_node_endpoint(1),
+            backup_nodes: vec![],
+            auto_failover: false,
+            failover_timeout_secs: 0,
+            join_policy: JoinPolicy::Knock,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 1024 * 1024,
+            now: 1_700_000_000,
+        },
+    )
+    .unwrap();
+    let knock = sign_knock_request(&bob, guild_v1.guild_id, "Hey let me in!", 1_700_000_100).unwrap();
+    verify_knock_request(&knock).unwrap();
+
+    // 4. VoiceRoomTracker: single active device per RuneId + seamless Transfer!
+    let mut tracker = VoiceRoomTracker::new();
+    let vs1 = sign_voice_state(
+        &dev1,
+        cert1,
+        "voice:general",
+        1,
+        true,
+        false,
+        false,
+        false,
+        1_700_000_200,
+    )
+    .unwrap();
+    verify_voice_state(&vs1).unwrap();
+    assert_eq!(tracker.apply(vs1.clone()).unwrap(), VoiceStateOutcome::Updated);
+    assert_eq!(tracker.active_in_room("voice:general").len(), 1);
+    assert_eq!(tracker.active_in_room("voice:general")[0].device_id, dev1.device_id());
+
+    // Device 2 of the SAME user joins with session_seq = 2 -> transfers call cleanly from dev1!
+    let vs2 = sign_voice_state(
+        &dev2,
+        cert2,
+        "voice:general",
+        2,
+        true,
+        false,
+        false,
+        true,
+        1_700_000_210,
+    )
+    .unwrap();
+    assert_eq!(
+        tracker.apply(vs2).unwrap(),
+        VoiceStateOutcome::TransferredFromOtherDevice
+    );
+    let active = tracker.active_in_room("voice:general");
+    assert_eq!(active.len(), 1, "at most 1 active device per RuneId!");
+    assert_eq!(active[0].device_id, dev2.device_id());
+
+    // Stale replay of vs1 (seq 1 <= 2) is ignored!
+    assert_eq!(tracker.apply(vs1).unwrap(), VoiceStateOutcome::StaleIgnored);
+
+    // Forged VoiceState from Bob's device claiming Owner's cert is REJECTED!
+    let bob_dev = DeviceKeyPair::generate();
+    let forged_cert = sign_device_certificate(&owner, &dev1, "MacBook", 1_700_000_000).unwrap();
+    let forged_vs = sign_voice_state(
+        &bob_dev,
+        forged_cert,
+        "voice:general",
+        99,
+        true,
+        false,
+        false,
+        false,
+        1_700_000_220,
+    )
+    .unwrap();
+    assert!(tracker.apply(forged_vs).is_err());
 }

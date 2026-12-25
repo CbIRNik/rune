@@ -2,7 +2,8 @@ use rune_proto::{
     ChannelId, ClientCommand, DaemonEvent, DeviceRuneLink, FileKeyBytes, GuildId, GuildRuneLink,
     Hash32, IPC_PROTOCOL_VERSION, MessageId, NodeEndpoint, NodeId, NodeRuneLink, PrivacyLevel,
     ProtoError, PublicKeyBytes, RuneId, RuneLink, SignatureBytes, UserRuneLink,
-    X25519PublicKeyBytes, validate_chat_level_transition, validate_message_level,
+    X25519PublicKeyBytes, validate_chat_level_transition, validate_forward_allowed,
+    validate_message_level,
 };
 
 fn dummy_pubkey(seed: u8) -> PublicKeyBytes {
@@ -105,6 +106,18 @@ fn privacy_level_monotonic_invariant() {
             }
         }
     }
+
+    // Forwarding is strictly forbidden out of Secret and SuperSecret!
+    assert!(validate_forward_allowed(PrivacyLevel::Common).is_ok());
+    assert!(validate_forward_allowed(PrivacyLevel::Shadow).is_ok());
+    assert_eq!(
+        validate_forward_allowed(PrivacyLevel::Secret),
+        Err(ProtoError::ForwardNotAllowed(PrivacyLevel::Secret))
+    );
+    assert_eq!(
+        validate_forward_allowed(PrivacyLevel::SuperSecret),
+        Err(ProtoError::ForwardNotAllowed(PrivacyLevel::SuperSecret))
+    );
 }
 
 #[test]
@@ -176,10 +189,14 @@ fn rune_links_encode_decode_all_variants() {
 fn ipc_commands_and_events_serialize_for_web_ui() {
     let cmd = ClientCommand::SendDirectMessage {
         peer: RuneId(dummy_pubkey(0x11)),
+        chat_id: None,
         privacy_level: PrivacyLevel::Secret,
         body: "hello".into(),
         reply_to: None,
         large_file_strategy: None,
+        voice_meta: None,
+        link_preview: None,
+        ttl_secs: Some(60),
     };
     let json = serde_json::to_string(&cmd).unwrap();
     assert!(json.contains("\"type\":\"send_direct_message\""));

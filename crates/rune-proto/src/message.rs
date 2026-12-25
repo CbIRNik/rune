@@ -4,7 +4,7 @@ use crate::{
     error::ProtoError,
     ids::{
         BlobId, ChannelId, DeviceId, FileKeyBytes, GuildId, Hash32, MessageId, NodeEndpoint,
-        RuneId, SignatureBytes,
+        RoleId, RuneId, SignatureBytes,
     },
     privacy::PrivacyLevel,
 };
@@ -68,6 +68,47 @@ impl ContentPayload {
     }
 }
 
+/// Metadata for an asynchronous audio voice message (Opus blob + waveform bars, no video).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceMessageMeta {
+    pub duration_ms: u32,
+    /// Compact amplitude peaks (0..=255) for instant waveform rendering.
+    pub waveform: Vec<u8>,
+}
+
+/// Mention target embedded strictly inside E2EE `ChatPayload`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MentionTarget {
+    User(RuneId),
+    Role(RoleId),
+    Everyone,
+}
+
+/// Attribution metadata attached when forwarding a `Common` or `Shadow` message.
+/// Forwarding from `Secret` or `SuperSecret` is strictly forbidden.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardMeta {
+    pub original_sender: Option<RuneId>,
+    pub original_created_at: i64,
+}
+
+/// Sender-fetched E2EE link preview (prevents recipient IP leakage to third-party sites).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub site_name: Option<String>,
+    pub image: Option<Box<ExternalBlobRef>>,
+}
+
+/// Delivery / read receipt status for a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiptStatus {
+    Delivered,
+    Read,
+}
+
 /// Application-layer event encrypted inside MLS (or P2P Sealed Box for Shadow/Secret/SuperSecret).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatPayload {
@@ -78,6 +119,17 @@ pub enum ChatPayload {
         reply_to: Option<MessageId>,
         body: ContentPayload,
         attachments: Vec<ContentPayload>,
+        #[serde(default)]
+        voice_meta: Option<Box<VoiceMessageMeta>>,
+        #[serde(default)]
+        mentions: Vec<MentionTarget>,
+        #[serde(default)]
+        forwarded_from: Option<Box<ForwardMeta>>,
+        #[serde(default)]
+        link_preview: Option<Box<LinkPreview>>,
+        /// Optional self-destruct expiration timestamp (Unix seconds).
+        #[serde(default)]
+        expires_at: Option<i64>,
         created_at: i64,
     },
     MessageEdit {
@@ -90,6 +142,11 @@ pub enum ChatPayload {
         target_msg_id: MessageId,
         channel_id: ChannelId,
         deleted_at: i64,
+    },
+    DeliveryReceipt {
+        msg_id: MessageId,
+        status: ReceiptStatus,
+        at: i64,
     },
     /// P2P signal in `SuperSecret` mode requesting both sides to immediately zeroize RAM.
     BurnSession {
@@ -119,6 +176,9 @@ pub struct Envelope {
     pub kind: EnvelopeKind,
     pub ciphertext: Vec<u8>,
     pub created_at: i64,
+    /// Optional self-destruct TTL timestamp so blind `rune-node` automatically shreds expired messages.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 impl Envelope {

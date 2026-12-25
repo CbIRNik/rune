@@ -839,36 +839,163 @@ async fn dispatch_command_inner(
                 "device pairing rune requires pairing workflow".into(),
             )),
         },
-        ClientCommand::CreateDmChat { peer, chat_level } => {
-            eng.create_dm_chat(&peer, chat_level).await?;
-            Ok(vec![DaemonEvent::CommandOk {
-                command: "create_dm_chat".into(),
-            }])
-        }
-        ClientCommand::AcceptDmChat { peer, chat_level } => {
-            eng.accept_dm_chat(&peer, chat_level).await?;
+        ClientCommand::CreateDmChat {
+            peer,
+            chat_level,
+            title,
+        } => {
+            let rec = eng.create_dm_chat(&peer, chat_level, title).await?;
             if include_broadcast {
-                Ok(vec![DaemonEvent::ChatPrivacyChanged {
+                Ok(vec![DaemonEvent::DmChatCreated {
+                    chat_id: rec.chat_id,
                     peer,
-                    new_level: chat_level,
+                    chat_level,
+                    title: rec.title,
                 }])
             } else {
                 Ok(vec![])
             }
         }
-        ClientCommand::ProposeChatDowngrade { peer, new_level } => {
-            eng.propose_chat_downgrade(&peer, new_level).await?;
-            Ok(vec![DaemonEvent::CommandOk {
-                command: "propose_chat_downgrade".into(),
-            }])
-        }
-        ClientCommand::AcceptChatDowngrade { peer, new_level } => {
-            eng.accept_chat_downgrade(&peer, new_level).await?;
+        ClientCommand::DowngradeDmChat {
+            chat_id,
+            peer,
+            new_level,
+        } => {
+            eng.downgrade_dm_chat(chat_id, &peer, new_level).await?;
             if include_broadcast {
-                Ok(vec![DaemonEvent::ChatPrivacyChanged { peer, new_level }])
+                Ok(vec![DaemonEvent::ChatPrivacyChanged {
+                    chat_id: Some(chat_id),
+                    peer,
+                    new_level,
+                }])
             } else {
                 Ok(vec![])
             }
+        }
+        ClientCommand::CreateGroup {
+            name,
+            members,
+            chat_level,
+            primary_node,
+        } => {
+            let cfg = eng
+                .create_group(name, members, chat_level, primary_node)
+                .await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::GroupCreated {
+                    group_id: cfg.group_id,
+                    name: cfg.name,
+                    chat_level: cfg.chat_level,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::UpdateGroupMeta { group_id, name } => {
+            let cfg = eng.update_group_meta(&group_id, name).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::GroupUpdated {
+                    group_id,
+                    version: cfg.version,
+                    chat_level: cfg.chat_level,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::SetGroupMemberPerms {
+            group_id,
+            member,
+            permissions,
+        } => {
+            let cfg = eng
+                .set_group_member_perms(&group_id, &member, permissions)
+                .await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::GroupUpdated {
+                    group_id,
+                    version: cfg.version,
+                    chat_level: cfg.chat_level,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::InviteGroupMember { group_id, member } => {
+            let cfg = eng.invite_group_member(&group_id, &member).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::GroupUpdated {
+                    group_id,
+                    version: cfg.version,
+                    chat_level: cfg.chat_level,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::KickGroupMember { group_id, member } => {
+            let cfg = eng.kick_group_member(&group_id, &member).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::GroupUpdated {
+                    group_id,
+                    version: cfg.version,
+                    chat_level: cfg.chat_level,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::LeaveGroup { group_id } => {
+            eng.leave_group(&group_id).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "leave_group".into(),
+            }])
+        }
+        ClientCommand::DowngradeGroupPrivacy {
+            group_id,
+            new_level,
+        } => {
+            let cfg = eng.downgrade_group_privacy(&group_id, new_level).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::GroupUpdated {
+                    group_id,
+                    version: cfg.version,
+                    chat_level: cfg.chat_level,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::SendGroupMessage {
+            group_id,
+            body,
+            ttl_secs,
+        } => {
+            let msg_id = eng
+                .send_group_message(&group_id, body.clone(), ttl_secs)
+                .await?;
+            let (sender, privacy_level) = {
+                let s = eng
+                    .profiles()
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                let lvl = s
+                    .social_graph
+                    .groups
+                    .get(&group_id)
+                    .map(|g| g.chat_level)
+                    .unwrap_or(PrivacyLevel::Common);
+                (s.identity.rune_id(), lvl)
+            };
+            Ok(vec![DaemonEvent::MessageReceived {
+                scope_id: format!("group:{}", group_id.0),
+                channel_id: DEFAULT_DM_CHANNEL_ID,
+                msg_id,
+                sender,
+                privacy_level,
+                body,
+                created_at: unix_now(),
+            }])
         }
         ClientCommand::RegisterPeerAddr {
             peer,
@@ -890,16 +1017,234 @@ async fn dispatch_command_inner(
         ClientCommand::CreateGuild {
             name,
             primary_node,
+            backup_nodes,
+            auto_failover,
             join_policy,
             history_visibility,
         } => {
             let (cfg, default_channel_id) = eng
-                .create_guild(name, primary_node, join_policy, history_visibility)
+                .create_guild_with_options(
+                    name,
+                    primary_node,
+                    backup_nodes,
+                    auto_failover,
+                    join_policy,
+                    history_visibility,
+                )
                 .await?;
             Ok(vec![DaemonEvent::GuildCreated {
                 guild_id: cfg.guild_id,
                 default_channel_id,
             }])
+        }
+        ClientCommand::MigrateGuildNode {
+            guild_id,
+            new_primary_node,
+        } => {
+            let _ = eng.migrate_guild_node(&guild_id, new_primary_node).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "migrate_guild_node".into(),
+            }])
+        }
+        ClientCommand::SubmitKnock {
+            guild_id,
+            primary_node,
+            intro_text,
+        } => {
+            let _ = eng.submit_knock(guild_id, primary_node, intro_text).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "submit_knock".into(),
+            }])
+        }
+        ClientCommand::ApproveKnock {
+            guild_id,
+            applicant,
+            role_id,
+        } => {
+            let _ = eng.approve_knock(&guild_id, &applicant, role_id).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "approve_knock".into(),
+            }])
+        }
+        ClientCommand::RejectKnock {
+            guild_id,
+            applicant,
+        } => {
+            eng.reject_knock(&guild_id, &applicant).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "reject_knock".into(),
+            }])
+        }
+        ClientCommand::ExploreGuilds { query, tag } => {
+            let guilds = eng.explore_guilds(query.as_deref(), tag.as_deref()).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::ExploreResults { guilds }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::UpdateProfile {
+            display_name,
+            bio,
+            publish_to_nodes,
+        } => {
+            let card = eng
+                .update_profile(display_name, bio, publish_to_nodes)
+                .await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::ProfileUpdated { card }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::BlockUser { user } => {
+            eng.block_user(user).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "block_user".into(),
+            }])
+        }
+        ClientCommand::UnblockUser { user } => {
+            eng.unblock_user(&user).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "unblock_user".into(),
+            }])
+        }
+        ClientCommand::RemoveFriend { peer } => {
+            eng.remove_friend(&peer).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "remove_friend".into(),
+            }])
+        }
+        ClientCommand::PinItem { item, pinned } => {
+            eng.pin_item(item, pinned).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "pin_item".into(),
+            }])
+        }
+        ClientCommand::ReorderItem { item, sort_order } => {
+            eng.reorder_item(item, sort_order).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "reorder_item".into(),
+            }])
+        }
+        ClientCommand::RenameLocal { item, alias } => {
+            eng.rename_local(item, alias).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "rename_local".into(),
+            }])
+        }
+        ClientCommand::UpdatePrivacySettings { settings } => {
+            eng.update_privacy_settings(settings).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "update_privacy_settings".into(),
+            }])
+        }
+        ClientCommand::SetPeerVolume {
+            peer,
+            volume_percent,
+        } => {
+            eng.set_peer_volume(peer, volume_percent).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "set_peer_volume".into(),
+            }])
+        }
+        ClientCommand::SearchMessages {
+            query,
+            include_secret,
+            limit,
+        } => {
+            let hits = eng
+                .search_messages(&query, include_secret, if limit == 0 { 50 } else { limit })
+                .await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::SearchResults { hits }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::MarkRead {
+            scope_id,
+            peer,
+            msg_id,
+        } => {
+            eng.mark_message_read(scope_id, peer, msg_id).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "mark_read".into(),
+            }])
+        }
+        ClientCommand::ForwardMessage {
+            source_scope_id,
+            source_msg_id,
+            target_peer,
+            target_chat_id,
+            target_guild_id,
+            target_channel_id,
+            hide_original_sender,
+            ..
+        } => {
+            let (msg_id, forwarded_from) = eng
+                .forward_message(
+                    &source_scope_id,
+                    source_msg_id,
+                    target_peer,
+                    target_chat_id,
+                    target_guild_id,
+                    target_channel_id,
+                    hide_original_sender,
+                )
+                .await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::MessageForwarded {
+                    msg_id,
+                    forwarded_from,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::JoinVoice {
+            room_id,
+            muted,
+            deafened,
+        } => {
+            let (state, transferred) = eng.join_voice(room_id, muted, deafened).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::VoiceStateUpdated {
+                    state,
+                    transferred_from_other_device: transferred,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::UpdateVoiceState {
+            room_id,
+            muted,
+            deafened,
+            screen_sharing,
+        } => {
+            let (state, transferred) = eng
+                .update_voice_state(room_id, muted, deafened, screen_sharing)
+                .await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::VoiceStateUpdated {
+                    state,
+                    transferred_from_other_device: transferred,
+                }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::LeaveVoice { room_id } => {
+            let state = eng.leave_voice(room_id).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::VoiceStateUpdated {
+                    state,
+                    transferred_from_other_device: false,
+                }])
+            } else {
+                Ok(vec![])
+            }
         }
         ClientCommand::InviteMember {
             guild_id,
@@ -1050,9 +1395,23 @@ async fn dispatch_command_inner(
             channel_id,
             body,
             reply_to,
+            mentions,
+            voice_meta,
+            link_preview,
+            ttl_secs,
         } => {
             let msg_id = eng
-                .send_guild_message(&guild_id, channel_id, body.clone(), reply_to)
+                .send_guild_message_full(
+                    &guild_id,
+                    channel_id,
+                    body.clone(),
+                    reply_to,
+                    mentions,
+                    voice_meta,
+                    None,
+                    link_preview,
+                    ttl_secs,
+                )
                 .await?;
             let sender = eng
                 .profiles()
@@ -1072,12 +1431,28 @@ async fn dispatch_command_inner(
         }
         ClientCommand::SendDirectMessage {
             peer,
+            chat_id,
             privacy_level,
             body,
+            reply_to,
+            voice_meta,
+            link_preview,
+            ttl_secs,
             ..
         } => {
             let msg_id = eng
-                .send_direct_message(&peer, DEFAULT_DM_CHANNEL_ID, privacy_level, body.clone())
+                .send_direct_message_full(
+                    &peer,
+                    chat_id,
+                    DEFAULT_DM_CHANNEL_ID,
+                    privacy_level,
+                    body.clone(),
+                    reply_to,
+                    voice_meta,
+                    None,
+                    link_preview,
+                    ttl_secs,
+                )
                 .await?;
             let sender = eng
                 .profiles()
@@ -1086,7 +1461,7 @@ async fn dispatch_command_inner(
                 .identity
                 .rune_id();
             Ok(vec![DaemonEvent::MessageReceived {
-                scope_id: format!("dm:{}", peer.0),
+                scope_id: DaemonEngine::dm_scope_id(&peer, chat_id),
                 channel_id: DEFAULT_DM_CHANNEL_ID,
                 msg_id,
                 sender,
@@ -1191,6 +1566,7 @@ fn daemon_error_to_event(err: DaemonError) -> DaemonEvent {
         DaemonError::Proto(rune_proto::ProtoError::InvalidChatPrivacyTransition { .. }) => {
             "invalid_chat_privacy_transition"
         }
+        DaemonError::Proto(rune_proto::ProtoError::ForwardNotAllowed(_)) => "forward_not_allowed",
         DaemonError::RemoteNode { .. } => "remote_node_error",
         DaemonError::Network(_) => "network_error",
         _ => "daemon_error",

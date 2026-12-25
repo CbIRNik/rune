@@ -3,14 +3,17 @@ use std::sync::Arc;
 use rune_core::{
     guild::{
         verify_envelope_delete, verify_genesis_guild_config, verify_guild_config_transition,
+        verify_knock_request,
     },
-    identity::{verify_account_tombstone, verify_node_access_ticket},
+    identity::{
+        verify_account_tombstone, verify_node_access_ticket, verify_user_profile_card,
+    },
     keys::verify_ed25519,
 };
 use rune_proto::{
-    AccountTombstone, BlobId, Envelope, EnvelopeDelete, EnvelopeKind, GuildConfig, GuildId,
-    Hash32, JoinPolicy, MessageId, NodeAccessTicket, NodeId, ProfileVaultBlob, PublicKeyBytes,
-    RolePermissions, RuneId, SignatureBytes,
+    AccountTombstone, BlobId, Envelope, EnvelopeDelete, EnvelopeKind, ExploreGuildEntry,
+    GuildConfig, GuildId, Hash32, JoinPolicy, KnockRequest, MessageId, NodeAccessTicket, NodeId,
+    ProfileVaultBlob, PublicKeyBytes, RolePermissions, RuneId, SignatureBytes, UserProfileCard,
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,9 +300,9 @@ impl NodeService {
         self.ensure_storage_enabled()?;
         self.ensure_not_tombstoned(requester).await?;
 
-        if env.sender_pubkey != *requester {
-            return Err(NodeError::Forbidden(
-                "envelope sender_pubkey must match authenticated requester".into(),
+        if env.expires_at.is_some_and(|exp| exp <= now) {
+            return Err(NodeError::BadRequest(
+                "envelope expires_at is already in the past".into(),
             ));
         }
 
@@ -321,6 +324,16 @@ impl NodeService {
 
         if cfg.is_banned(requester) {
             return Err(NodeError::Forbidden("user is banned from guild".into()));
+        }
+
+        // Normally sender_pubkey must equal requester; authorized guild admins (`MANAGE_CONFIG`)
+        // may also reseed cached historical envelopes during seamless guild node migration.
+        if env.sender_pubkey != *requester
+            && !cfg.has_permission(requester, RolePermissions::MANAGE_CONFIG)
+        {
+            return Err(NodeError::Forbidden(
+                "envelope sender_pubkey must match authenticated requester".into(),
+            ));
         }
 
         match env.kind {
@@ -392,7 +405,20 @@ impl NodeService {
             return Err(NodeError::Forbidden("not a member of private guild".into()));
         }
 
+        // Automatically shred any expired TTL envelopes before serving timeline data.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let _ = self.storage.purge_expired_envelopes(now).await?;
+
         self.storage.fetch_envelopes(guild_id, after_seq, limit).await
+    }
+
+    /// Explicitly shreds expired TTL envelopes (also called on read and by background timers).
+    pub async fn purge_expired_envelopes(&self, now: i64) -> Result<u64, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.storage.purge_expired_envelopes(now).await
     }
 
     pub async fn delete_envelope(&self, del: EnvelopeDelete) -> Result<(), NodeError> {
@@ -839,6 +865,182 @@ impl NodeService {
         rune_id: &RuneId,
     ) -> Result<Option<AccountTombstone>, NodeError> {
         self.storage.get_account_tombstone(rune_id).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Signed User Profile Cards (`UserProfileCard`)
+    // -------------------------------------------------------------------------
+
+    pub async fn put_user_profile(
+        &self,
+        card: UserProfileCard,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.check_node_admission(&card.rune_id, ticket, now)?;
+        self.ensure_not_tombstoned(&card.rune_id).await?;
+        verify_user_profile_card(&card)
+            .map_err(|e| NodeError::Unauthorized(format!("invalid UserProfileCard: {e}")))?;
+        let raw_len = postcard::to_allocvec(&card)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if raw_len > 64 * 1024 {
+            return Err(NodeError::BlobTooLarge {
+                size: raw_len as u64,
+                max_allowed: 64 * 1024,
+            });
+        }
+        self.storage.put_user_profile(&card).await
+    }
+
+    pub async fn get_user_profile(
+        &self,
+        target: &RuneId,
+        requester: Option<&RuneId>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<UserProfileCard, NodeError> {
+        self.ensure_storage_enabled()?;
+        if let Some(u) = requester {
+            self.ensure_not_tombstoned(u).await?;
+        }
+        self.ensure_not_tombstoned(target).await?;
+        if matches!(
+            self.config.storage.mode,
+            StorageMode::Private | StorageMode::InviteOnly
+        ) {
+            let u = requester.ok_or_else(|| {
+                NodeError::Unauthorized("private node requires authentication to fetch profile".into())
+            })?;
+            if !self.config.is_owner(u) {
+                self.check_node_admission(u, ticket, now)?;
+            }
+        }
+        self.storage
+            .get_user_profile(target)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("profile card not found".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Knock Join Requests (`JoinPolicy::Knock`)
+    // -------------------------------------------------------------------------
+
+    pub async fn submit_knock_request(
+        &self,
+        req: KnockRequest,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(&req.applicant).await?;
+        if matches!(
+            self.config.storage.mode,
+            StorageMode::Private | StorageMode::InviteOnly
+        ) {
+            self.check_node_admission(&req.applicant, ticket, now)?;
+        }
+        if req.intro_text.len() > 1024 {
+            return Err(NodeError::BadRequest(
+                "knock intro_text exceeds 1024 bytes".into(),
+            ));
+        }
+        verify_knock_request(&req)
+            .map_err(|_| NodeError::Unauthorized("invalid KnockRequest signature".into()))?;
+        let cfg = self
+            .storage
+            .get_latest_guild_config(&req.guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+        if !matches!(cfg.join_policy, JoinPolicy::Knock) {
+            return Err(NodeError::Forbidden(
+                "guild does not accept knock join requests".into(),
+            ));
+        }
+        if cfg.is_banned(&req.applicant) {
+            return Err(NodeError::Forbidden("applicant is banned from guild".into()));
+        }
+        if cfg.is_member(&req.applicant) {
+            return Err(NodeError::Conflict("user is already a member of guild".into()));
+        }
+        self.storage.put_knock_request(&req).await
+    }
+
+    pub async fn list_knock_requests(
+        &self,
+        requester: &RuneId,
+        guild_id: &GuildId,
+    ) -> Result<Vec<KnockRequest>, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+        let cfg = self
+            .storage
+            .get_latest_guild_config(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+        if !cfg.has_permission(requester, RolePermissions::CREATE_INVITE)
+            && !cfg.has_permission(requester, RolePermissions::MANAGE_CONFIG)
+        {
+            return Err(NodeError::Forbidden(
+                "requires CREATE_INVITE or MANAGE_CONFIG to list knock requests".into(),
+            ));
+        }
+        self.storage.list_knock_requests(guild_id).await
+    }
+
+    pub async fn delete_knock_request(
+        &self,
+        requester: &RuneId,
+        guild_id: &GuildId,
+        applicant: &RuneId,
+    ) -> Result<bool, NodeError> {
+        self.ensure_storage_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+        let cfg = self
+            .storage
+            .get_latest_guild_config(guild_id)
+            .await?
+            .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
+        let allowed = requester == applicant
+            || cfg.has_permission(requester, RolePermissions::CREATE_INVITE)
+            || cfg.has_permission(requester, RolePermissions::MANAGE_CONFIG);
+        if !allowed {
+            return Err(NodeError::Forbidden(
+                "not authorized to delete knock request".into(),
+            ));
+        }
+        self.storage.delete_knock_request(guild_id, applicant).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Guild Discovery Catalog (`GET /v1/explore`)
+    // -------------------------------------------------------------------------
+
+    pub async fn explore_guilds(
+        &self,
+        query: Option<&str>,
+        tag: Option<&str>,
+        limit: u32,
+        requester: Option<&RuneId>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<Vec<ExploreGuildEntry>, NodeError> {
+        self.ensure_storage_enabled()?;
+        if let Some(u) = requester {
+            self.ensure_not_tombstoned(u).await?;
+        }
+        if matches!(
+            self.config.storage.mode,
+            StorageMode::Private | StorageMode::InviteOnly
+        ) {
+            let u = requester.ok_or_else(|| {
+                NodeError::Unauthorized("private node requires authentication for explore".into())
+            })?;
+            if !self.config.is_owner(u) {
+                self.check_node_admission(u, ticket, now)?;
+            }
+        }
+        self.storage.list_explore_guilds(query, tag, limit).await
     }
 
     /// Authorizes a WebSocket guild subscription.

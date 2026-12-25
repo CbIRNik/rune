@@ -7,8 +7,9 @@ use rune_core::{
     traits::Storage,
 };
 use rune_proto::{
-    AccountTombstone, ChannelId, Envelope, GuildConfig, GuildId, HistorySegmentMeta, MessageId,
-    PrivacyLevel, PublicKeyBytes, RuneId, WipeTarget,
+    AccountTombstone, ChannelId, Envelope, GroupConfig, GroupId, GuildConfig, GuildId,
+    HistorySegmentMeta, MessageId, PrivacyLevel, PublicKeyBytes, ReceiptStatus, RuneId,
+    UserProfileCard, WipeTarget,
 };
 use sqlx::{
     Row, SqlitePool,
@@ -46,6 +47,17 @@ pub struct StoredEncryptedMessage {
     pub created_at: i64,
     pub edited_at: Option<i64>,
     pub is_deleted: bool,
+    pub expires_at: Option<i64>,
+}
+
+/// Stored delivery / read receipt for a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredReceipt {
+    pub scope_id: String,
+    pub msg_id: MessageId,
+    pub by_pubkey: RuneId,
+    pub status: ReceiptStatus,
+    pub updated_at: i64,
 }
 
 /// Persisted offline-first Outbox item (never allowed for `SuperSecret`).
@@ -222,12 +234,18 @@ impl DaemonStorage {
                 created_at    INTEGER NOT NULL,
                 edited_at     INTEGER,
                 is_deleted    INTEGER NOT NULL DEFAULT 0,
+                expires_at    INTEGER,
                 PRIMARY KEY (profile_id, msg_id)
             );
             "#,
             r#"
             CREATE INDEX IF NOT EXISTS idx_messages_scope_created
                 ON messages (profile_id, scope_id, channel_id, created_at);
+            "#,
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_messages_expires
+                ON messages (profile_id, expires_at)
+                WHERE expires_at IS NOT NULL;
             "#,
             r#"
             CREATE TABLE IF NOT EXISTS secret_messages (
@@ -241,12 +259,48 @@ impl DaemonStorage {
                 created_at    INTEGER NOT NULL,
                 edited_at     INTEGER,
                 is_deleted    INTEGER NOT NULL DEFAULT 0,
+                expires_at    INTEGER,
                 PRIMARY KEY (profile_id, msg_id)
             );
             "#,
             r#"
             CREATE INDEX IF NOT EXISTS idx_secret_messages_scope_created
                 ON secret_messages (profile_id, scope_id, channel_id, created_at);
+            "#,
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_secret_messages_expires
+                ON secret_messages (profile_id, expires_at)
+                WHERE expires_at IS NOT NULL;
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS group_configs (
+                profile_id      BLOB NOT NULL REFERENCES profiles(profile_id) ON DELETE CASCADE,
+                group_id        BLOB NOT NULL,
+                version         INTEGER NOT NULL,
+                raw_signed_blob BLOB NOT NULL,
+                PRIMARY KEY (profile_id, group_id, version)
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS receipts (
+                profile_id  BLOB NOT NULL REFERENCES profiles(profile_id) ON DELETE CASCADE,
+                scope_id    TEXT NOT NULL,
+                msg_id      BLOB NOT NULL,
+                by_pubkey   BLOB NOT NULL,
+                status      INTEGER NOT NULL CHECK (status IN (0, 1)),
+                updated_at  INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, scope_id, msg_id, by_pubkey)
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                profile_id  BLOB NOT NULL REFERENCES profiles(profile_id) ON DELETE CASCADE,
+                rune_id     BLOB NOT NULL,
+                version     INTEGER NOT NULL,
+                raw_card    BLOB NOT NULL,
+                updated_at  INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, rune_id)
+            );
             "#,
             r#"
             CREATE TABLE IF NOT EXISTS account_tombstones (
@@ -362,6 +416,19 @@ impl DaemonStorage {
         Ok(())
     }
 
+    pub async fn update_profile_display_name(
+        &self,
+        profile_id: Uuid,
+        display_name: &str,
+    ) -> Result<(), DaemonError> {
+        sqlx::query("UPDATE profiles SET display_name = ?1 WHERE profile_id = ?2")
+            .bind(display_name)
+            .bind(profile_id.as_bytes().as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn update_secret_config(
         &self,
         profile_id: Uuid,
@@ -437,9 +504,9 @@ impl DaemonStorage {
                     r#"
                     INSERT OR IGNORE INTO messages (
                         profile_id, msg_id, scope_id, channel_id, privacy_level,
-                        sender_pubkey, nonce, ciphertext, created_at, edited_at, is_deleted
+                        sender_pubkey, nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                     "#,
                 )
                 .bind(profile_id.as_bytes().as_slice())
@@ -453,6 +520,7 @@ impl DaemonStorage {
                 .bind(msg.created_at)
                 .bind(msg.edited_at)
                 .bind(i64::from(msg.is_deleted))
+                .bind(msg.expires_at)
                 .execute(&self.pool)
                 .await?;
                 Ok(())
@@ -462,9 +530,9 @@ impl DaemonStorage {
                     r#"
                     INSERT OR IGNORE INTO secret_messages (
                         profile_id, msg_id, scope_id, channel_id,
-                        sender_pubkey, nonce, ciphertext, created_at, edited_at, is_deleted
+                        sender_pubkey, nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                     "#,
                 )
                 .bind(profile_id.as_bytes().as_slice())
@@ -477,6 +545,7 @@ impl DaemonStorage {
                 .bind(msg.created_at)
                 .bind(msg.edited_at)
                 .bind(i64::from(msg.is_deleted))
+                .bind(msg.expires_at)
                 .execute(&self.pool)
                 .await?;
                 Ok(())
@@ -493,7 +562,7 @@ impl DaemonStorage {
         let row = sqlx::query(
             r#"
             SELECT msg_id, scope_id, channel_id, privacy_level, sender_pubkey,
-                   nonce, ciphertext, created_at, edited_at, is_deleted
+                   nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
             FROM messages
             WHERE profile_id = ?1 AND msg_id = ?2
             "#,
@@ -503,6 +572,50 @@ impl DaemonStorage {
         .fetch_optional(&self.pool)
         .await?;
         row.map(row_to_message).transpose()
+    }
+
+    pub async fn get_secret_message(
+        &self,
+        profile_id: Uuid,
+        msg_id: &MessageId,
+    ) -> Result<Option<StoredEncryptedMessage>, DaemonError> {
+        let row = sqlx::query(
+            r#"
+            SELECT msg_id, scope_id, channel_id, sender_pubkey,
+                   nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+            FROM secret_messages
+            WHERE profile_id = ?1 AND msg_id = ?2
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(msg_id.0.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(row_to_secret_message).transpose()
+    }
+
+    /// Physically deletes expired TTL rows from both `messages` and `secret_messages` (`secure_delete = ON`).
+    pub async fn purge_expired_messages(
+        &self,
+        profile_id: Uuid,
+        now: i64,
+    ) -> Result<u64, DaemonError> {
+        let pid = profile_id.as_bytes().as_slice();
+        let r1 = sqlx::query(
+            "DELETE FROM messages WHERE profile_id = ?1 AND expires_at IS NOT NULL AND expires_at <= ?2",
+        )
+        .bind(pid)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        let r2 = sqlx::query(
+            "DELETE FROM secret_messages WHERE profile_id = ?1 AND expires_at IS NOT NULL AND expires_at <= ?2",
+        )
+        .bind(pid)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(r1.rows_affected().saturating_add(r2.rows_affected()))
     }
 
     /// Updates ciphertext and sets `edited_at` strictly for the original author (`sender_pubkey`)
@@ -567,7 +680,7 @@ impl DaemonStorage {
         let rows = sqlx::query(
             r#"
             SELECT msg_id, scope_id, channel_id, privacy_level, sender_pubkey,
-                   nonce, ciphertext, created_at, edited_at, is_deleted
+                   nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
             FROM messages
             WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
             ORDER BY created_at ASC
@@ -582,6 +695,25 @@ impl DaemonStorage {
         rows.into_iter().map(row_to_message).collect()
     }
 
+    pub async fn list_all_active_messages(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<Vec<StoredEncryptedMessage>, DaemonError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT msg_id, scope_id, channel_id, privacy_level, sender_pubkey,
+                   nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+            FROM messages
+            WHERE profile_id = ?1 AND is_deleted = 0
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(row_to_message).collect()
+    }
+
     pub async fn list_secret_messages(
         &self,
         profile_id: Uuid,
@@ -591,7 +723,7 @@ impl DaemonStorage {
         let rows = sqlx::query(
             r#"
             SELECT msg_id, scope_id, channel_id, sender_pubkey,
-                   nonce, ciphertext, created_at, edited_at, is_deleted
+                   nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
             FROM secret_messages
             WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
             ORDER BY created_at ASC
@@ -604,6 +736,196 @@ impl DaemonStorage {
         .await?;
 
         rows.into_iter().map(row_to_secret_message).collect()
+    }
+
+    pub async fn list_all_active_secret_messages(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<Vec<StoredEncryptedMessage>, DaemonError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT msg_id, scope_id, channel_id, sender_pubkey,
+                   nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+            FROM secret_messages
+            WHERE profile_id = ?1 AND is_deleted = 0
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(row_to_secret_message).collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // GroupConfigs, Delivery/Read Receipts, and Cached UserProfileCards
+    // -------------------------------------------------------------------------
+
+    pub async fn save_group_config(
+        &self,
+        profile_id: Uuid,
+        cfg: &GroupConfig,
+    ) -> Result<(), DaemonError> {
+        let raw = postcard::to_allocvec(cfg)
+            .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+        let ver = i64::try_from(cfg.version)
+            .map_err(|_| DaemonError::InvalidState("group config version overflow".into()))?;
+        sqlx::query(
+            r#"
+            INSERT OR REPLACE INTO group_configs (profile_id, group_id, version, raw_signed_blob)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(cfg.group_id.0.as_bytes().as_slice())
+        .bind(ver)
+        .bind(raw)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_latest_group_config(
+        &self,
+        profile_id: Uuid,
+        group_id: &GroupId,
+    ) -> Result<Option<GroupConfig>, DaemonError> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            r#"
+            SELECT raw_signed_blob FROM group_configs
+            WHERE profile_id = ?1 AND group_id = ?2
+            ORDER BY version DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(group_id.0.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((raw,)) => Ok(Some(postcard::from_bytes(&raw).map_err(|e| {
+                DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+            })?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn upsert_receipt(
+        &self,
+        profile_id: Uuid,
+        receipt: &StoredReceipt,
+    ) -> Result<(), DaemonError> {
+        let status_i64 = match receipt.status {
+            ReceiptStatus::Delivered => 0i64,
+            ReceiptStatus::Read => 1i64,
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO receipts (profile_id, scope_id, msg_id, by_pubkey, status, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(profile_id, scope_id, msg_id, by_pubkey) DO UPDATE SET
+                status = MAX(receipts.status, excluded.status),
+                updated_at = MAX(receipts.updated_at, excluded.updated_at)
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(&receipt.scope_id)
+        .bind(receipt.msg_id.0.as_bytes().as_slice())
+        .bind(receipt.by_pubkey.0.as_bytes().as_slice())
+        .bind(status_i64)
+        .bind(receipt.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_receipts_for_message(
+        &self,
+        profile_id: Uuid,
+        scope_id: &str,
+        msg_id: &MessageId,
+    ) -> Result<Vec<StoredReceipt>, DaemonError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT scope_id, msg_id, by_pubkey, status, updated_at
+            FROM receipts
+            WHERE profile_id = ?1 AND scope_id = ?2 AND msg_id = ?3
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(scope_id)
+        .bind(msg_id.0.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let status = match r.try_get::<i64, _>("status")? {
+                0 => ReceiptStatus::Delivered,
+                1 => ReceiptStatus::Read,
+                other => {
+                    return Err(DaemonError::InvalidState(format!(
+                        "invalid receipt status: {other}"
+                    )));
+                }
+            };
+            out.push(StoredReceipt {
+                scope_id: r.try_get("scope_id")?,
+                msg_id: MessageId(bytes_to_uuid(&r.try_get::<Vec<u8>, _>("msg_id")?)?),
+                by_pubkey: RuneId(bytes_to_pk(&r.try_get::<Vec<u8>, _>("by_pubkey")?)?),
+                status,
+                updated_at: r.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn save_user_profile(
+        &self,
+        profile_id: Uuid,
+        card: &UserProfileCard,
+    ) -> Result<(), DaemonError> {
+        let raw = postcard::to_allocvec(card)
+            .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+        let ver = i64::try_from(card.version)
+            .map_err(|_| DaemonError::InvalidState("profile card version overflow".into()))?;
+        sqlx::query(
+            r#"
+            INSERT INTO user_profiles (profile_id, rune_id, version, raw_card, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(profile_id, rune_id) DO UPDATE SET
+                version = CASE WHEN excluded.version > user_profiles.version THEN excluded.version ELSE user_profiles.version END,
+                raw_card = CASE WHEN excluded.version > user_profiles.version THEN excluded.raw_card ELSE user_profiles.raw_card END,
+                updated_at = CASE WHEN excluded.version > user_profiles.version THEN excluded.updated_at ELSE user_profiles.updated_at END
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(card.rune_id.0.as_bytes().as_slice())
+        .bind(ver)
+        .bind(raw)
+        .bind(card.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_user_profile(
+        &self,
+        profile_id: Uuid,
+        rune_id: &RuneId,
+    ) -> Result<Option<UserProfileCard>, DaemonError> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT raw_card FROM user_profiles WHERE profile_id = ?1 AND rune_id = ?2",
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(rune_id.0.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((raw,)) => Ok(Some(postcard::from_bytes(&raw).map_err(|e| {
+                DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+            })?)),
+            None => Ok(None),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -723,6 +1045,52 @@ impl DaemonStorage {
             })?)),
             None => Ok(None),
         }
+    }
+
+    pub async fn load_all_guild_configs(
+        &self,
+        profile_id: Uuid,
+        guild_id: &GuildId,
+    ) -> Result<Vec<GuildConfig>, DaemonError> {
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+            r#"
+            SELECT raw_signed_blob FROM guild_configs
+            WHERE profile_id = ?1 AND guild_id = ?2
+            ORDER BY version ASC
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(guild_id.0.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (raw,) in rows {
+            out.push(postcard::from_bytes(&raw).map_err(|e| {
+                DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+            })?);
+        }
+        Ok(out)
+    }
+
+    pub async fn has_cached_envelope_msg_id(
+        &self,
+        profile_id: Uuid,
+        guild_id: &GuildId,
+        msg_id: &MessageId,
+    ) -> Result<bool, DaemonError> {
+        let row: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT 1 FROM cached_envelopes
+            WHERE profile_id = ?1 AND guild_id = ?2 AND msg_id = ?3
+            LIMIT 1
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(guild_id.0.as_bytes().as_slice())
+        .bind(msg_id.0.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
     }
 
     pub async fn cache_envelope(
@@ -990,6 +1358,18 @@ impl DaemonStorage {
                 .bind(pid)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM group_configs WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM receipts WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM user_profiles WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
         }
 
         tx.commit().await?;
@@ -1106,6 +1486,7 @@ fn row_to_message(row: sqlx::sqlite::SqliteRow) -> Result<StoredEncryptedMessage
         created_at: row.try_get("created_at")?,
         edited_at: row.try_get("edited_at")?,
         is_deleted: row.try_get::<i64, _>("is_deleted")? != 0,
+        expires_at: row.try_get("expires_at")?,
     })
 }
 
@@ -1123,6 +1504,7 @@ fn row_to_secret_message(
         created_at: row.try_get("created_at")?,
         edited_at: row.try_get("edited_at")?,
         is_deleted: row.try_get::<i64, _>("is_deleted")? != 0,
+        expires_at: row.try_get("expires_at")?,
     })
 }
 

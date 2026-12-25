@@ -16,8 +16,8 @@ use rune_core::{
 };
 use rune_proto::{
     AccountTombstone, ChannelId, DeviceCertificate, DeviceRevocation, EncryptedProfileBackup,
-    LocalProfileSummary, MessageId, PrivacyLevel, RuneId, SocialGraph, WipePolicy, WipeTarget,
-    X25519PublicKeyBytes, validate_message_level,
+    LocalProfileSummary, MessageId, PrivacyLevel, RuneId, SearchHit, SocialGraph, WipePolicy,
+    WipeTarget, X25519PublicKeyBytes, validate_message_level,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -79,6 +79,17 @@ pub struct UnlockedProfileSession {
     pub secret_key: Option<SecretLayerKey>,
     /// Strictly RAM-only `PrivacyLevel::SuperSecret` buffers keyed by peer `RuneId`.
     pub super_secret_sessions: HashMap<RuneId, SuperSecretSessionBuffer>,
+    /// Last activity timestamps for `auto_lock_secs` and `secret_auto_lock_secs`.
+    pub last_activity_at: i64,
+    pub last_secret_activity_at: i64,
+}
+
+/// Outcome of calling `ProfileManager::check_auto_lock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoLockOutcome {
+    None,
+    SecretLayerLocked,
+    ProfileLocked,
 }
 
 /// Plaintext message returned to UI / engine after local decryption.
@@ -336,6 +347,8 @@ impl ProfileManager {
             social_graph: graph,
             secret_key: None,
             super_secret_sessions: HashMap::new(),
+            last_activity_at: now,
+            last_secret_activity_at: now,
         });
 
         Ok((profile_id, rune_id, device_cert))
@@ -494,6 +507,10 @@ impl ProfileManager {
                     bundle.device_x25519_secret,
                 );
 
+                let unlock_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(row.created_at);
                 self.active = Some(UnlockedProfileSession {
                     profile_id: row.profile_id,
                     display_name: row.display_name.clone(),
@@ -505,6 +522,8 @@ impl ProfileManager {
                     social_graph: graph,
                     secret_key: None,
                     super_secret_sessions: HashMap::new(),
+                    last_activity_at: unlock_ts,
+                    last_secret_activity_at: unlock_ts,
                 });
 
                 Ok(ProfileUnlockResult::Unlocked {
@@ -649,6 +668,37 @@ impl ProfileManager {
     // Local `Secret` Layer (RAM-only Argon2id key) & `SuperSecret` RAM Sessions
     // -------------------------------------------------------------------------
 
+    /// Records user activity timestamps to keep auto-lock timers fresh.
+    pub fn touch_activity(&mut self, now: i64, secret_activity: bool) {
+        if let Some(s) = self.active.as_mut() {
+            s.last_activity_at = now;
+            if secret_activity {
+                s.last_secret_activity_at = now;
+            }
+        }
+    }
+
+    /// Evaluates `auto_lock_secs` and `secret_auto_lock_secs` inactivity timeouts.
+    pub fn check_auto_lock(&mut self, now: i64) -> AutoLockOutcome {
+        let Some(s) = self.active.as_ref() else {
+            return AutoLockOutcome::None;
+        };
+        if let Some(limit) = s.social_graph.privacy_settings.auto_lock_secs
+            && now.saturating_sub(s.last_activity_at) >= limit as i64
+        {
+            self.lock_profile();
+            return AutoLockOutcome::ProfileLocked;
+        }
+        if s.secret_key.is_some()
+            && let Some(limit) = s.social_graph.privacy_settings.secret_auto_lock_secs
+            && now.saturating_sub(s.last_secret_activity_at) >= limit as i64
+        {
+            self.lock_secret_layer();
+            return AutoLockOutcome::SecretLayerLocked;
+        }
+        AutoLockOutcome::None
+    }
+
     pub async fn configure_secret_layer(&mut self, secret_password: &str) -> Result<(), DaemonError> {
         let session = self.active.as_mut().ok_or(DaemonError::ProfileLocked)?;
         let (cfg, key) = SecretLayerConfig::create(secret_password, self.kdf)?;
@@ -656,6 +706,11 @@ impl ProfileManager {
             .update_secret_config(session.profile_id, Some(&cfg))
             .await?;
         session.secret_key = Some(key);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        session.last_secret_activity_at = now;
         Ok(())
     }
 
@@ -678,6 +733,11 @@ impl ProfileManager {
             .map_err(|_| DaemonError::InvalidPassword)?;
         if let Some(s) = self.active.as_mut() {
             s.secret_key = Some(key);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            s.last_secret_activity_at = now;
         }
         Ok(())
     }
@@ -702,6 +762,36 @@ impl ProfileManager {
         body: &str,
         super_secret_peer: Option<RuneId>,
         now: i64,
+    ) -> Result<(), DaemonError> {
+        self.record_local_message_with_ttl(
+            scope_id,
+            channel_id,
+            msg_id,
+            chat_level,
+            msg_level,
+            sender_pubkey,
+            body,
+            super_secret_peer,
+            now,
+            None,
+        )
+        .await
+    }
+
+    /// Persists a message with optional TTL `expires_at` (`SuperSecret` stays strictly RAM-only).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_local_message_with_ttl(
+        &mut self,
+        scope_id: &str,
+        channel_id: ChannelId,
+        msg_id: MessageId,
+        chat_level: PrivacyLevel,
+        msg_level: PrivacyLevel,
+        sender_pubkey: RuneId,
+        body: &str,
+        super_secret_peer: Option<RuneId>,
+        now: i64,
+        expires_at: Option<i64>,
     ) -> Result<(), DaemonError> {
         validate_message_level(chat_level, msg_level)?;
         let session = self.active.as_mut().ok_or(DaemonError::ProfileLocked)?;
@@ -731,6 +821,7 @@ impl ProfileManager {
                             created_at: now,
                             edited_at: None,
                             is_deleted: false,
+                            expires_at,
                         },
                     )
                     .await
@@ -763,6 +854,7 @@ impl ProfileManager {
                             created_at: now,
                             edited_at: None,
                             is_deleted: false,
+                            expires_at,
                         },
                     )
                     .await
@@ -779,6 +871,178 @@ impl ProfileManager {
                 Ok(())
             }
         }
+    }
+
+    /// Physically deletes locally expired TTL messages from `messages` and `secret_messages`.
+    pub async fn purge_expired_local_messages(&self, now: i64) -> Result<u64, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        self.storage
+            .purge_expired_messages(session.profile_id, now)
+            .await
+    }
+
+    /// Reads and decrypts a single message by ID (checking `messages`, and `secret_messages` if unlocked).
+    pub async fn read_single_message_for_forward(
+        &self,
+        msg_id: &MessageId,
+    ) -> Result<Option<DecryptedLocalMessage>, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        if let Some(r) = self.storage.get_message(session.profile_id, msg_id).await? {
+            if r.is_deleted {
+                return Ok(None);
+            }
+            let aad = message_aad(
+                AAD_LOCAL_MSG,
+                &r.msg_id,
+                &r.scope_id,
+                &r.channel_id,
+                &r.sender_pubkey,
+                r.privacy_level,
+            );
+            let plain = session.dek.decrypt(&r.nonce, &r.ciphertext, &aad)?;
+            let body = String::from_utf8(plain)
+                .map_err(|_| DaemonError::InvalidState("invalid UTF-8 in message".into()))?;
+            return Ok(Some(DecryptedLocalMessage {
+                msg_id: r.msg_id,
+                scope_id: r.scope_id,
+                channel_id: r.channel_id,
+                privacy_level: r.privacy_level,
+                sender_pubkey: r.sender_pubkey,
+                body,
+                created_at: r.created_at,
+                edited_at: r.edited_at,
+                is_deleted: r.is_deleted,
+            }));
+        }
+        if let Some(r) = self
+            .storage
+            .get_secret_message(session.profile_id, msg_id)
+            .await?
+        {
+            // Return metadata with PrivacyLevel::Secret so `validate_forward_allowed` rejects it!
+            return Ok(Some(DecryptedLocalMessage {
+                msg_id: r.msg_id,
+                scope_id: r.scope_id,
+                channel_id: r.channel_id,
+                privacy_level: PrivacyLevel::Secret,
+                sender_pubkey: r.sender_pubkey,
+                body: String::new(),
+                created_at: r.created_at,
+                edited_at: r.edited_at,
+                is_deleted: r.is_deleted,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Searches local encrypted messages strictly in RAM (ZERO plaintext ever written to disk!).
+    /// - `Common` & `Shadow` are decrypted with `DEK` in RAM.
+    /// - `Secret` is searched ONLY when `include_secret == true` AND `secret_key` is unlocked.
+    pub async fn search_local_messages(
+        &self,
+        query: &str,
+        include_secret: bool,
+        limit: u32,
+        now: i64,
+    ) -> Result<Vec<SearchHit>, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_hits = limit.clamp(1, 200) as usize;
+        if include_secret && session.secret_key.is_none() {
+            return Err(DaemonError::SecretLayerLocked);
+        }
+
+        // Purge expired TTL messages before running search.
+        let _ = self
+            .storage
+            .purge_expired_messages(session.profile_id, now)
+            .await?;
+
+        let mut hits = Vec::new();
+        let rows = self
+            .storage
+            .list_all_active_messages(session.profile_id)
+            .await?;
+        for r in rows {
+            if hits.len() >= max_hits {
+                break;
+            }
+            if r.expires_at.is_some_and(|exp| exp <= now) || r.ciphertext.is_empty() {
+                continue;
+            }
+            let aad = message_aad(
+                AAD_LOCAL_MSG,
+                &r.msg_id,
+                &r.scope_id,
+                &r.channel_id,
+                &r.sender_pubkey,
+                r.privacy_level,
+            );
+            let Ok(plain) = session.dek.decrypt(&r.nonce, &r.ciphertext, &aad) else {
+                continue;
+            };
+            let Ok(body) = String::from_utf8(plain) else {
+                continue;
+            };
+            if body.to_lowercase().contains(&q) {
+                hits.push(SearchHit {
+                    msg_id: r.msg_id,
+                    scope_id: r.scope_id,
+                    channel_id: r.channel_id,
+                    privacy_level: r.privacy_level,
+                    sender: r.sender_pubkey,
+                    body,
+                    created_at: r.created_at,
+                });
+            }
+        }
+
+        if include_secret && let Some(sk) = session.secret_key.as_ref() {
+            let secret_rows = self
+                .storage
+                .list_all_active_secret_messages(session.profile_id)
+                .await?;
+            for r in secret_rows {
+                if hits.len() >= max_hits {
+                    break;
+                }
+                if r.expires_at.is_some_and(|exp| exp <= now) || r.ciphertext.is_empty() {
+                    continue;
+                }
+                let aad = message_aad(
+                    AAD_SECRET_MSG,
+                    &r.msg_id,
+                    &r.scope_id,
+                    &r.channel_id,
+                    &r.sender_pubkey,
+                    PrivacyLevel::Secret,
+                );
+                let Ok(plain) = sk.decrypt(&r.nonce, &r.ciphertext, &aad) else {
+                    continue;
+                };
+                let Ok(body) = String::from_utf8(plain) else {
+                    continue;
+                };
+                if body.to_lowercase().contains(&q) {
+                    hits.push(SearchHit {
+                        msg_id: r.msg_id,
+                        scope_id: r.scope_id,
+                        channel_id: r.channel_id,
+                        privacy_level: PrivacyLevel::Secret,
+                        sender: r.sender_pubkey,
+                        body,
+                        created_at: r.created_at,
+                    });
+                }
+            }
+        }
+
+        hits.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        hits.truncate(max_hits);
+        Ok(hits)
     }
 
     /// Edits a stored `Common`/`Shadow` message strictly if `editor_pubkey == original_sender`,

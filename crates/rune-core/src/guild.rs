@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::{RngCore, rngs::OsRng};
 use rune_proto::{
     ChannelDef, ChannelId, ChannelKind, EnvelopeDelete, GuildConfig, GuildId, Hash32,
-    HistoryVisibility, InviteTicket, JoinPolicy, MessageId, NodeEndpoint, PrivateGuildMeta,
-    PublicListingMeta, RoleDef, RoleId, RolePermissions, RuneId, SignatureBytes,
+    HistoryVisibility, InviteTicket, JoinPolicy, KnockRequest, MessageId, NodeEndpoint,
+    PrivateGuildMeta, PublicListingMeta, RoleDef, RoleId, RolePermissions, RuneId, SignatureBytes,
 };
 
 use crate::{
@@ -25,6 +25,8 @@ pub struct NewGuildParams {
     pub description: String,
     pub primary_node: NodeEndpoint,
     pub backup_nodes: Vec<NodeEndpoint>,
+    pub auto_failover: bool,
+    pub failover_timeout_secs: u32,
     pub join_policy: JoinPolicy,
     pub history_visibility: HistoryVisibility,
     pub max_file_size_bytes: u64,
@@ -112,6 +114,8 @@ pub fn create_genesis_guild_config(
         max_file_size_bytes: params.max_file_size_bytes,
         primary_node: params.primary_node,
         backup_nodes: params.backup_nodes,
+        auto_failover: params.auto_failover,
+        failover_timeout_secs: params.failover_timeout_secs,
         encrypted_meta: None,
         public_meta,
         updated_at: params.now,
@@ -331,4 +335,29 @@ pub fn decrypt_private_guild_meta(
         .map_err(|_| CoreError::Decryption)?;
     let raw = aead_decrypt(meta_key, &nonce, &encrypted[24..], AAD_GUILD_META)?;
     postcard::from_bytes(&raw).map_err(|e| CoreError::Serialization(e.to_string()))
+}
+
+/// Signs a join application (`KnockRequest`) for a `JoinPolicy::Knock` guild.
+pub fn sign_knock_request(
+    applicant: &IdentityKeyPair,
+    guild_id: GuildId,
+    intro_text: impl Into<String>,
+    created_at: i64,
+) -> Result<KnockRequest, CoreError> {
+    let mut req = KnockRequest {
+        guild_id,
+        applicant: applicant.rune_id(),
+        intro_text: intro_text.into(),
+        created_at,
+        signature: SignatureBytes([0u8; 64]),
+    };
+    let signing_bytes = req.canonical_signing_bytes()?;
+    req.signature = applicant.sign(&signing_bytes);
+    Ok(req)
+}
+
+/// Verifies a signed `KnockRequest` against `req.applicant`'s Ed25519 key.
+pub fn verify_knock_request(req: &KnockRequest) -> Result<(), CoreError> {
+    let signing_bytes = req.canonical_signing_bytes()?;
+    verify_ed25519(&req.applicant.0, &signing_bytes, &req.signature)
 }

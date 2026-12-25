@@ -13,7 +13,10 @@ use rune_core::{
     keys::{DeviceKeyPair, IdentityKeyPair, verify_ed25519},
     outbox::SealedPeerPacket,
 };
-use rune_proto::{BlobId, DeviceId, Hash32, MessageId, PrivacyLevel, RuneId, SignatureBytes};
+use rune_proto::{
+    BlobId, ChatId, DeviceId, GroupConfig, GroupId, Hash32, MessageId, PrivacyLevel, ReceiptStatus,
+    RuneId, SignatureBytes, UserProfileCard, VoiceState,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 
@@ -35,23 +38,45 @@ const DOMAIN_PEER_DM: &[u8] = b"rune:v1:peer-dm:";
 const DOMAIN_PEER_BURN: &[u8] = b"rune:v1:peer-burn:";
 const DOMAIN_PEER_CHAT_CTRL: &[u8] = b"rune:v1:peer-chat-ctrl:";
 
-/// Signed mutual-consent control action for shared DM chat creation and privacy downgrade.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Signed 1-click P2P control & signaling messages between peers (authenticated + replay-protected).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerChatControlKind {
-    InviteChat {
+    /// 1-click DM sub-chat creation (same `chat_id` & `chat_level` immediately active on both sides).
+    CreateDmChat {
+        chat_id: ChatId,
         chat_level: PrivacyLevel,
+        title: Option<String>,
     },
-    AcceptChat {
-        chat_level: PrivacyLevel,
+    /// Unilateral 1-click DM privacy downgrade (`Secret -> Shadow -> Common`).
+    DowngradeDmChat {
+        chat_id: ChatId,
+        new_level: PrivacyLevel,
     },
-    ProposeDowngrade {
-        from_level: PrivacyLevel,
-        to_level: PrivacyLevel,
+    /// Signed Group DM config update + optional MLS Welcome (for added member) or Commit.
+    GroupConfigUpdate {
+        config: Box<GroupConfig>,
+        welcome_bytes: Option<Vec<u8>>,
+        commit_bytes: Option<Vec<u8>>,
     },
-    AcceptDowngrade {
-        from_level: PrivacyLevel,
-        to_level: PrivacyLevel,
+    /// Encrypted Group DM MLS application envelope (for P2P groups & live fanout).
+    GroupEnvelope {
+        group_id: GroupId,
+        msg_id: MessageId,
+        mls_epoch: u64,
+        ciphertext: Vec<u8>,
+        expires_at: Option<i64>,
     },
+    /// Delivery or Read receipt.
+    DeliveryReceipt {
+        scope_id: String,
+        msg_id: MessageId,
+        status: ReceiptStatus,
+        at: i64,
+    },
+    /// Self-signed `UserProfileCard` propagation.
+    ProfileCard(Box<UserProfileCard>),
+    /// Signed single-device `VoiceState` update.
+    VoiceStateUpdate(Box<VoiceState>),
 }
 
 /// Direct device-to-device P2P wire request (never hits storage nodes).
@@ -143,7 +168,7 @@ pub fn sign_peer_burn(
 pub fn sign_peer_chat_control(
     identity: &IdentityKeyPair,
     recipient: &RuneId,
-    control: PeerChatControlKind,
+    control: &PeerChatControlKind,
     timestamp: i64,
 ) -> Result<SignatureBytes, DaemonError> {
     let bytes = canonical_peer_chat_ctrl_bytes(&identity.rune_id(), recipient, control, timestamp)?;
@@ -184,10 +209,10 @@ fn canonical_peer_burn_bytes(sender: &RuneId, recipient: &RuneId, timestamp: i64
 fn canonical_peer_chat_ctrl_bytes(
     sender: &RuneId,
     recipient: &RuneId,
-    control: PeerChatControlKind,
+    control: &PeerChatControlKind,
     timestamp: i64,
 ) -> Result<Vec<u8>, DaemonError> {
-    let ctrl_raw = postcard::to_allocvec(&control)
+    let ctrl_raw = postcard::to_allocvec(control)
         .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
     let mut out = Vec::with_capacity(DOMAIN_PEER_CHAT_CTRL.len() + 72 + ctrl_raw.len());
     out.extend_from_slice(DOMAIN_PEER_CHAT_CTRL);
@@ -583,7 +608,7 @@ async fn handle_peer_request(
             let Ok(canonical) = canonical_peer_chat_ctrl_bytes(
                 &sender_rune_id,
                 &recipient_rune_id,
-                control,
+                &control,
                 timestamp,
             ) else {
                 return PeerWireResponse::Error("canonical encode error".into());

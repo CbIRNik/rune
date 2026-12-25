@@ -32,6 +32,9 @@ pub enum ProtoError {
         to: PrivacyLevel,
     },
 
+    #[error("forwarding messages from {0:?} privacy level is strictly forbidden")]
+    ForwardNotAllowed(PrivacyLevel),
+
     #[error("invalid payload: {0}")]
     InvalidPayload(String),
 }

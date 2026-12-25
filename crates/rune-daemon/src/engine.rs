@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::SocketAddr,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -9,24 +9,34 @@ use openmls::prelude::MlsGroup;
 use rand::{RngCore, rngs::OsRng};
 use rune_core::{
     blob::{ExternalContentMeta, decrypt_blob, prepare_content_payload},
+    group::{
+        NewGroupParams, create_genesis_group_config, sign_group_config_update,
+        verify_genesis_group_config, verify_group_config_transition,
+    },
     guild::{
         NewGuildParams, create_genesis_guild_config, sign_envelope_delete,
-        sign_guild_config_update, sign_invite_ticket, verify_genesis_guild_config,
-        verify_guild_config_transition,
+        sign_guild_config_update, sign_invite_ticket, sign_knock_request,
+        verify_genesis_guild_config, verify_guild_config_transition, verify_knock_request,
     },
-    identity::{decrypt_vault_blob, encrypt_vault_blob},
+    identity::{
+        decrypt_vault_blob, encrypt_vault_blob, sign_user_profile_card, verify_user_profile_card,
+    },
     keys::SeedWordCount,
     lock::KdfParams,
     mls::{MlsClient, ProcessedMlsEvent},
     outbox::{SealedPeerPacket, open_from_peer, seal_for_peer},
+    voice::{VoiceRoomTracker, VoiceStateOutcome, sign_voice_state},
 };
 use rune_proto::{
-    BlobLocation, ChannelDef, ChannelId, ChannelKind, ChatPayload, ContentPayload,
-    DEFAULT_INLINE_THRESHOLD_BYTES, DaemonEvent, Envelope, EnvelopeKind, ExternalBlobRef,
-    FriendRecord, GuildConfig, GuildId, GuildMembershipRecord, GuildRuneLink, Hash32,
-    HistoryVisibility, JoinPolicy, LargeFileStrategy, LocalProfileSummary, MessageId, NodeEndpoint,
-    PrivacyLevel, RoleId, RolePermissions, RuneId, RuneLink, UserRuneLink, VaultSyncMode,
-    validate_chat_level_transition, validate_message_level,
+    BlobLocation, ChannelDef, ChannelId, ChannelKind, ChatId, ChatPayload, ContentPayload,
+    DEFAULT_INLINE_THRESHOLD_BYTES, DaemonEvent, DmChatRecord, Envelope, EnvelopeKind,
+    ExploreGuildEntry, ExternalBlobRef, ForwardMeta, FriendRecord, GroupConfig, GroupId,
+    GroupMembershipRecord, GroupPermissions, GuildConfig, GuildId, GuildMembershipRecord,
+    GuildRuneLink, Hash32, HistoryVisibility, JoinPolicy, KnockRequest, LargeFileStrategy,
+    LinkPreview, LocalProfileSummary, MentionTarget, MessageId, NodeEndpoint, PrivacyLevel,
+    ReceiptStatus, RoleId, RolePermissions, RuneId, RuneLink, SearchHit, SidebarItemRef,
+    UserPrivacySettings, UserProfileCard, UserRuneLink, VaultSyncMode, VoiceMessageMeta,
+    VoiceState, validate_chat_level_transition, validate_forward_allowed, validate_message_level,
 };
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
@@ -39,14 +49,46 @@ use crate::{
         sign_peer_burn, sign_peer_chat_control, sign_peer_dm,
     },
     profile::{
-        AAD_SEALED_OUTBOX, CreatedAccount, DecryptedLocalMessage, ProfileManager,
+        AAD_SEALED_OUTBOX, AutoLockOutcome, CreatedAccount, DecryptedLocalMessage, ProfileManager,
         ProfileUnlockResult,
     },
-    storage::DaemonStorage,
+    storage::{DaemonStorage, StoredReceipt},
 };
 
 const AAD_COMMON_MAILBOX_DM: &[u8] = b"rune:v1:common-mailbox-dm";
 const MAX_PENDING_SECRET_INBOX: usize = 512;
+const DEFAULT_GROUP_CHANNEL_ID: ChannelId = ChannelId(Uuid::nil());
+
+/// Structured E2EE body carried inside a `SealedPeerPacket` for P2P DMs (`Shadow`/`Secret`/`SuperSecret`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct DirectMessageWireBody {
+    body: String,
+    #[serde(default)]
+    chat_id: Option<ChatId>,
+    #[serde(default)]
+    voice_meta: Option<VoiceMessageMeta>,
+    #[serde(default)]
+    forwarded_from: Option<ForwardMeta>,
+    #[serde(default)]
+    link_preview: Option<LinkPreview>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+fn decode_dm_wire_body(raw: &[u8]) -> Option<DirectMessageWireBody> {
+    if let Ok(parsed) = postcard::from_bytes::<DirectMessageWireBody>(raw) {
+        return Some(parsed);
+    }
+    let text = String::from_utf8(raw.to_vec()).ok()?;
+    Some(DirectMessageWireBody {
+        body: text,
+        chat_id: None,
+        voice_meta: None,
+        forwarded_from: None,
+        link_preview: None,
+        expires_at: None,
+    })
+}
 
 /// Authenticated guild invite extracted from the user's blind Mailbox.
 #[derive(Clone, Debug)]
@@ -57,12 +99,23 @@ pub struct IncomingGuildWelcome {
     pub welcome_bytes: Vec<u8>,
 }
 
-/// Envelope placed inside a blind `Mailbox` for offline `Common` DMs or MLS `Welcome` delivery.
+/// Envelope placed inside a blind `Mailbox` for offline `Common` DMs, MLS `Welcome`s,
+/// Group DM config/envelopes, or 1-click DM sub-chat creation/downgrades.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum MailboxWirePayload {
     CommonDm {
         msg_id: MessageId,
+        #[serde(default)]
+        chat_id: Option<ChatId>,
         body: String,
+        #[serde(default)]
+        voice_meta: Option<VoiceMessageMeta>,
+        #[serde(default)]
+        forwarded_from: Option<ForwardMeta>,
+        #[serde(default)]
+        link_preview: Option<LinkPreview>,
+        #[serde(default)]
+        expires_at: Option<i64>,
         created_at: i64,
     },
     GuildWelcome {
@@ -70,31 +123,33 @@ enum MailboxWirePayload {
         primary_node: NodeEndpoint,
         welcome_bytes: Vec<u8>,
     },
+    PeerControl {
+        control: PeerChatControlKind,
+    },
 }
 
 /// Complete high-level `rune-daemon` runtime engine combining:
 /// - `ProfileManager` (local lock, SQLite, 4-tier privacy, Outbox, Duress/Wipe, Tombstones)
-/// - `MlsClient` + active `MlsGroup`s (OpenMLS RFC 9420)
-/// - `NodeHttpClient` (blind `rune-node` sync, GuildConfig, Blobs, Mailbox, Vault)
-/// - `DaemonP2p` (`iroh` QUIC direct P2P for `Shadow`/`Secret`/`SuperSecret` DMs & P2P blobs)
+/// - `MlsClient` + active `MlsGroup`s (OpenMLS RFC 9420 for Guilds & Group DMs)
+/// - `NodeHttpClient` (blind `rune-node` sync, GuildConfig, Blobs, Mailbox, Vault, Explore, Profiles, Knocks)
+/// - `DaemonP2p` (`iroh` QUIC direct P2P for `Shadow`/`Secret`/`SuperSecret` DMs, Groups, VoiceState & P2P blobs)
 pub struct DaemonEngine {
     profiles: ProfileManager,
     node_client: NodeHttpClient,
     mls: Option<MlsClient>,
     mls_groups: HashMap<GuildId, MlsGroup>,
+    mls_group_dms: HashMap<GroupId, MlsGroup>,
     p2p: Option<DaemonP2p>,
     p2p_rx: Option<mpsc::Receiver<IncomingP2pEvent>>,
-    /// Still-sealed `PrivacyLevel::Secret` P2P messages that arrived while the local `Secret` layer
-    /// was locked; decrypted & persisted only after the user unlocks their `Secret` password.
+    /// Still-sealed `PrivacyLevel::Secret` P2P messages/group envelopes that arrived while
+    /// the local `Secret` layer was locked; decrypted & persisted only after `Secret` unlock.
     pending_secret_inbox: Vec<IncomingP2pEvent>,
-    /// Pending outgoing DM chat creation invites (`peer -> proposed chat_level`).
-    outgoing_dm_invites: HashMap<RuneId, PrivacyLevel>,
-    /// Pending incoming DM chat creation invites awaiting user acceptance (`peer -> proposed chat_level`).
-    incoming_dm_invites: HashMap<RuneId, PrivacyLevel>,
-    /// Pending outgoing chat privacy downgrades (`peer -> (from_level, to_level)`).
-    outgoing_downgrades: HashMap<RuneId, (PrivacyLevel, PrivacyLevel)>,
-    /// Pending incoming chat privacy downgrades awaiting user acceptance (`peer -> (from_level, to_level)`).
-    incoming_downgrades: HashMap<RuneId, (PrivacyLevel, PrivacyLevel)>,
+    /// RAM-only `SuperSecret` sub-chat IDs (`chat_id -> peer`, NEVER persisted to disk!).
+    ephemeral_super_secret_chats: HashMap<ChatId, RuneId>,
+    /// Multi-device voice tracker enforcing strictly 1 active `DeviceId` per `RuneId`.
+    voice_tracker: VoiceRoomTracker,
+    /// Monotonic local `VoiceState` sequence counter for this device.
+    voice_session_seq: u64,
     peer_addrs: HashMap<RuneId, EndpointAddr>,
     p2p_bind_addr: Option<SocketAddr>,
     events_tx: broadcast::Sender<DaemonEvent>,
@@ -112,13 +167,13 @@ impl DaemonEngine {
             node_client: NodeHttpClient::new(),
             mls: None,
             mls_groups: HashMap::new(),
+            mls_group_dms: HashMap::new(),
             p2p: None,
             p2p_rx: None,
             pending_secret_inbox: Vec::new(),
-            outgoing_dm_invites: HashMap::new(),
-            incoming_dm_invites: HashMap::new(),
-            outgoing_downgrades: HashMap::new(),
-            incoming_downgrades: HashMap::new(),
+            ephemeral_super_secret_chats: HashMap::new(),
+            voice_tracker: VoiceRoomTracker::new(),
+            voice_session_seq: 0,
             peer_addrs: HashMap::new(),
             p2p_bind_addr,
             events_tx,
@@ -135,6 +190,10 @@ impl DaemonEngine {
 
     pub fn profiles_mut(&mut self) -> &mut ProfileManager {
         &mut self.profiles
+    }
+
+    pub fn voice_tracker(&self) -> &VoiceRoomTracker {
+        &self.voice_tracker
     }
 
     pub fn p2p_addr(&self) -> Option<EndpointAddr> {
@@ -156,27 +215,35 @@ impl DaemonEngine {
     }
 
     async fn start_session_subsystems(&mut self) -> Result<(), DaemonError> {
-        let (rune_id, device_id, dev_copy, guild_ids) = {
+        let (rune_id, device_id, dev_copy, guild_ids, group_ids) = {
             let s = self
                 .profiles
                 .active_session()
                 .ok_or(DaemonError::ProfileLocked)?;
             let (ed, x) = s.device.to_secret_bytes();
             let gids: Vec<GuildId> = s.social_graph.guilds.keys().copied().collect();
+            let grps: Vec<GroupId> = s.social_graph.groups.keys().copied().collect();
             (
                 s.identity.rune_id(),
                 s.device.device_id(),
                 rune_core::keys::DeviceKeyPair::from_bytes(ed, x),
                 gids,
+                grps,
             )
         };
 
         self.mls_groups.clear();
+        self.mls_group_dms.clear();
         if let Some(raw_mls) = self.profiles.load_encrypted_mls_snapshot().await? {
             let mls = MlsClient::import_snapshot(&raw_mls)?;
             for gid in guild_ids {
                 if let Some(group) = mls.load_group(gid.0.as_bytes())? {
                     self.mls_groups.insert(gid, group);
+                }
+            }
+            for grpid in group_ids {
+                if let Some(group) = mls.load_group(grpid.0.as_bytes())? {
+                    self.mls_group_dms.insert(grpid, group);
                 }
             }
             self.mls = Some(mls);
@@ -197,12 +264,12 @@ impl DaemonEngine {
     async fn stop_session_subsystems(&mut self) {
         self.mls = None;
         self.mls_groups.clear();
+        self.mls_group_dms.clear();
         self.p2p_rx = None;
         self.pending_secret_inbox.clear();
-        self.outgoing_dm_invites.clear();
-        self.incoming_dm_invites.clear();
-        self.outgoing_downgrades.clear();
-        self.incoming_downgrades.clear();
+        self.ephemeral_super_secret_chats.clear();
+        self.voice_tracker = VoiceRoomTracker::new();
+        self.voice_session_seq = 0;
         if let Some(p2p) = self.p2p.take() {
             p2p.shutdown().await;
         }
@@ -398,6 +465,8 @@ impl DaemonEngine {
                     petname: None,
                     routing_hints: u.routing_hints,
                     chat_level: PrivacyLevel::Common,
+                    pinned: false,
+                    sort_order: 0,
                     added_at: unix_now(),
                 },
             );
@@ -407,6 +476,16 @@ impl DaemonEngine {
             self.peer_addrs.insert(friend_id, addr);
         }
         Ok(friend_id)
+    }
+
+    /// Evaluates profile & Secret layer inactivity timers, locking automatically when due.
+    pub async fn check_auto_lock(&mut self, now: i64) -> AutoLockOutcome {
+        let outcome = self.profiles.check_auto_lock(now);
+        if outcome == AutoLockOutcome::ProfileLocked {
+            self.stop_session_subsystems().await;
+            let _ = self.events_tx.send(DaemonEvent::ProfileLocked);
+        }
+        outcome
     }
 
     async fn send_peer_chat_control(
@@ -428,7 +507,7 @@ impl DaemonEngine {
                 .ok_or(DaemonError::ProfileLocked)?;
             (
                 s.identity.rune_id(),
-                sign_peer_chat_control(&s.identity, peer, control, now)?,
+                sign_peer_chat_control(&s.identity, peer, &control, now)?,
             )
         };
         let resp = p2p
@@ -449,18 +528,60 @@ impl DaemonEngine {
         Ok(())
     }
 
-    /// Initiates a new DM chat with a friend at a unified agreed `chat_level`.
-    /// Once the peer accepts via `accept_dm_chat`, BOTH peers share the exact same `chat_level`.
+    /// Sends a control message over P2P first, falling back to the peer's blind Mailbox ONLY for
+    /// allowed `Common` control events when a routing hint + X25519 key exist.
+    async fn send_peer_control_or_mailbox(
+        &mut self,
+        peer: &RuneId,
+        control: PeerChatControlKind,
+        allow_mailbox_fallback: bool,
+    ) {
+        if self.send_peer_chat_control(peer, control.clone()).await.is_ok() {
+            return;
+        }
+        if !allow_mailbox_fallback {
+            return;
+        }
+        let target_opt = self.profiles.active_session().and_then(|s| {
+            let f = s.social_graph.friends.get(peer)?;
+            Some((f.routing_hints.first()?.clone(), f.x25519_pubkey?))
+        });
+        if let Some((node, x25519)) = target_opt {
+            let payload = MailboxWirePayload::PeerControl { control };
+            if let Ok(raw) = postcard::to_allocvec(&payload)
+                && let Ok(sealed) = seal_for_peer(&x25519, &raw, AAD_COMMON_MAILBOX_DM)
+                && let Ok(bytes) = postcard::to_allocvec(&sealed)
+            {
+                let res = {
+                    let Some(s) = self.profiles.active_session() else {
+                        return;
+                    };
+                    self.node_client
+                        .push_mailbox(&node, &s.identity, peer, MessageId::new(), bytes, None)
+                        .await
+                };
+                let _ = self.handle_node_result(res).await;
+            }
+        }
+    }
+
+    /// Creates a new DM chat under `peer` in **1 click** (no peer confirmation required!).
+    /// Both participants receive the exact same `chat_id` and `chat_level`.
     pub async fn create_dm_chat(
         &mut self,
         peer: &RuneId,
         chat_level: PrivacyLevel,
-    ) -> Result<(), DaemonError> {
+        title: Option<String>,
+    ) -> Result<DmChatRecord, DaemonError> {
+        let now = unix_now();
         {
             let s = self
                 .profiles
                 .active_session()
                 .ok_or(DaemonError::ProfileLocked)?;
+            if s.social_graph.blocked_users.contains(peer) {
+                return Err(DaemonError::InvalidState("user is blocked".into()));
+            }
             if !s.social_graph.friends.contains_key(peer) {
                 return Err(DaemonError::InvalidState("friend not found".into()));
             }
@@ -468,24 +589,169 @@ impl DaemonEngine {
                 return Err(DaemonError::SecretLayerLocked);
             }
         }
-        self.send_peer_chat_control(peer, PeerChatControlKind::InviteChat { chat_level })
-            .await?;
-        self.outgoing_dm_invites.insert(*peer, chat_level);
+
+        let chat_id = ChatId::new();
+        let record = DmChatRecord {
+            chat_id,
+            peer: *peer,
+            chat_level,
+            title: title.clone(),
+            local_alias: None,
+            pinned: false,
+            sort_order: 0,
+            created_at: now,
+        };
+
+        if chat_level == PrivacyLevel::SuperSecret {
+            // SuperSecret sub-chats live STRICTLY in RAM — never written to SQLite!
+            self.ephemeral_super_secret_chats.insert(chat_id, *peer);
+            if let Some(s) = self.profiles.active_session_mut() {
+                s.super_secret_sessions.entry(*peer).or_default();
+            }
+        } else {
+            {
+                let s = self
+                    .profiles
+                    .active_session_mut()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                s.social_graph.dm_chats.insert(chat_id, record.clone());
+            }
+            self.profiles.save_active_social_graph(now).await?;
+        }
+
+        let allow_mb = chat_level == PrivacyLevel::Common;
+        self.send_peer_control_or_mailbox(
+            peer,
+            PeerChatControlKind::CreateDmChat {
+                chat_id,
+                chat_level,
+                title: title.clone(),
+            },
+            allow_mb,
+        )
+        .await;
+
+        let _ = self.events_tx.send(DaemonEvent::DmChatCreated {
+            chat_id,
+            peer: *peer,
+            chat_level,
+            title,
+        });
+        Ok(record)
+    }
+
+    /// Unilaterally lowers a DM chat's privacy level (`Secret -> Shadow -> Common`) in **1 click**
+    /// without peer confirmation. Raising privacy or modifying `SuperSecret` is strictly forbidden.
+    pub async fn downgrade_dm_chat(
+        &mut self,
+        chat_id: ChatId,
+        peer: &RuneId,
+        new_level: PrivacyLevel,
+    ) -> Result<(), DaemonError> {
+        if self.ephemeral_super_secret_chats.contains_key(&chat_id) {
+            validate_chat_level_transition(PrivacyLevel::SuperSecret, new_level)?;
+        }
+        let current = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let chat = s
+                .social_graph
+                .dm_chats
+                .get(&chat_id)
+                .ok_or_else(|| DaemonError::InvalidState("DM chat not found".into()))?;
+            if chat.peer != *peer {
+                return Err(DaemonError::InvalidState(
+                    "DM chat does not belong to specified peer".into(),
+                ));
+            }
+            validate_chat_level_transition(chat.chat_level, new_level)?;
+            if chat.chat_level == PrivacyLevel::Secret
+                && new_level < PrivacyLevel::Secret
+                && s.secret_key.is_none()
+            {
+                return Err(DaemonError::SecretLayerLocked);
+            }
+            chat.chat_level
+        };
+        if current == new_level {
+            return Ok(());
+        }
+
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            if let Some(chat) = s.social_graph.dm_chats.get_mut(&chat_id) {
+                chat.chat_level = new_level;
+            }
+        }
+        self.profiles.save_active_social_graph(unix_now()).await?;
+
+        self.send_peer_control_or_mailbox(
+            peer,
+            PeerChatControlKind::DowngradeDmChat { chat_id, new_level },
+            new_level == PrivacyLevel::Common,
+        )
+        .await;
+
+        let _ = self.events_tx.send(DaemonEvent::ChatPrivacyChanged {
+            chat_id: Some(chat_id),
+            peer: *peer,
+            new_level,
+        });
         Ok(())
     }
 
-    /// Accepts a friend's DM chat invite so BOTH sides synchronously activate the exact same `chat_level`.
-    pub async fn accept_dm_chat(
+    // -------------------------------------------------------------------------
+    // Groups (Group DM: Owner full access + delegated member perms in 1 click)
+    // -------------------------------------------------------------------------
+
+    async fn claim_member_key_package_for_group(
         &mut self,
-        peer: &RuneId,
+        member: &RuneId,
+        group_node: Option<&NodeEndpoint>,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let node = if let Some(n) = group_node {
+            n.clone()
+        } else {
+            self.profiles
+                .active_session()
+                .and_then(|s| s.social_graph.friends.get(member))
+                .and_then(|f| f.routing_hints.first().cloned())
+                .or_else(|| {
+                    self.profiles
+                        .active_session()
+                        .and_then(|s| s.social_graph.known_nodes.first().cloned())
+                })
+                .ok_or_else(|| {
+                    DaemonError::Network("no node available to claim member KeyPackage".into())
+                })?
+        };
+        let kp_res = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            self.node_client
+                .claim_key_package(&node, &s.identity, member, None)
+                .await
+        };
+        self.handle_node_result(kp_res).await
+    }
+
+    /// Creates a Group DM in 1 click with `Common`, `Shadow`, or `Secret` privacy.
+    pub async fn create_group(
+        &mut self,
+        name: String,
+        members: Vec<RuneId>,
         chat_level: PrivacyLevel,
-    ) -> Result<(), DaemonError> {
-        if self.incoming_dm_invites.get(peer) != Some(&chat_level) {
-            return Err(DaemonError::InvalidState(
-                "no matching pending DM chat invite from this peer".into(),
-            ));
-        }
-        {
+        primary_node: Option<NodeEndpoint>,
+    ) -> Result<GroupConfig, DaemonError> {
+        let now = unix_now();
+        let (pid, my_id) = {
             let s = self
                 .profiles
                 .active_session()
@@ -493,131 +759,1127 @@ impl DaemonEngine {
             if chat_level == PrivacyLevel::Secret && s.secret_key.is_none() {
                 return Err(DaemonError::SecretLayerLocked);
             }
+            (s.profile_id, s.identity.rune_id())
+        };
+
+        let mut initial_members: BTreeMap<RuneId, GroupPermissions> = BTreeMap::new();
+        let mut peer_list: Vec<RuneId> = Vec::new();
+        {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            for m in members {
+                if m == my_id || s.social_graph.blocked_users.contains(&m) {
+                    continue;
+                }
+                if initial_members
+                    .insert(m, GroupPermissions::empty())
+                    .is_none()
+                {
+                    peer_list.push(m);
+                }
+            }
         }
-        self.send_peer_chat_control(peer, PeerChatControlKind::AcceptChat { chat_level })
+
+        let (_gkp, cfg) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            create_genesis_group_config(
+                &s.identity,
+                NewGroupParams {
+                    name: name.clone(),
+                    avatar_ref: None,
+                    chat_level,
+                    primary_node: primary_node.clone(),
+                    initial_members,
+                    now,
+                },
+            )?
+        };
+
+        let mut group = self
+            .mls
+            .as_ref()
+            .ok_or(DaemonError::ProfileLocked)?
+            .create_group(cfg.group_id.0.as_bytes())?;
+
+        let mut welcomes_by_peer: Vec<(RuneId, Vec<u8>)> = Vec::new();
+        if !peer_list.is_empty() {
+            let mut kps = Vec::with_capacity(peer_list.len());
+            for peer in &peer_list {
+                kps.push(
+                    self.claim_member_key_package_for_group(peer, primary_node.as_ref())
+                        .await?,
+                );
+            }
+            let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
+            let bundle = mls.add_members(&mut group, &kps)?;
+            for peer in &peer_list {
+                welcomes_by_peer.push((*peer, bundle.welcome_bytes.clone()));
+            }
+        }
+
+        self.mls_group_dms.insert(cfg.group_id, group);
+        self.profiles
+            .storage()
+            .save_group_config(pid, &cfg)
             .await?;
-        self.incoming_dm_invites.remove(peer);
-        self.apply_agreed_chat_level(peer, chat_level).await
-    }
-
-    /// Proposes lowering a shared DM chat's privacy level (`Secret -> Shadow -> Common`).
-    /// Raising privacy or altering `SuperSecret` is strictly forbidden (`InvalidChatPrivacyTransition`).
-    /// Takes effect on BOTH sides only after the peer confirms via `accept_chat_downgrade`.
-    pub async fn propose_chat_downgrade(
-        &mut self,
-        peer: &RuneId,
-        new_level: PrivacyLevel,
-    ) -> Result<(), DaemonError> {
-        let current = {
-            let s = self
-                .profiles
-                .active_session()
-                .ok_or(DaemonError::ProfileLocked)?;
-            let current = s
-                .social_graph
-                .friends
-                .get(peer)
-                .ok_or_else(|| DaemonError::InvalidState("friend not found".into()))?
-                .chat_level;
-            validate_chat_level_transition(current, new_level)?;
-            if current == PrivacyLevel::Secret
-                && new_level < PrivacyLevel::Secret
-                && s.secret_key.is_none()
-            {
-                return Err(DaemonError::SecretLayerLocked);
-            }
-            current
-        };
-        if current == new_level {
-            return Ok(());
-        }
-        self.send_peer_chat_control(
-            peer,
-            PeerChatControlKind::ProposeDowngrade {
-                from_level: current,
-                to_level: new_level,
-            },
-        )
-        .await?;
-        self.outgoing_downgrades.insert(*peer, (current, new_level));
-        Ok(())
-    }
-
-    /// Accepts a peer's pending chat privacy downgrade proposal so BOTH sides lower `chat_level`
-    /// synchronously (old messages keep their original stronger privacy & storage).
-    pub async fn accept_chat_downgrade(
-        &mut self,
-        peer: &RuneId,
-        new_level: PrivacyLevel,
-    ) -> Result<(), DaemonError> {
-        let current = {
-            let s = self
-                .profiles
-                .active_session()
-                .ok_or(DaemonError::ProfileLocked)?;
-            let current = s
-                .social_graph
-                .friends
-                .get(peer)
-                .ok_or_else(|| DaemonError::InvalidState("friend not found".into()))?
-                .chat_level;
-            if self.incoming_downgrades.get(peer) != Some(&(current, new_level)) {
-                return Err(DaemonError::InvalidState(
-                    "no matching pending downgrade proposal from this peer".into(),
-                ));
-            }
-            validate_chat_level_transition(current, new_level)?;
-            if current == PrivacyLevel::Secret
-                && new_level < PrivacyLevel::Secret
-                && s.secret_key.is_none()
-            {
-                return Err(DaemonError::SecretLayerLocked);
-            }
-            current
-        };
-        self.send_peer_chat_control(
-            peer,
-            PeerChatControlKind::AcceptDowngrade {
-                from_level: current,
-                to_level: new_level,
-            },
-        )
-        .await?;
-        self.incoming_downgrades.remove(peer);
-        self.apply_agreed_chat_level(peer, new_level).await
-    }
-
-    async fn apply_agreed_chat_level(
-        &mut self,
-        peer: &RuneId,
-        new_level: PrivacyLevel,
-    ) -> Result<(), DaemonError> {
-        if new_level == PrivacyLevel::SuperSecret {
+        {
             let s = self
                 .profiles
                 .active_session_mut()
                 .ok_or(DaemonError::ProfileLocked)?;
-            s.super_secret_sessions.entry(*peer).or_default();
-        } else {
-            {
-                let s = self
-                    .profiles
-                    .active_session_mut()
-                    .ok_or(DaemonError::ProfileLocked)?;
-                let f = s
-                    .social_graph
-                    .friends
-                    .get_mut(peer)
-                    .ok_or_else(|| DaemonError::InvalidState("friend not found".into()))?;
-                f.chat_level = new_level;
-            }
-            self.profiles.save_active_social_graph(unix_now()).await?;
+            s.social_graph.groups.insert(
+                cfg.group_id,
+                GroupMembershipRecord {
+                    group_id: cfg.group_id,
+                    primary_node: primary_node.clone(),
+                    chat_level,
+                    local_alias: None,
+                    pinned: false,
+                    sort_order: 0,
+                    joined_at: now,
+                },
+            );
         }
-        let _ = self.events_tx.send(DaemonEvent::ChatPrivacyChanged {
-            peer: *peer,
-            new_level,
+        self.profiles.save_active_social_graph(now).await?;
+        self.persist_mls_state().await?;
+
+        let allow_mb = chat_level == PrivacyLevel::Common;
+        for (peer, welcome_bytes) in welcomes_by_peer {
+            self.send_peer_control_or_mailbox(
+                &peer,
+                PeerChatControlKind::GroupConfigUpdate {
+                    config: Box::new(cfg.clone()),
+                    welcome_bytes: Some(welcome_bytes),
+                    commit_bytes: None,
+                },
+                allow_mb,
+            )
+            .await;
+        }
+
+        let _ = self.events_tx.send(DaemonEvent::GroupCreated {
+            group_id: cfg.group_id,
+            name: cfg.name.clone(),
+            chat_level: cfg.chat_level,
+        });
+        Ok(cfg)
+    }
+
+    async fn broadcast_group_config_update(
+        &mut self,
+        cfg: &GroupConfig,
+        commit_bytes: Option<Vec<u8>>,
+        extra_targets: &[RuneId],
+    ) {
+        let Some(my_id) = self.profiles.active_session().map(|s| s.identity.rune_id()) else {
+            return;
+        };
+        let allow_mb = cfg.chat_level == PrivacyLevel::Common;
+        let mut targets: BTreeSet<RuneId> = cfg.members.keys().copied().collect();
+        for t in extra_targets {
+            targets.insert(*t);
+        }
+        targets.remove(&my_id);
+        for peer in targets {
+            self.send_peer_control_or_mailbox(
+                &peer,
+                PeerChatControlKind::GroupConfigUpdate {
+                    config: Box::new(cfg.clone()),
+                    welcome_bytes: None,
+                    commit_bytes: commit_bytes.clone(),
+                },
+                allow_mb,
+            )
+            .await;
+        }
+    }
+
+    pub async fn update_group_meta(
+        &mut self,
+        group_id: &GroupId,
+        name: String,
+    ) -> Result<GroupConfig, DaemonError> {
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev = self
+            .profiles
+            .storage()
+            .load_latest_group_config(pid, group_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
+        let mut next_draft = prev.clone();
+        next_draft.name = name;
+        next_draft.updated_at = unix_now();
+        let next = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_group_config_update(&prev, next_draft, &s.identity)?
+        };
+        self.profiles
+            .storage()
+            .save_group_config(pid, &next)
+            .await?;
+        self.broadcast_group_config_update(&next, None, &[]).await;
+        let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
+            group_id: *group_id,
+            version: next.version,
+            chat_level: next.chat_level,
+        });
+        Ok(next)
+    }
+
+    pub async fn set_group_member_perms(
+        &mut self,
+        group_id: &GroupId,
+        member: &RuneId,
+        permissions: GroupPermissions,
+    ) -> Result<GroupConfig, DaemonError> {
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev = self
+            .profiles
+            .storage()
+            .load_latest_group_config(pid, group_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
+        if !prev.is_member(member) {
+            return Err(DaemonError::InvalidState("target is not a group member".into()));
+        }
+        let mut next_draft = prev.clone();
+        next_draft.members.insert(*member, permissions);
+        next_draft.updated_at = unix_now();
+        let next = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_group_config_update(&prev, next_draft, &s.identity)?
+        };
+        self.profiles
+            .storage()
+            .save_group_config(pid, &next)
+            .await?;
+        self.broadcast_group_config_update(&next, None, &[]).await;
+        let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
+            group_id: *group_id,
+            version: next.version,
+            chat_level: next.chat_level,
+        });
+        Ok(next)
+    }
+
+    pub async fn invite_group_member(
+        &mut self,
+        group_id: &GroupId,
+        member: &RuneId,
+    ) -> Result<GroupConfig, DaemonError> {
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev = self
+            .profiles
+            .storage()
+            .load_latest_group_config(pid, group_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
+        let mut next_draft = prev.clone();
+        next_draft
+            .members
+            .insert(*member, GroupPermissions::empty());
+        next_draft.updated_at = unix_now();
+        let next = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_group_config_update(&prev, next_draft, &s.identity)?
+        };
+
+        let kp = self
+            .claim_member_key_package_for_group(member, prev.primary_node.as_ref())
+            .await?;
+        let bundle = {
+            let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
+            let group = self
+                .mls_group_dms
+                .get_mut(group_id)
+                .ok_or_else(|| DaemonError::InvalidState("group MLS state missing".into()))?;
+            mls.add_members(group, &[kp])?
+        };
+        self.profiles
+            .storage()
+            .save_group_config(pid, &next)
+            .await?;
+        self.persist_mls_state().await?;
+
+        let allow_mb = next.chat_level == PrivacyLevel::Common;
+        // Send Welcome to the new member!
+        self.send_peer_control_or_mailbox(
+            member,
+            PeerChatControlKind::GroupConfigUpdate {
+                config: Box::new(next.clone()),
+                welcome_bytes: Some(bundle.welcome_bytes),
+                commit_bytes: None,
+            },
+            allow_mb,
+        )
+        .await;
+        // Send Commit + updated config to existing members!
+        let my_id = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .identity
+            .rune_id();
+        for existing in prev.members.keys() {
+            if *existing == my_id {
+                continue;
+            }
+            self.send_peer_control_or_mailbox(
+                existing,
+                PeerChatControlKind::GroupConfigUpdate {
+                    config: Box::new(next.clone()),
+                    welcome_bytes: None,
+                    commit_bytes: Some(bundle.commit_bytes.clone()),
+                },
+                allow_mb,
+            )
+            .await;
+        }
+        let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
+            group_id: *group_id,
+            version: next.version,
+            chat_level: next.chat_level,
+        });
+        Ok(next)
+    }
+
+    pub async fn kick_group_member(
+        &mut self,
+        group_id: &GroupId,
+        member: &RuneId,
+    ) -> Result<GroupConfig, DaemonError> {
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev = self
+            .profiles
+            .storage()
+            .load_latest_group_config(pid, group_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
+        let mut next_draft = prev.clone();
+        next_draft.members.remove(member);
+        next_draft.updated_at = unix_now();
+        let next = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_group_config_update(&prev, next_draft, &s.identity)?
+        };
+
+        let commit_opt = {
+            let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
+            let group = self
+                .mls_group_dms
+                .get_mut(group_id)
+                .ok_or_else(|| DaemonError::InvalidState("group MLS state missing".into()))?;
+            if mls.has_member_rune_id(group, member) {
+                Some(mls.remove_member_by_rune_id(group, member)?)
+            } else {
+                None
+            }
+        };
+        self.profiles
+            .storage()
+            .save_group_config(pid, &next)
+            .await?;
+        self.persist_mls_state().await?;
+
+        self.broadcast_group_config_update(&next, commit_opt, &[*member])
+            .await;
+        let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
+            group_id: *group_id,
+            version: next.version,
+            chat_level: next.chat_level,
+        });
+        Ok(next)
+    }
+
+    pub async fn leave_group(&mut self, group_id: &GroupId) -> Result<(), DaemonError> {
+        let (pid, my_id) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            (s.profile_id, s.identity.rune_id())
+        };
+        let prev = self
+            .profiles
+            .storage()
+            .load_latest_group_config(pid, group_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
+        let mut next_draft = prev.clone();
+        next_draft.members.remove(&my_id);
+        next_draft.updated_at = unix_now();
+        let next = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_group_config_update(&prev, next_draft, &s.identity)?
+        };
+        self.broadcast_group_config_update(&next, None, &[]).await;
+        self.mls_group_dms.remove(group_id);
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph.groups.remove(group_id);
+        }
+        self.profiles.save_active_social_graph(unix_now()).await?;
+        let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
+            group_id: *group_id,
+            version: next.version,
+            chat_level: next.chat_level,
         });
         Ok(())
+    }
+
+    pub async fn downgrade_group_privacy(
+        &mut self,
+        group_id: &GroupId,
+        new_level: PrivacyLevel,
+    ) -> Result<GroupConfig, DaemonError> {
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev = self
+            .profiles
+            .storage()
+            .load_latest_group_config(pid, group_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
+        if prev.chat_level == PrivacyLevel::Secret && new_level < PrivacyLevel::Secret {
+            let secret_locked = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?
+                .secret_key
+                .is_none();
+            if secret_locked {
+                return Err(DaemonError::SecretLayerLocked);
+            }
+        }
+        let mut next_draft = prev.clone();
+        next_draft.chat_level = new_level;
+        next_draft.updated_at = unix_now();
+        let next = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_group_config_update(&prev, next_draft, &s.identity)?
+        };
+        self.profiles
+            .storage()
+            .save_group_config(pid, &next)
+            .await?;
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            if let Some(rec) = s.social_graph.groups.get_mut(group_id) {
+                rec.chat_level = new_level;
+            }
+        }
+        self.profiles.save_active_social_graph(unix_now()).await?;
+        self.broadcast_group_config_update(&next, None, &[]).await;
+        let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
+            group_id: *group_id,
+            version: next.version,
+            chat_level: next.chat_level,
+        });
+        Ok(next)
+    }
+
+    pub async fn send_group_message(
+        &mut self,
+        group_id: &GroupId,
+        body: impl Into<String>,
+        ttl_secs: Option<u64>,
+    ) -> Result<MessageId, DaemonError> {
+        let body = body.into();
+        let now = unix_now();
+        let expires_at = ttl_secs.map(|s| now.saturating_add(s as i64));
+        let msg_id = MessageId::new();
+
+        let (pid, my_id) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            (s.profile_id, s.identity.rune_id())
+        };
+        let cfg = self
+            .profiles
+            .storage()
+            .load_latest_group_config(pid, group_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
+        if !cfg.is_member(&my_id) {
+            return Err(DaemonError::InvalidState("not a member of group".into()));
+        }
+
+        let payload = ChatPayload::MessageNew {
+            msg_id,
+            channel_id: DEFAULT_GROUP_CHANNEL_ID,
+            privacy_level: cfg.chat_level,
+            reply_to: None,
+            body: ContentPayload::inline_text(body.clone()),
+            attachments: vec![],
+            mentions: vec![],
+            voice_meta: None,
+            forwarded_from: None,
+            link_preview: None,
+            expires_at,
+            created_at: now,
+        };
+
+        let scope_id = format!("group:{}", group_id.0);
+        // Record locally first (verifies SecretLayerKey is unlocked if group is Secret!).
+        self.profiles
+            .record_local_message_with_ttl(
+                &scope_id,
+                DEFAULT_GROUP_CHANNEL_ID,
+                msg_id,
+                cfg.chat_level,
+                cfg.chat_level,
+                my_id,
+                &body,
+                None,
+                now,
+                expires_at,
+            )
+            .await?;
+
+        let (ct, epoch) = {
+            let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
+            let group = self
+                .mls_group_dms
+                .get_mut(group_id)
+                .ok_or_else(|| DaemonError::InvalidState("group MLS state missing".into()))?;
+            let ct = mls.encrypt_payload(group, &payload)?;
+            (ct, group.epoch().as_u64())
+        };
+        self.persist_mls_state().await?;
+
+        let allow_mb = cfg.chat_level == PrivacyLevel::Common;
+        for peer in cfg.members.keys() {
+            if *peer == my_id {
+                continue;
+            }
+            self.send_peer_control_or_mailbox(
+                peer,
+                PeerChatControlKind::GroupEnvelope {
+                    group_id: *group_id,
+                    msg_id,
+                    mls_epoch: epoch,
+                    ciphertext: ct.clone(),
+                    expires_at,
+                },
+                allow_mb,
+            )
+            .await;
+        }
+        Ok(msg_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Contacts, Blocking, Sidebar Layout (Pin / Reorder / Local Alias) & Settings
+    // -------------------------------------------------------------------------
+
+    pub async fn block_user(&mut self, user: RuneId) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph.blocked_users.insert(user);
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn unblock_user(&mut self, user: &RuneId) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph.blocked_users.remove(user);
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn remove_friend(&mut self, peer: &RuneId) -> Result<(), DaemonError> {
+        self.profiles.burn_super_secret_session(peer);
+        self.ephemeral_super_secret_chats.retain(|_, p| p != peer);
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph.friends.remove(peer);
+            s.social_graph.dm_chats.retain(|_, c| c.peer != *peer);
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn pin_item(&mut self, item: SidebarItemRef, pinned: bool) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            match item {
+                SidebarItemRef::Friend { rune_id } => {
+                    s.social_graph
+                        .friends
+                        .get_mut(&rune_id)
+                        .ok_or_else(|| DaemonError::InvalidState("friend not found".into()))?
+                        .pinned = pinned;
+                }
+                SidebarItemRef::DmChat { chat_id } => {
+                    s.social_graph
+                        .dm_chats
+                        .get_mut(&chat_id)
+                        .ok_or_else(|| DaemonError::InvalidState("DM chat not found".into()))?
+                        .pinned = pinned;
+                }
+                SidebarItemRef::Group { group_id } => {
+                    s.social_graph
+                        .groups
+                        .get_mut(&group_id)
+                        .ok_or_else(|| DaemonError::InvalidState("group not found".into()))?
+                        .pinned = pinned;
+                }
+                SidebarItemRef::Guild { guild_id } => {
+                    s.social_graph
+                        .guilds
+                        .get_mut(&guild_id)
+                        .ok_or_else(|| DaemonError::InvalidState("guild not found".into()))?
+                        .pinned = pinned;
+                }
+            }
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn reorder_item(
+        &mut self,
+        item: SidebarItemRef,
+        sort_order: u32,
+    ) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            match item {
+                SidebarItemRef::Friend { rune_id } => {
+                    s.social_graph
+                        .friends
+                        .get_mut(&rune_id)
+                        .ok_or_else(|| DaemonError::InvalidState("friend not found".into()))?
+                        .sort_order = sort_order;
+                }
+                SidebarItemRef::DmChat { chat_id } => {
+                    s.social_graph
+                        .dm_chats
+                        .get_mut(&chat_id)
+                        .ok_or_else(|| DaemonError::InvalidState("DM chat not found".into()))?
+                        .sort_order = sort_order;
+                }
+                SidebarItemRef::Group { group_id } => {
+                    s.social_graph
+                        .groups
+                        .get_mut(&group_id)
+                        .ok_or_else(|| DaemonError::InvalidState("group not found".into()))?
+                        .sort_order = sort_order;
+                }
+                SidebarItemRef::Guild { guild_id } => {
+                    s.social_graph
+                        .guilds
+                        .get_mut(&guild_id)
+                        .ok_or_else(|| DaemonError::InvalidState("guild not found".into()))?
+                        .sort_order = sort_order;
+                }
+            }
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn rename_local(
+        &mut self,
+        item: SidebarItemRef,
+        alias: Option<String>,
+    ) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            match item {
+                SidebarItemRef::Friend { rune_id } => {
+                    s.social_graph
+                        .friends
+                        .get_mut(&rune_id)
+                        .ok_or_else(|| DaemonError::InvalidState("friend not found".into()))?
+                        .petname = alias;
+                }
+                SidebarItemRef::DmChat { chat_id } => {
+                    s.social_graph
+                        .dm_chats
+                        .get_mut(&chat_id)
+                        .ok_or_else(|| DaemonError::InvalidState("DM chat not found".into()))?
+                        .local_alias = alias;
+                }
+                SidebarItemRef::Group { group_id } => {
+                    s.social_graph
+                        .groups
+                        .get_mut(&group_id)
+                        .ok_or_else(|| DaemonError::InvalidState("group not found".into()))?
+                        .local_alias = alias;
+                }
+                SidebarItemRef::Guild { guild_id } => {
+                    s.social_graph
+                        .guilds
+                        .get_mut(&guild_id)
+                        .ok_or_else(|| DaemonError::InvalidState("guild not found".into()))?
+                        .local_alias = alias;
+                }
+            }
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn update_privacy_settings(
+        &mut self,
+        settings: UserPrivacySettings,
+    ) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph.privacy_settings = settings;
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    pub async fn set_peer_volume(
+        &mut self,
+        peer: RuneId,
+        volume_percent: u16,
+    ) -> Result<(), DaemonError> {
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph
+                .privacy_settings
+                .peer_volumes
+                .insert(peer, volume_percent.min(200));
+        }
+        self.profiles.save_active_social_graph(unix_now()).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Signed UserProfileCards, Explore Directory, & Knock Join Requests
+    // -------------------------------------------------------------------------
+
+    pub async fn update_profile(
+        &mut self,
+        display_name: String,
+        bio: String,
+        publish_to_nodes: Vec<NodeEndpoint>,
+    ) -> Result<UserProfileCard, DaemonError> {
+        let now = unix_now();
+        let (pid, my_id) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            (s.profile_id, s.identity.rune_id())
+        };
+        let prev_ver = self
+            .profiles
+            .storage()
+            .load_user_profile(pid, &my_id)
+            .await?
+            .map(|c| c.version)
+            .unwrap_or(0);
+        let card = {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.display_name = display_name.clone();
+            s.social_graph.display_name = display_name.clone();
+            s.social_graph.bio = bio.clone();
+            sign_user_profile_card(
+                &s.identity,
+                prev_ver.saturating_add(1),
+                display_name.clone(),
+                bio,
+                s.social_graph.avatar_ref.clone(),
+                vec![s.device_cert.clone()],
+                vec![],
+                now,
+            )?
+        };
+        self.profiles
+            .storage()
+            .update_profile_display_name(pid, &display_name)
+            .await?;
+        self.profiles
+            .storage()
+            .save_user_profile(pid, &card)
+            .await?;
+        self.profiles.save_active_social_graph(now).await?;
+
+        for node in &publish_to_nodes {
+            let res = self.node_client.put_user_profile(node, &card, None).await;
+            self.handle_node_result(res).await?;
+        }
+
+        // Push updated card to online P2P friends best-effort.
+        let friend_ids: Vec<RuneId> = self
+            .profiles
+            .active_session()
+            .map(|s| s.social_graph.friends.keys().copied().collect())
+            .unwrap_or_default();
+        for fid in friend_ids {
+            let _ = self
+                .send_peer_chat_control(&fid, PeerChatControlKind::ProfileCard(Box::new(card.clone())))
+                .await;
+        }
+
+        let _ = self.events_tx.send(DaemonEvent::ProfileUpdated {
+            card: card.clone(),
+        });
+        Ok(card)
+    }
+
+    pub async fn fetch_user_profile(
+        &mut self,
+        node: &NodeEndpoint,
+        target: &RuneId,
+    ) -> Result<Option<UserProfileCard>, DaemonError> {
+        let (pid, res) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let res = self
+                .node_client
+                .get_user_profile(node, target, Some(&s.identity), None)
+                .await;
+            (s.profile_id, res)
+        };
+        let Some(card) = self.handle_node_result(res).await? else {
+            return Ok(None);
+        };
+        verify_user_profile_card(&card)?;
+        if card.rune_id != *target {
+            return Err(DaemonError::InvalidState(
+                "node returned profile card for mismatched RuneId".into(),
+            ));
+        }
+        self.profiles
+            .storage()
+            .save_user_profile(pid, &card)
+            .await?;
+        Ok(Some(card))
+    }
+
+    pub async fn submit_knock(
+        &mut self,
+        guild_id: GuildId,
+        primary_node: NodeEndpoint,
+        intro_text: String,
+    ) -> Result<KnockRequest, DaemonError> {
+        let now = unix_now();
+        let req = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_knock_request(&s.identity, guild_id, intro_text, now)?
+        };
+        let res = self
+            .node_client
+            .submit_knock_request(&primary_node, &req, None)
+            .await;
+        self.handle_node_result(res).await?;
+        Ok(req)
+    }
+
+    pub async fn list_knocks(&mut self, guild_id: &GuildId) -> Result<Vec<KnockRequest>, DaemonError> {
+        let node = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph
+                .guilds
+                .get(guild_id)
+                .ok_or_else(|| DaemonError::InvalidState("not a member of guild".into()))?
+                .primary_node
+                .clone()
+        };
+        let res = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            self.node_client
+                .list_knock_requests(&node, &s.identity, guild_id)
+                .await
+        };
+        let list = self.handle_node_result(res).await?;
+        let mut verified = Vec::with_capacity(list.len());
+        for k in list {
+            if verify_knock_request(&k).is_ok() && k.guild_id == *guild_id {
+                verified.push(k);
+            }
+        }
+        Ok(verified)
+    }
+
+    pub async fn approve_knock(
+        &mut self,
+        guild_id: &GuildId,
+        applicant: &RuneId,
+        role_id: RoleId,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let welcome = self
+            .invite_member_to_guild(guild_id, applicant, role_id)
+            .await?;
+        let _ = self.reject_knock(guild_id, applicant).await;
+        Ok(welcome)
+    }
+
+    pub async fn reject_knock(
+        &mut self,
+        guild_id: &GuildId,
+        applicant: &RuneId,
+    ) -> Result<(), DaemonError> {
+        let node = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            s.social_graph
+                .guilds
+                .get(guild_id)
+                .ok_or_else(|| DaemonError::InvalidState("not a member of guild".into()))?
+                .primary_node
+                .clone()
+        };
+        let res = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            self.node_client
+                .delete_knock_request(&node, &s.identity, guild_id, applicant)
+                .await
+        };
+        self.handle_node_result(res).await
+    }
+
+    pub async fn explore_guilds(
+        &mut self,
+        query: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Vec<ExploreGuildEntry>, DaemonError> {
+        let nodes: Vec<NodeEndpoint> = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let mut all = s.social_graph.known_nodes.clone();
+            for g in s.social_graph.guilds.values() {
+                if !all.iter().any(|n| n.node_id == g.primary_node.node_id) {
+                    all.push(g.primary_node.clone());
+                }
+            }
+            all
+        };
+
+        let mut seen: HashMap<GuildId, ExploreGuildEntry> = HashMap::new();
+        for node in nodes {
+            let res = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                self.node_client
+                    .explore_guilds(&node, query, tag, 50, Some(&s.identity), None)
+                    .await
+            };
+            if let Ok(entries) = self.handle_node_result(res).await {
+                for entry in entries {
+                    seen.entry(entry.guild_id)
+                        .and_modify(|cur| {
+                            if entry.updated_at > cur.updated_at {
+                                *cur = entry.clone();
+                            }
+                        })
+                        .or_insert(entry);
+                }
+            }
+        }
+        let mut results: Vec<ExploreGuildEntry> = seen.into_values().collect();
+        results.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        let _ = self.events_tx.send(DaemonEvent::ExploreResults {
+            guilds: results.clone(),
+        });
+        Ok(results)
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Device Voice Signaling (`VoiceState`: strictly 1 active device/RuneId)
+    // -------------------------------------------------------------------------
+
+    pub async fn join_voice(
+        &mut self,
+        room_id: String,
+        muted: bool,
+        deafened: bool,
+    ) -> Result<(VoiceState, bool), DaemonError> {
+        self.publish_local_voice_state(room_id, true, muted, deafened, false)
+            .await
+    }
+
+    pub async fn update_voice_state(
+        &mut self,
+        room_id: String,
+        muted: bool,
+        deafened: bool,
+        screen_sharing: bool,
+    ) -> Result<(VoiceState, bool), DaemonError> {
+        self.publish_local_voice_state(room_id, true, muted, deafened, screen_sharing)
+            .await
+    }
+
+    pub async fn leave_voice(&mut self, room_id: String) -> Result<VoiceState, DaemonError> {
+        let (st, _) = self
+            .publish_local_voice_state(room_id, false, false, false, false)
+            .await?;
+        Ok(st)
+    }
+
+    async fn publish_local_voice_state(
+        &mut self,
+        room_id: String,
+        active: bool,
+        muted: bool,
+        deafened: bool,
+        screen_sharing: bool,
+    ) -> Result<(VoiceState, bool), DaemonError> {
+        let now = unix_now();
+        let next_seq = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let my_id = s.identity.rune_id();
+            let known_max = self
+                .voice_tracker
+                .latest_for_user(&my_id)
+                .map(|v| v.session_seq)
+                .unwrap_or(0);
+            self.voice_session_seq.max(known_max).saturating_add(1)
+        };
+        self.voice_session_seq = next_seq;
+        let state = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_voice_state(
+                &s.device,
+                s.device_cert.clone(),
+                room_id,
+                next_seq,
+                active,
+                muted,
+                deafened,
+                screen_sharing,
+                now,
+            )?
+        };
+        let outcome = self.voice_tracker.apply(state.clone())?;
+        let transferred = outcome == VoiceStateOutcome::TransferredFromOtherDevice;
+
+        // Broadcast to online peers best-effort.
+        let peers: Vec<RuneId> = self.peer_addrs.keys().copied().collect();
+        for peer in peers {
+            let _ = self
+                .send_peer_chat_control(
+                    &peer,
+                    PeerChatControlKind::VoiceStateUpdate(Box::new(state.clone())),
+                )
+                .await;
+        }
+        let _ = self.events_tx.send(DaemonEvent::VoiceStateUpdated {
+            state: state.clone(),
+            transferred_from_other_device: transferred,
+        });
+        Ok((state, transferred))
+    }
+
+    /// Verifies and applies a remote `VoiceState` update (e.g. from another device of our own
+    /// account or a room peer), enforcing strictly 1 active device per `RuneId`.
+    pub fn apply_remote_voice_state(
+        &mut self,
+        state: VoiceState,
+    ) -> Result<VoiceStateOutcome, DaemonError> {
+        let outcome = self.voice_tracker.apply(state.clone())?;
+        if outcome != VoiceStateOutcome::StaleIgnored {
+            let _ = self.events_tx.send(DaemonEvent::VoiceStateUpdated {
+                state,
+                transferred_from_other_device: outcome
+                    == VoiceStateOutcome::TransferredFromOtherDevice,
+            });
+        }
+        Ok(outcome)
     }
 
     /// Registers a known public/private node in `SocialGraph` (used for `AutoPublicNode` heavy files & vaults).
@@ -778,6 +2040,26 @@ impl DaemonEngine {
         join_policy: JoinPolicy,
         history_visibility: HistoryVisibility,
     ) -> Result<(GuildConfig, ChannelId), DaemonError> {
+        self.create_guild_with_options(
+            name,
+            primary_node,
+            vec![],
+            false,
+            join_policy,
+            history_visibility,
+        )
+        .await
+    }
+
+    pub async fn create_guild_with_options(
+        &mut self,
+        name: impl Into<String>,
+        primary_node: NodeEndpoint,
+        backup_nodes: Vec<NodeEndpoint>,
+        auto_failover: bool,
+        join_policy: JoinPolicy,
+        history_visibility: HistoryVisibility,
+    ) -> Result<(GuildConfig, ChannelId), DaemonError> {
         let now = unix_now();
         let (_gkp, cfg) = {
             let s = self
@@ -790,10 +2072,12 @@ impl DaemonEngine {
                     name: name.into(),
                     description: String::new(),
                     primary_node: primary_node.clone(),
-                    backup_nodes: vec![],
+                    backup_nodes: backup_nodes.clone(),
                     join_policy,
                     history_visibility,
                     max_file_size_bytes: 25 * 1024 * 1024,
+                    auto_failover,
+                    failover_timeout_secs: if auto_failover { 60 } else { 0 },
                     now,
                 },
             )?
@@ -847,7 +2131,10 @@ impl DaemonEngine {
                 GuildMembershipRecord {
                     guild_id: saved_cfg.guild_id,
                     primary_node,
-                    backup_nodes: vec![],
+                    backup_nodes,
+                    local_alias: None,
+                    pinned: false,
+                    sort_order: 0,
                     joined_at: now,
                 },
             );
@@ -855,6 +2142,173 @@ impl DaemonEngine {
         self.profiles.save_active_social_graph(now).await?;
         self.persist_mls_state().await?;
         Ok((saved_cfg, default_channel))
+    }
+
+    /// Seamlessly migrates a guild to `new_primary_node`:
+    /// 1. Signs `GuildConfig` v+1 switching `primary_node` (retaining old primary in `backup_nodes`).
+    /// 2. Replays the verified `GuildConfig` chain onto `new_primary_node` (and notifies old primary best-effort).
+    /// 3. **Reseeds** all locally cached `envelopes` + latest MLS `GroupInfo` onto `new_primary_node`!
+    pub async fn migrate_guild_node(
+        &mut self,
+        guild_id: &GuildId,
+        new_primary_node: NodeEndpoint,
+    ) -> Result<GuildConfig, DaemonError> {
+        let now = unix_now();
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let prev_cfg = self
+            .profiles
+            .storage()
+            .load_latest_guild_config(pid, guild_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("guild config not cached".into()))?;
+        let old_primary = prev_cfg.primary_node.clone();
+
+        let mut next_draft = prev_cfg.clone();
+        next_draft.primary_node = new_primary_node.clone();
+        next_draft
+            .backup_nodes
+            .retain(|n| n.node_id != new_primary_node.node_id);
+        if old_primary.node_id != new_primary_node.node_id
+            && !next_draft
+                .backup_nodes
+                .iter()
+                .any(|n| n.node_id == old_primary.node_id)
+        {
+            next_draft.backup_nodes.push(old_primary.clone());
+        }
+        next_draft.updated_at = now;
+
+        let next_cfg = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            sign_guild_config_update(&prev_cfg, next_draft, &s.identity)?
+        };
+
+        // Replay full GuildConfig history (v1..=v_prev) onto `new_primary_node` so it can verify
+        // the entire cryptographic hash chain from genesis before accepting `next_cfg`!
+        let history = self
+            .profiles
+            .storage()
+            .load_all_guild_configs(pid, guild_id)
+            .await?;
+        for hist_cfg in &history {
+            let _ = self
+                .node_client
+                .submit_guild_config(&new_primary_node, hist_cfg, None)
+                .await;
+        }
+        let sub_res = self
+            .node_client
+            .submit_guild_config(&new_primary_node, &next_cfg, None)
+            .await;
+        let saved_cfg = self.handle_node_result(sub_res).await?;
+
+        // Best-effort notify old primary node so peers polling it learn the new `primary_node`!
+        if old_primary.node_id != new_primary_node.node_id {
+            let _ = self
+                .node_client
+                .submit_guild_config(&old_primary, &saved_cfg, None)
+                .await;
+        }
+
+        // Reseed locally cached non-tombstone envelopes onto `new_primary_node`!
+        let cached = self
+            .profiles
+            .storage()
+            .load_cached_envelopes(pid, guild_id, 0)
+            .await?;
+        for mut env in cached {
+            if env.kind == EnvelopeKind::Tombstone || env.ciphertext.is_empty() {
+                continue;
+            }
+            if env.expires_at.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            env.seq = 0;
+            env.prev_hash = Hash32::ZERO;
+            let res = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                self.node_client
+                    .submit_envelope(&new_primary_node, &s.identity, &env)
+                    .await
+            };
+            let _ = self.handle_node_result(res).await;
+        }
+
+        // Upload latest MLS GroupInfo to `new_primary_node`.
+        if let (Some(mls), Some(group)) = (self.mls.as_ref(), self.mls_groups.get(guild_id))
+            && let Ok(gi) = mls.export_group_info(group)
+        {
+            let epoch = group.epoch().as_u64();
+            let gi_res = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                self.node_client
+                    .put_mls_group_info(&new_primary_node, &s.identity, guild_id, epoch, gi)
+                    .await
+            };
+            let _ = self.handle_node_result(gi_res).await;
+        }
+
+        self.profiles
+            .storage()
+            .save_guild_config(pid, &saved_cfg)
+            .await?;
+        {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+            if let Some(rec) = s.social_graph.guilds.get_mut(guild_id) {
+                rec.primary_node = saved_cfg.primary_node.clone();
+                rec.backup_nodes = saved_cfg.backup_nodes.clone();
+            }
+        }
+        self.profiles.save_active_social_graph(now).await?;
+        Ok(saved_cfg)
+    }
+
+    /// Checks whether a guild with `auto_failover == true` has an unreachable `primary_node`,
+    /// and if so automatically migrates & reseeds it onto the first healthy `backup_node`!
+    pub async fn try_auto_failover_guild(
+        &mut self,
+        guild_id: &GuildId,
+    ) -> Result<Option<NodeEndpoint>, DaemonError> {
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let cfg = self
+            .profiles
+            .storage()
+            .load_latest_guild_config(pid, guild_id)
+            .await?
+            .ok_or_else(|| DaemonError::InvalidState("guild config not cached".into()))?;
+        if !cfg.auto_failover || cfg.backup_nodes.is_empty() {
+            return Ok(None);
+        }
+        if self.node_client.get_info(&cfg.primary_node).await.is_ok() {
+            return Ok(None);
+        }
+        for backup in &cfg.backup_nodes {
+            if self.node_client.get_info(backup).await.is_ok() {
+                let migrated = self.migrate_guild_node(guild_id, backup.clone()).await?;
+                return Ok(Some(migrated.primary_node));
+            }
+        }
+        Ok(None)
     }
 
     /// Invites a member to a guild: updates `GuildConfig`, claims their `KeyPackage` from the node,
@@ -938,6 +2392,7 @@ impl DaemonEngine {
             kind: EnvelopeKind::MlsCommit,
             ciphertext: bundle.commit_bytes,
             created_at: unix_now(),
+            expires_at: None,
         };
         let env_res = {
             let s = self
@@ -1062,6 +2517,7 @@ impl DaemonEngine {
             kind: EnvelopeKind::MlsCommit,
             ciphertext: ext_commit_bytes,
             created_at: now,
+            expires_at: None,
         };
         let env_res = {
             let s = self
@@ -1101,6 +2557,9 @@ impl DaemonEngine {
                     guild_id: *guild_id,
                     primary_node,
                     backup_nodes: cfg.backup_nodes.clone(),
+                    local_alias: None,
+                    pinned: false,
+                    sort_order: 0,
                     joined_at: now,
                 },
             );
@@ -1156,6 +2615,9 @@ impl DaemonEngine {
                     guild_id: *guild_id,
                     primary_node,
                     backup_nodes: cfg.backup_nodes.clone(),
+                    local_alias: None,
+                    pinned: false,
+                    sort_order: 0,
                     joined_at: now,
                 },
             );
@@ -1272,6 +2734,7 @@ impl DaemonEngine {
                 kind: EnvelopeKind::MlsCommit,
                 ciphertext: remove_commit_bytes,
                 created_at: unix_now(),
+                expires_at: None,
             };
             let env_res = {
                 let s = self
@@ -1392,8 +2855,38 @@ impl DaemonEngine {
         body: impl Into<String>,
         reply_to: Option<MessageId>,
     ) -> Result<MessageId, DaemonError> {
+        self.send_guild_message_full(
+            guild_id,
+            channel_id,
+            body,
+            reply_to,
+            vec![],
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Sends a rich E2EE message to a guild channel (mentions, voice metadata, forwarding,
+    /// sender-encrypted link preview, and optional TTL `ttl_secs`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_guild_message_full(
+        &mut self,
+        guild_id: &GuildId,
+        channel_id: ChannelId,
+        body: impl Into<String>,
+        reply_to: Option<MessageId>,
+        mentions: Vec<MentionTarget>,
+        voice_meta: Option<VoiceMessageMeta>,
+        forwarded_from: Option<ForwardMeta>,
+        link_preview: Option<LinkPreview>,
+        ttl_secs: Option<u64>,
+    ) -> Result<MessageId, DaemonError> {
         let body = body.into();
         let now = unix_now();
+        let expires_at = ttl_secs.map(|s| now.saturating_add(s as i64));
         let msg_id = MessageId::new();
         let payload = ChatPayload::MessageNew {
             msg_id,
@@ -1402,13 +2895,24 @@ impl DaemonEngine {
             reply_to,
             body: ContentPayload::inline_text(body.clone()),
             attachments: vec![],
+            mentions,
+            voice_meta: voice_meta.map(Box::new),
+            forwarded_from: forwarded_from.map(Box::new),
+            link_preview: link_preview.map(Box::new),
+            expires_at,
             created_at: now,
         };
-        self.send_guild_payload(guild_id, msg_id, &payload).await?;
+        self.send_guild_payload(guild_id, msg_id, &payload, expires_at)
+            .await?;
 
-        let sender = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?.identity.rune_id();
+        let sender = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .identity
+            .rune_id();
         self.profiles
-            .record_local_message(
+            .record_local_message_with_ttl(
                 &format!("guild:{}", guild_id.0),
                 channel_id,
                 msg_id,
@@ -1418,6 +2922,7 @@ impl DaemonEngine {
                 &body,
                 None,
                 now,
+                expires_at,
             )
             .await?;
         Ok(msg_id)
@@ -1552,9 +3057,15 @@ impl DaemonEngine {
             reply_to: None,
             body: ContentPayload::inline_text(""),
             attachments: vec![ContentPayload::ExternalRef(ext_ref.clone())],
+            mentions: vec![],
+            voice_meta: None,
+            forwarded_from: None,
+            link_preview: None,
+            expires_at: None,
             created_at: now,
         };
-        self.send_guild_payload(guild_id, msg_id, &payload).await?;
+        self.send_guild_payload(guild_id, msg_id, &payload, None)
+            .await?;
         Ok((msg_id, *ext_ref))
     }
 
@@ -1607,7 +3118,7 @@ impl DaemonEngine {
             new_body: ContentPayload::inline_text(new_body.clone()),
             edited_at: now,
         };
-        self.send_guild_payload(guild_id, MessageId::new(), &payload)
+        self.send_guild_payload(guild_id, MessageId::new(), &payload, None)
             .await?;
 
         let my_id = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?.identity.rune_id();
@@ -1637,7 +3148,7 @@ impl DaemonEngine {
             channel_id,
             deleted_at: now,
         };
-        self.send_guild_payload(guild_id, MessageId::new(), &payload)
+        self.send_guild_payload(guild_id, MessageId::new(), &payload, None)
             .await?;
 
         let (node, del) = {
@@ -1670,6 +3181,7 @@ impl DaemonEngine {
         guild_id: &GuildId,
         envelope_msg_id: MessageId,
         payload: &ChatPayload,
+        expires_at: Option<i64>,
     ) -> Result<Envelope, DaemonError> {
         let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
         let group = self
@@ -1701,6 +3213,7 @@ impl DaemonEngine {
                 kind: EnvelopeKind::MlsApplication,
                 ciphertext: ct,
                 created_at: unix_now(),
+                expires_at,
             };
             (s.profile_id, node, env)
         };
@@ -1714,34 +3227,59 @@ impl DaemonEngine {
         Ok(saved)
     }
 
-    /// Pulls new envelopes from `primary_node`, processes MLS Commits & Application messages,
-    /// verifies edit/delete authorship/permissions, and updates local encrypted SQLite.
+    /// Pulls new envelopes from `primary_node`, follows seamless guild migrations automatically,
+    /// processes MLS Commits & Application messages, verifies edit/delete permissions, and updates SQLite.
     pub async fn sync_guild(
         &mut self,
         guild_id: &GuildId,
         after_seq: u64,
     ) -> Result<Vec<ChatPayload>, DaemonError> {
-        let (pid, node, my_id) = {
+        let (pid, mut node, backup_nodes, my_id) = {
             let s = self
                 .profiles
                 .active_session()
                 .ok_or(DaemonError::ProfileLocked)?;
-            let node = s
+            let rec = s
                 .social_graph
                 .guilds
                 .get(guild_id)
-                .ok_or_else(|| DaemonError::InvalidState("not in guild".into()))?
-                .primary_node
-                .clone();
-            (s.profile_id, node, s.identity.rune_id())
+                .ok_or_else(|| DaemonError::InvalidState("not in guild".into()))?;
+            (
+                s.profile_id,
+                rec.primary_node.clone(),
+                rec.backup_nodes.clone(),
+                s.identity.rune_id(),
+            )
         };
 
-        let cfg_res = {
+        let _ = self
+            .profiles
+            .storage()
+            .purge_expired_messages(pid, unix_now())
+            .await?;
+
+        // Fetch GuildConfig from primary_node; if unreachable, seamlessly probe backup_nodes!
+        let mut cfg_res = {
             let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
             self.node_client
                 .get_guild_config(&node, guild_id, Some(&s.identity), None)
                 .await
         };
+        if matches!(cfg_res, Err(DaemonError::Network(_))) {
+            for backup in &backup_nodes {
+                let probe = {
+                    let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
+                    self.node_client
+                        .get_guild_config(backup, guild_id, Some(&s.identity), None)
+                        .await
+                };
+                if probe.is_ok() {
+                    node = backup.clone();
+                    cfg_res = probe;
+                    break;
+                }
+            }
+        }
         let latest_cfg = self.handle_node_result(cfg_res).await?;
         if latest_cfg.guild_id != *guild_id {
             return Err(DaemonError::InvalidState(
@@ -1769,13 +3307,36 @@ impl DaemonEngine {
                 .await?;
         }
 
-        let cursor_key = format!("guild:{}", guild_id.0);
+        // Seamless node migration follow: if signed GuildConfig switched `primary_node`, follow it!
+        let mut switched_node = false;
+        if latest_cfg.primary_node.node_id != node.node_id {
+            node = latest_cfg.primary_node.clone();
+            switched_node = true;
+            {
+                let s = self
+                    .profiles
+                    .active_session_mut()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                if let Some(rec) = s.social_graph.guilds.get_mut(guild_id) {
+                    rec.primary_node = latest_cfg.primary_node.clone();
+                    rec.backup_nodes = latest_cfg.backup_nodes.clone();
+                }
+            }
+            self.profiles.save_active_social_graph(unix_now()).await?;
+        }
+
+        // Scope sync cursor by `(guild_id, node_id)` so migrating to a fresh node syncs cleanly from seq 0!
+        let cursor_key = format!("guild:{}:{}", guild_id.0, node.node_id.0);
         let stored_cursor = self
             .profiles
             .storage()
             .get_sync_cursor(pid, &cursor_key)
             .await?;
-        let effective_after = after_seq.max(stored_cursor);
+        let effective_after = if switched_node {
+            stored_cursor
+        } else {
+            after_seq.max(stored_cursor)
+        };
 
         let env_res = {
             let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
@@ -1817,8 +3378,23 @@ impl DaemonEngine {
                 Some((env.seq, env.envelope_hash()?))
             };
 
+            let already_processed = self
+                .profiles
+                .storage()
+                .has_cached_envelope_msg_id(pid, guild_id, &env.msg_id)
+                .await?
+                || self
+                    .profiles
+                    .storage()
+                    .get_message(pid, &env.msg_id)
+                    .await?
+                    .is_some();
+
             self.profiles.storage().cache_envelope(pid, &env).await?;
             last_seen_seq = env.seq;
+            if already_processed {
+                continue;
+            }
             if env.kind == EnvelopeKind::Tombstone || env.ciphertext.is_empty() {
                 continue;
             }
@@ -1844,7 +3420,12 @@ impl DaemonEngine {
             };
 
             if let ProcessedMlsEvent::Application { sender, payload } = event {
-                if latest_cfg.is_banned(&sender.rune_id) {
+                let payload = *payload;
+                let is_blocked = self
+                    .profiles
+                    .active_session()
+                    .is_some_and(|s| s.social_graph.blocked_users.contains(&sender.rune_id));
+                if latest_cfg.is_banned(&sender.rune_id) || is_blocked {
                     continue;
                 }
                 match &payload {
@@ -1852,12 +3433,16 @@ impl DaemonEngine {
                         msg_id,
                         channel_id,
                         body,
+                        expires_at,
                         created_at,
                         ..
                     } => {
+                        if expires_at.is_some_and(|exp| exp <= unix_now()) {
+                            continue;
+                        }
                         let text = body.as_inline_str().unwrap_or("");
                         self.profiles
-                            .record_local_message(
+                            .record_local_message_with_ttl(
                                 &scope_id,
                                 *channel_id,
                                 *msg_id,
@@ -1867,6 +3452,7 @@ impl DaemonEngine {
                                 text,
                                 None,
                                 *created_at,
+                                *expires_at,
                             )
                             .await?;
                         let _ = self.events_tx.send(DaemonEvent::MessageReceived {
@@ -1935,6 +3521,33 @@ impl DaemonEngine {
                             });
                         }
                     }
+                    ChatPayload::DeliveryReceipt {
+                        msg_id: target_msg_id,
+                        status,
+                        at,
+                    } => {
+                        let _ = self
+                            .profiles
+                            .storage()
+                            .upsert_receipt(
+                                pid,
+                                &StoredReceipt {
+                                    scope_id: scope_id.clone(),
+                                    msg_id: *target_msg_id,
+                                    by_pubkey: sender.rune_id,
+                                    status: *status,
+                                    updated_at: *at,
+                                },
+                            )
+                            .await;
+                        let _ = self.events_tx.send(DaemonEvent::ReceiptUpdated {
+                            scope_id: scope_id.clone(),
+                            msg_id: *target_msg_id,
+                            by: sender.rune_id,
+                            status: *status,
+                            at: *at,
+                        });
+                    }
                     ChatPayload::BurnSession { .. } => {}
                 }
                 received.push(payload);
@@ -1953,8 +3566,17 @@ impl DaemonEngine {
     }
 
     // -------------------------------------------------------------------------
-    // 4-Tier Direct Messages (`Common`, `Shadow`, `Secret`, `SuperSecret`)
+    // 4-Tier Direct Messages (`Common`, `Shadow`, `Secret`, `SuperSecret`),
+    // Forwarding, Receipts, Local Search, & P2P / Mailbox Event Processing
     // -------------------------------------------------------------------------
+
+    /// Helper computing the local storage scope for a DM (`dm:{peer}` or `dm:{peer}:{chat_id}`).
+    pub fn dm_scope_id(peer: &RuneId, chat_id: Option<ChatId>) -> String {
+        match chat_id {
+            Some(cid) => format!("dm:{}:{}", peer.0, cid.0),
+            None => format!("dm:{}", peer.0),
+        }
+    }
 
     /// Sends a DM enforcing `msg_level >= chat_level`:
     /// - `Common`: encrypted to friend's X25519 key & delivered to friend's Mailbox on `rune-node`.
@@ -1967,16 +3589,51 @@ impl DaemonEngine {
         privacy_level: PrivacyLevel,
         body: impl Into<String>,
     ) -> Result<MessageId, DaemonError> {
+        self.send_direct_message_full(
+            peer,
+            None,
+            channel_id,
+            privacy_level,
+            body,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Sends a rich DM to a specific sub-chat (`chat_id`) or default friend DM with optional
+    /// voice metadata, forwarding provenance, sender-encrypted link preview, and TTL `ttl_secs`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_direct_message_full(
+        &mut self,
+        peer: &RuneId,
+        chat_id: Option<ChatId>,
+        channel_id: ChannelId,
+        privacy_level: PrivacyLevel,
+        body: impl Into<String>,
+        _reply_to: Option<MessageId>,
+        voice_meta: Option<VoiceMessageMeta>,
+        forwarded_from: Option<ForwardMeta>,
+        link_preview: Option<LinkPreview>,
+        ttl_secs: Option<u64>,
+    ) -> Result<MessageId, DaemonError> {
         let body = body.into();
         let now = unix_now();
+        let expires_at = ttl_secs.map(|s| now.saturating_add(s as i64));
         let msg_id = MessageId::new();
-        let scope_id = format!("dm:{}", peer.0);
+        let scope_id = Self::dm_scope_id(peer, chat_id);
 
         let (my_id, my_dev_id, friend_x25519, chat_level, friend_node) = {
             let s = self
                 .profiles
                 .active_session()
                 .ok_or(DaemonError::ProfileLocked)?;
+            if s.social_graph.blocked_users.contains(peer) {
+                return Err(DaemonError::InvalidState("recipient is blocked".into()));
+            }
             let friend = s
                 .social_graph
                 .friends
@@ -1986,11 +3643,27 @@ impl DaemonEngine {
                 .x25519_pubkey
                 .ok_or_else(|| DaemonError::InvalidState("friend missing X25519 pubkey".into()))?;
             let node = friend.routing_hints.first().cloned();
+            let resolved_level = if let Some(cid) = chat_id {
+                if self.ephemeral_super_secret_chats.get(&cid) == Some(peer) {
+                    PrivacyLevel::SuperSecret
+                } else if let Some(rec) = s.social_graph.dm_chats.get(&cid) {
+                    if rec.peer != *peer {
+                        return Err(DaemonError::InvalidState(
+                            "chat_id does not belong to recipient".into(),
+                        ));
+                    }
+                    rec.chat_level
+                } else {
+                    return Err(DaemonError::InvalidState("DM chat_id not found".into()));
+                }
+            } else {
+                friend.chat_level
+            };
             (
                 s.identity.rune_id(),
                 s.device.device_id(),
                 x,
-                friend.chat_level,
+                resolved_level,
                 node,
             )
         };
@@ -2004,7 +3677,12 @@ impl DaemonEngine {
                 })?;
                 let wire_payload = MailboxWirePayload::CommonDm {
                     msg_id,
+                    chat_id,
                     body: body.clone(),
+                    voice_meta,
+                    forwarded_from,
+                    link_preview,
+                    expires_at,
                     created_at: now,
                 };
                 let raw = postcard::to_allocvec(&wire_payload)
@@ -2022,7 +3700,7 @@ impl DaemonEngine {
                 self.handle_node_result(push_res).await?;
 
                 self.profiles
-                    .record_local_message(
+                    .record_local_message_with_ttl(
                         &scope_id,
                         channel_id,
                         msg_id,
@@ -2032,6 +3710,7 @@ impl DaemonEngine {
                         &body,
                         None,
                         now,
+                        expires_at,
                     )
                     .await?;
                 Ok(msg_id)
@@ -2039,7 +3718,7 @@ impl DaemonEngine {
             PrivacyLevel::Shadow | PrivacyLevel::Secret => {
                 // Record locally first (verifies SecretLayerKey is unlocked for `Secret`!).
                 self.profiles
-                    .record_local_message(
+                    .record_local_message_with_ttl(
                         &scope_id,
                         channel_id,
                         msg_id,
@@ -2049,10 +3728,21 @@ impl DaemonEngine {
                         &body,
                         None,
                         now,
+                        expires_at,
                     )
                     .await?;
 
-                let packet = seal_for_peer(&friend_x25519, body.as_bytes(), AAD_SEALED_OUTBOX)?;
+                let wire_body = DirectMessageWireBody {
+                    body: body.clone(),
+                    chat_id,
+                    voice_meta,
+                    forwarded_from,
+                    link_preview,
+                    expires_at,
+                };
+                let wire_raw = postcard::to_allocvec(&wire_body)
+                    .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+                let packet = seal_for_peer(&friend_x25519, &wire_raw, AAD_SEALED_OUTBOX)?;
                 let sig = {
                     let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
                     sign_peer_dm(&s.identity, &msg_id, peer, privacy_level, &packet, now)?
@@ -2090,7 +3780,7 @@ impl DaemonEngine {
                             chat_level,
                             privacy_level,
                             Some((*peer, friend_x25519)),
-                            body.as_bytes(),
+                            &wire_raw,
                             None,
                             now,
                         )
@@ -2107,7 +3797,17 @@ impl DaemonEngine {
                     .cloned()
                     .ok_or(DaemonError::PeerOffline)?;
 
-                let packet = seal_for_peer(&friend_x25519, body.as_bytes(), AAD_SEALED_OUTBOX)?;
+                let wire_body = DirectMessageWireBody {
+                    body: body.clone(),
+                    chat_id,
+                    voice_meta,
+                    forwarded_from,
+                    link_preview,
+                    expires_at,
+                };
+                let wire_raw = postcard::to_allocvec(&wire_body)
+                    .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+                let packet = seal_for_peer(&friend_x25519, &wire_raw, AAD_SEALED_OUTBOX)?;
                 let sig = {
                     let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
                     sign_peer_dm(&s.identity, &msg_id, peer, PrivacyLevel::SuperSecret, &packet, now)?
@@ -2133,7 +3833,7 @@ impl DaemonEngine {
 
                 // Store ONLY in RAM buffer!
                 self.profiles
-                    .record_local_message(
+                    .record_local_message_with_ttl(
                         &scope_id,
                         channel_id,
                         msg_id,
@@ -2143,11 +3843,209 @@ impl DaemonEngine {
                         &body,
                         Some(*peer),
                         now,
+                        None,
                     )
                     .await?;
                 Ok(msg_id)
             }
         }
+    }
+
+    /// Physically wipes expired local TTL messages from `messages` & `secret_messages`.
+    pub async fn purge_expired_local_messages(&self, now: i64) -> Result<u64, DaemonError> {
+        self.profiles.purge_expired_local_messages(now).await
+    }
+
+    /// Local full-text search across DEK-decrypted `Common`/`Shadow` messages in RAM (0 plaintext on disk!)
+    /// and optionally `Secret` messages (ONLY when `include_secret == true` and `secret_key` is unlocked).
+    pub async fn search_messages(
+        &self,
+        query: &str,
+        include_secret: bool,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, DaemonError> {
+        let hits = self
+            .profiles
+            .search_local_messages(query, include_secret, limit, unix_now())
+            .await?;
+        let _ = self.events_tx.send(DaemonEvent::SearchResults {
+            hits: hits.clone(),
+        });
+        Ok(hits)
+    }
+
+    /// Marks a message as read locally and notifies `peer` via `DeliveryReceipt::Read`
+    /// ONLY if `social_graph.privacy_settings.send_read_receipts == true`.
+    pub async fn mark_message_read(
+        &mut self,
+        scope_id: String,
+        peer: Option<RuneId>,
+        msg_id: MessageId,
+    ) -> Result<(), DaemonError> {
+        let now = unix_now();
+        let (pid, my_id, send_read) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            (
+                s.profile_id,
+                s.identity.rune_id(),
+                s.social_graph.privacy_settings.send_read_receipts,
+            )
+        };
+        self.profiles
+            .storage()
+            .upsert_receipt(
+                pid,
+                &StoredReceipt {
+                    scope_id: scope_id.clone(),
+                    msg_id,
+                    by_pubkey: my_id,
+                    status: ReceiptStatus::Read,
+                    updated_at: now,
+                },
+            )
+            .await?;
+
+        if send_read && let Some(p) = peer {
+            let _ = self
+                .send_peer_chat_control(
+                    &p,
+                    PeerChatControlKind::DeliveryReceipt {
+                        scope_id: scope_id.clone(),
+                        msg_id,
+                        status: ReceiptStatus::Read,
+                        at: now,
+                    },
+                )
+                .await;
+        }
+        let _ = self.events_tx.send(DaemonEvent::ReceiptUpdated {
+            scope_id,
+            msg_id,
+            by: my_id,
+            status: ReceiptStatus::Read,
+            at: now,
+        });
+        Ok(())
+    }
+
+    /// Forwards a `Common` or `Shadow` message to another DM or guild channel.
+    /// Forwarding from `Secret` or `SuperSecret` is STRICTLY FORBIDDEN (`PrivacyLevelViolation`)!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_message(
+        &mut self,
+        source_scope_id: &str,
+        source_msg_id: MessageId,
+        target_peer: Option<RuneId>,
+        target_chat_id: Option<ChatId>,
+        target_guild_id: Option<GuildId>,
+        target_channel_id: Option<ChannelId>,
+        hide_original_sender: bool,
+    ) -> Result<(MessageId, ForwardMeta), DaemonError> {
+        // Check if source scope refers to an active ephemeral SuperSecret chat -> strictly forbidden!
+        if let Some(rest) = source_scope_id.strip_prefix("dm:")
+            && let Some((_, cid_str)) = rest.split_once(':')
+            && let Ok(cid_uuid) = Uuid::parse_str(cid_str)
+            && self
+                .ephemeral_super_secret_chats
+                .contains_key(&ChatId(cid_uuid))
+        {
+            validate_forward_allowed(PrivacyLevel::SuperSecret)?;
+        }
+
+        let source_opt = self
+            .profiles
+            .read_single_message_for_forward(&source_msg_id)
+            .await?;
+        let Some(source) = source_opt else {
+            // If not in SQLite, check if the scope is a peer with an active SuperSecret RAM session!
+            let has_ss = self.profiles.active_session().is_some_and(|s| {
+                !s.super_secret_sessions.is_empty() && source_scope_id.starts_with("dm:")
+            });
+            if has_ss {
+                validate_forward_allowed(PrivacyLevel::SuperSecret)?;
+            }
+            return Err(DaemonError::InvalidState(
+                "source message not found for forwarding".into(),
+            ));
+        };
+
+        // Enforce privacy invariant: Secret & SuperSecret messages can NEVER be forwarded!
+        validate_forward_allowed(source.privacy_level)?;
+
+        let meta = ForwardMeta {
+            original_sender: if hide_original_sender {
+                None
+            } else {
+                Some(source.sender_pubkey)
+            },
+            original_created_at: source.created_at,
+        };
+
+        let new_id = if let (Some(gid), Some(ch_id)) = (target_guild_id, target_channel_id) {
+            self.send_guild_message_full(
+                &gid,
+                ch_id,
+                source.body,
+                None,
+                vec![],
+                None,
+                Some(meta.clone()),
+                None,
+                None,
+            )
+            .await?
+        } else if let Some(peer) = target_peer {
+            let target_level = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                if let Some(cid) = target_chat_id {
+                    if self.ephemeral_super_secret_chats.contains_key(&cid) {
+                        PrivacyLevel::SuperSecret
+                    } else {
+                        s.social_graph
+                            .dm_chats
+                            .get(&cid)
+                            .map(|c| c.chat_level)
+                            .unwrap_or(PrivacyLevel::Common)
+                    }
+                } else {
+                    s.social_graph
+                        .friends
+                        .get(&peer)
+                        .map(|f| f.chat_level)
+                        .unwrap_or(PrivacyLevel::Common)
+                }
+            };
+            self.send_direct_message_full(
+                &peer,
+                target_chat_id,
+                target_channel_id.unwrap_or(DEFAULT_GROUP_CHANNEL_ID),
+                target_level,
+                source.body,
+                None,
+                None,
+                Some(meta.clone()),
+                None,
+                None,
+            )
+            .await?
+        } else {
+            return Err(DaemonError::InvalidState(
+                "forward target must specify either (target_guild_id, target_channel_id) or target_peer"
+                    .into(),
+            ));
+        };
+
+        let _ = self.events_tx.send(DaemonEvent::MessageForwarded {
+            msg_id: new_id,
+            forwarded_from: meta.clone(),
+        });
+        Ok((new_id, meta))
     }
 
     /// Delivers queued Forward-Encrypted `Shadow` and `Secret` outbox items to `peer` directly
@@ -2217,6 +4115,7 @@ impl DaemonEngine {
         burn_for_both: bool,
     ) -> Result<(), DaemonError> {
         self.profiles.burn_super_secret_session(peer);
+        self.ephemeral_super_secret_chats.retain(|_, p| p != peer);
         if burn_for_both
             && let (Some(p2p), Some(addr), Some(s)) = (
                 self.p2p.as_ref(),
@@ -2244,10 +4143,391 @@ impl DaemonEngine {
         Ok(())
     }
 
-    /// Drains incoming direct P2P messages (`Shadow`/`Secret`/`SuperSecret` + `BurnSuperSecret`).
-    /// If a `Secret` message arrives while the local `Secret` layer is locked, it remains X25519-sealed
-    /// in RAM (`pending_secret_inbox`) until the user unlocks their `Secret` password — never lost and
-    /// never decrypted to disk without `SecretLayerKey`!
+    /// Processes an authenticated `PeerChatControlKind` received via P2P or Mailbox.
+    /// Returns any newly decrypted Group DM message so callers receive it synchronously.
+    async fn handle_peer_control_event(
+        &mut self,
+        sender_rune_id: RuneId,
+        control: PeerChatControlKind,
+    ) -> Result<Option<DecryptedLocalMessage>, DaemonError> {
+        let (pid, my_id, is_blocked, is_friend) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            (
+                s.profile_id,
+                s.identity.rune_id(),
+                s.social_graph.blocked_users.contains(&sender_rune_id),
+                s.social_graph.friends.contains_key(&sender_rune_id)
+                    || sender_rune_id == s.identity.rune_id(),
+            )
+        };
+        if is_blocked {
+            return Ok(None);
+        }
+
+        match control {
+            PeerChatControlKind::CreateDmChat {
+                chat_id,
+                chat_level,
+                title,
+            } => {
+                if !is_friend {
+                    return Ok(None);
+                }
+                let now = unix_now();
+                if chat_level == PrivacyLevel::SuperSecret {
+                    self.ephemeral_super_secret_chats
+                        .insert(chat_id, sender_rune_id);
+                    if let Some(s) = self.profiles.active_session_mut() {
+                        s.super_secret_sessions.entry(sender_rune_id).or_default();
+                    }
+                } else {
+                    {
+                        let s = self
+                            .profiles
+                            .active_session_mut()
+                            .ok_or(DaemonError::ProfileLocked)?;
+                        s.social_graph.dm_chats.entry(chat_id).or_insert(DmChatRecord {
+                            chat_id,
+                            peer: sender_rune_id,
+                            chat_level,
+                            title: title.clone(),
+                            local_alias: None,
+                            pinned: false,
+                            sort_order: 0,
+                            created_at: now,
+                        });
+                    }
+                    self.profiles.save_active_social_graph(now).await?;
+                }
+                let _ = self.events_tx.send(DaemonEvent::DmChatCreated {
+                    chat_id,
+                    peer: sender_rune_id,
+                    chat_level,
+                    title,
+                });
+                Ok(None)
+            }
+            PeerChatControlKind::DowngradeDmChat { chat_id, new_level } => {
+                if !is_friend || self.ephemeral_super_secret_chats.contains_key(&chat_id) {
+                    return Ok(None);
+                }
+                let updated = {
+                    let s = self
+                        .profiles
+                        .active_session_mut()
+                        .ok_or(DaemonError::ProfileLocked)?;
+                    if let Some(chat) = s.social_graph.dm_chats.get_mut(&chat_id) {
+                        if chat.peer == sender_rune_id
+                            && validate_chat_level_transition(chat.chat_level, new_level).is_ok()
+                            && new_level < chat.chat_level
+                        {
+                            chat.chat_level = new_level;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    self.profiles.save_active_social_graph(unix_now()).await?;
+                    let _ = self.events_tx.send(DaemonEvent::ChatPrivacyChanged {
+                        chat_id: Some(chat_id),
+                        peer: sender_rune_id,
+                        new_level,
+                    });
+                }
+                Ok(None)
+            }
+            PeerChatControlKind::GroupConfigUpdate {
+                config,
+                welcome_bytes,
+                commit_bytes,
+            } => {
+                let group_id = config.group_id;
+                let prev_opt = self
+                    .profiles
+                    .storage()
+                    .load_latest_group_config(pid, &group_id)
+                    .await?;
+                if let Some(prev) = prev_opt {
+                    if config.version <= prev.version {
+                        return Ok(None);
+                    }
+                    if verify_group_config_transition(&prev, &config).is_err() {
+                        return Ok(None);
+                    }
+                    self.profiles
+                        .storage()
+                        .save_group_config(pid, &config)
+                        .await?;
+                    if !config.is_member(&my_id) {
+                        self.mls_group_dms.remove(&group_id);
+                        if let Some(s) = self.profiles.active_session_mut() {
+                            s.social_graph.groups.remove(&group_id);
+                        }
+                        self.profiles.save_active_social_graph(unix_now()).await?;
+                    } else {
+                        if let Some(commit) = commit_bytes
+                            && let (Some(mls), Some(grp)) =
+                                (self.mls.as_ref(), self.mls_group_dms.get_mut(&group_id))
+                        {
+                            let _ = mls.process_incoming(grp, &commit);
+                            self.persist_mls_state().await?;
+                        }
+                        if let Some(s) = self.profiles.active_session_mut()
+                            && let Some(rec) = s.social_graph.groups.get_mut(&group_id)
+                        {
+                            rec.chat_level = config.chat_level;
+                        }
+                        self.profiles.save_active_social_graph(unix_now()).await?;
+                    }
+                    let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
+                        group_id,
+                        version: config.version,
+                        chat_level: config.chat_level,
+                    });
+                } else {
+                    // Brand-new group invitation: verify signature & join via MLS Welcome!
+                    if !config.is_member(&my_id) {
+                        return Ok(None);
+                    }
+                    if config.version == 1 {
+                        if verify_genesis_group_config(&config).is_err() {
+                            return Ok(None);
+                        }
+                    } else {
+                        if config.version == 0 || config.prev_hash == Hash32::ZERO {
+                            return Ok(None);
+                        }
+                        let Ok(sb) = config.canonical_signing_bytes() else {
+                            return Ok(None);
+                        };
+                        if rune_core::keys::verify_ed25519(
+                            &config.signed_by.0,
+                            &sb,
+                            &config.signature,
+                        )
+                        .is_err()
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    let Some(welcome) = welcome_bytes else {
+                        return Ok(None);
+                    };
+                    let grp = {
+                        let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
+                        match mls.join_from_welcome(&welcome) {
+                            Ok(g) => g,
+                            Err(_) => return Ok(None),
+                        }
+                    };
+                    self.mls_group_dms.insert(group_id, grp);
+                    self.profiles
+                        .storage()
+                        .save_group_config(pid, &config)
+                        .await?;
+                    let now = unix_now();
+                    if let Some(s) = self.profiles.active_session_mut() {
+                        s.social_graph.groups.insert(
+                            group_id,
+                            GroupMembershipRecord {
+                                group_id,
+                                primary_node: config.primary_node.clone(),
+                                chat_level: config.chat_level,
+                                local_alias: None,
+                                pinned: false,
+                                sort_order: 0,
+                                joined_at: now,
+                            },
+                        );
+                    }
+                    self.profiles.save_active_social_graph(now).await?;
+                    self.persist_mls_state().await?;
+                    let _ = self.events_tx.send(DaemonEvent::GroupCreated {
+                        group_id,
+                        name: config.name.clone(),
+                        chat_level: config.chat_level,
+                    });
+                }
+                Ok(None)
+            }
+            PeerChatControlKind::GroupEnvelope {
+                group_id,
+                msg_id,
+                mls_epoch,
+                ciphertext,
+                expires_at,
+            } => {
+                let Some(cfg) = self
+                    .profiles
+                    .storage()
+                    .load_latest_group_config(pid, &group_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if !cfg.is_member(&sender_rune_id) || !cfg.is_member(&my_id) {
+                    return Ok(None);
+                }
+                if cfg.chat_level == PrivacyLevel::Secret {
+                    let locked = self
+                        .profiles
+                        .active_session()
+                        .ok_or(DaemonError::ProfileLocked)?
+                        .secret_key
+                        .is_none();
+                    if locked {
+                        if self.pending_secret_inbox.len() < MAX_PENDING_SECRET_INBOX {
+                            self.pending_secret_inbox.push(IncomingP2pEvent::ChatControl {
+                                sender_rune_id,
+                                control: PeerChatControlKind::GroupEnvelope {
+                                    group_id,
+                                    msg_id,
+                                    mls_epoch,
+                                    ciphertext,
+                                    expires_at,
+                                },
+                            });
+                        }
+                        return Ok(None);
+                    }
+                }
+                let event = {
+                    let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
+                    let Some(grp) = self.mls_group_dms.get_mut(&group_id) else {
+                        return Ok(None);
+                    };
+                    match mls.process_incoming(grp, &ciphertext) {
+                        Ok(ev) => ev,
+                        Err(_) => return Ok(None),
+                    }
+                };
+                self.persist_mls_state().await?;
+
+                if let ProcessedMlsEvent::Application { sender, payload } = event
+                    && let ChatPayload::MessageNew {
+                        msg_id: inner_id,
+                        channel_id,
+                        privacy_level,
+                        body,
+                        expires_at: inner_exp,
+                        created_at,
+                        ..
+                    } = *payload
+                {
+                    let eff_exp = inner_exp.or(expires_at);
+                    if eff_exp.is_some_and(|e| e <= unix_now()) {
+                        return Ok(None);
+                    }
+                    if validate_message_level(cfg.chat_level, privacy_level).is_err() {
+                        return Ok(None);
+                    }
+                    let text = body.as_inline_str().unwrap_or("").to_string();
+                    let scope_id = format!("group:{}", group_id.0);
+                    self.profiles
+                        .record_local_message_with_ttl(
+                            &scope_id,
+                            channel_id,
+                            inner_id,
+                            cfg.chat_level,
+                            privacy_level,
+                            sender.rune_id,
+                            &text,
+                            None,
+                            created_at,
+                            eff_exp,
+                        )
+                        .await?;
+                    let _ = self.events_tx.send(DaemonEvent::MessageReceived {
+                        scope_id: scope_id.clone(),
+                        channel_id,
+                        msg_id: inner_id,
+                        sender: sender.rune_id,
+                        privacy_level,
+                        body: text.clone(),
+                        created_at,
+                    });
+                    return Ok(Some(DecryptedLocalMessage {
+                        msg_id: inner_id,
+                        scope_id,
+                        channel_id,
+                        privacy_level,
+                        sender_pubkey: sender.rune_id,
+                        body: text,
+                        created_at,
+                        edited_at: None,
+                        is_deleted: false,
+                    }));
+                }
+                Ok(None)
+            }
+            PeerChatControlKind::DeliveryReceipt {
+                scope_id,
+                msg_id,
+                status,
+                at,
+            } => {
+                if !is_friend {
+                    return Ok(None);
+                }
+                self.profiles
+                    .storage()
+                    .upsert_receipt(
+                        pid,
+                        &StoredReceipt {
+                            scope_id: scope_id.clone(),
+                            msg_id,
+                            by_pubkey: sender_rune_id,
+                            status,
+                            updated_at: at,
+                        },
+                    )
+                    .await?;
+                let _ = self.events_tx.send(DaemonEvent::ReceiptUpdated {
+                    scope_id,
+                    msg_id,
+                    by: sender_rune_id,
+                    status,
+                    at,
+                });
+                Ok(None)
+            }
+            PeerChatControlKind::ProfileCard(card) => {
+                if card.rune_id != sender_rune_id || verify_user_profile_card(&card).is_err() {
+                    return Ok(None);
+                }
+                self.profiles
+                    .storage()
+                    .save_user_profile(pid, &card)
+                    .await?;
+                if let Some(s) = self.profiles.active_session_mut()
+                    && let Some(f) = s.social_graph.friends.get_mut(&sender_rune_id)
+                {
+                    f.display_name = card.display_name.clone();
+                }
+                let _ = self.events_tx.send(DaemonEvent::ProfileUpdated {
+                    card: *card,
+                });
+                Ok(None)
+            }
+            PeerChatControlKind::VoiceStateUpdate(state) => {
+                if state.rune_id != sender_rune_id {
+                    return Ok(None);
+                }
+                let _ = self.apply_remote_voice_state(*state);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Drains incoming direct P2P messages (`Shadow`/`Secret`/`SuperSecret`, Group DMs,
+    /// 1-click DM chat updates, receipts, profiles, `VoiceState`, and `BurnSuperSecret`).
     pub async fn process_incoming_p2p_events(
         &mut self,
         dm_channel: ChannelId,
@@ -2264,13 +4544,16 @@ impl DaemonEngine {
             match ev {
                 IncomingP2pEvent::BurnSuperSecret { sender_rune_id } => {
                     let is_allowed = self.profiles.active_session().is_some_and(|s| {
-                        sender_rune_id == s.identity.rune_id()
-                            || s.social_graph.friends.contains_key(&sender_rune_id)
+                        !s.social_graph.blocked_users.contains(&sender_rune_id)
+                            && (sender_rune_id == s.identity.rune_id()
+                                || s.social_graph.friends.contains_key(&sender_rune_id))
                     });
                     if !is_allowed {
                         continue;
                     }
                     self.profiles.burn_super_secret_session(&sender_rune_id);
+                    self.ephemeral_super_secret_chats
+                        .retain(|_, p| *p != sender_rune_id);
                     let _ = self.events_tx.send(DaemonEvent::SuperSecretBurned {
                         peer: sender_rune_id,
                     });
@@ -2279,60 +4562,11 @@ impl DaemonEngine {
                     sender_rune_id,
                     control,
                 } => {
-                    let current_opt = self
-                        .profiles
-                        .active_session()
-                        .and_then(|s| s.social_graph.friends.get(&sender_rune_id))
-                        .map(|f| f.chat_level);
-                    let Some(current_level) = current_opt else {
-                        continue; // Reject control messages from non-friends.
-                    };
-                    match control {
-                        PeerChatControlKind::InviteChat { chat_level } => {
-                            self.incoming_dm_invites.insert(sender_rune_id, chat_level);
-                            let _ = self.events_tx.send(DaemonEvent::DmChatInviteReceived {
-                                peer: sender_rune_id,
-                                chat_level,
-                            });
-                        }
-                        PeerChatControlKind::AcceptChat { chat_level } => {
-                            if self.outgoing_dm_invites.get(&sender_rune_id) == Some(&chat_level) {
-                                self.outgoing_dm_invites.remove(&sender_rune_id);
-                                self.apply_agreed_chat_level(&sender_rune_id, chat_level)
-                                    .await?;
-                            }
-                        }
-                        PeerChatControlKind::ProposeDowngrade {
-                            from_level,
-                            to_level,
-                        } => {
-                            if from_level == current_level
-                                && to_level < from_level
-                                && validate_chat_level_transition(from_level, to_level).is_ok()
-                            {
-                                self.incoming_downgrades
-                                    .insert(sender_rune_id, (from_level, to_level));
-                                let _ = self.events_tx.send(DaemonEvent::ChatDowngradeProposed {
-                                    peer: sender_rune_id,
-                                    from_level,
-                                    to_level,
-                                });
-                            }
-                        }
-                        PeerChatControlKind::AcceptDowngrade {
-                            from_level,
-                            to_level,
-                        } => {
-                            if self.outgoing_downgrades.get(&sender_rune_id)
-                                == Some(&(from_level, to_level))
-                                && from_level == current_level
-                                && validate_chat_level_transition(from_level, to_level).is_ok()
-                            {
-                                self.outgoing_downgrades.remove(&sender_rune_id);
-                                self.apply_agreed_chat_level(&sender_rune_id, to_level)
-                                    .await?;
-                            }
-                        }
+                    if let Some(msg) = self
+                        .handle_peer_control_event(sender_rune_id, control)
+                        .await?
+                    {
+                        received.push(msg);
                     }
                 }
                 IncomingP2pEvent::DirectMessage {
@@ -2343,6 +4577,15 @@ impl DaemonEngine {
                     packet,
                     timestamp,
                 } => {
+                    // Drop messages from blocked users immediately!
+                    let is_blocked = self
+                        .profiles
+                        .active_session()
+                        .is_some_and(|s| s.social_graph.blocked_users.contains(&sender_rune_id));
+                    if is_blocked {
+                        continue;
+                    }
+
                     // If `Secret` layer is currently locked, defer decryption while keeping packet sealed!
                     if privacy_level == PrivacyLevel::Secret {
                         let secret_locked = self
@@ -2367,48 +4610,80 @@ impl DaemonEngine {
                     }
 
                     // Reject unsolicited P2P DMs from strangers (friends-only by Rune link!).
-                    let (chat_level, plaintext) = {
+                    let (chat_level, wire_body) = {
                         let s = self
                             .profiles
                             .active_session()
                             .ok_or(DaemonError::ProfileLocked)?;
-                        let chat_level = if let Some(f) = s.social_graph.friends.get(&sender_rune_id) {
-                            f.chat_level
-                        } else if sender_rune_id == s.identity.rune_id() {
-                            PrivacyLevel::Shadow
-                        } else {
-                            continue;
-                        };
-                        if validate_message_level(chat_level, privacy_level).is_err() {
+                        let is_friend = s.social_graph.friends.contains_key(&sender_rune_id)
+                            || sender_rune_id == s.identity.rune_id();
+                        if !is_friend {
                             continue;
                         }
                         let Ok(plain) = open_from_peer(&s.device, &packet, AAD_SEALED_OUTBOX) else {
                             continue;
                         };
-                        let Ok(text) = String::from_utf8(plain) else {
+                        let Some(wb) = decode_dm_wire_body(&plain) else {
                             continue;
                         };
-                        (chat_level, text)
+                        let chat_level = if let Some(cid) = wb.chat_id {
+                            if self.ephemeral_super_secret_chats.get(&cid) == Some(&sender_rune_id)
+                            {
+                                PrivacyLevel::SuperSecret
+                            } else if let Some(rec) = s.social_graph.dm_chats.get(&cid) {
+                                rec.chat_level
+                            } else {
+                                privacy_level
+                            }
+                        } else if let Some(f) = s.social_graph.friends.get(&sender_rune_id) {
+                            f.chat_level
+                        } else {
+                            PrivacyLevel::Shadow
+                        };
+                        if validate_message_level(chat_level, privacy_level).is_err() {
+                            continue;
+                        }
+                        (chat_level, wb)
                     };
 
-                    let scope_id = format!("dm:{}", sender_rune_id.0);
+                    if wire_body.expires_at.is_some_and(|exp| exp <= unix_now()) {
+                        continue;
+                    }
+
+                    let scope_id = Self::dm_scope_id(&sender_rune_id, wire_body.chat_id);
                     self.profiles
-                        .record_local_message(
+                        .record_local_message_with_ttl(
                             &scope_id,
                             dm_channel,
                             msg_id,
                             chat_level,
                             privacy_level,
                             sender_rune_id,
-                            &plaintext,
+                            &wire_body.body,
                             if privacy_level == PrivacyLevel::SuperSecret {
                                 Some(sender_rune_id)
                             } else {
                                 None
                             },
                             timestamp,
+                            wire_body.expires_at,
                         )
                         .await?;
+
+                    // Send automatic DeliveryReceipt (`Delivered`) for non-SuperSecret P2P DMs best-effort!
+                    if privacy_level != PrivacyLevel::SuperSecret {
+                        let _ = self
+                            .send_peer_chat_control(
+                                &sender_rune_id,
+                                PeerChatControlKind::DeliveryReceipt {
+                                    scope_id: scope_id.clone(),
+                                    msg_id,
+                                    status: ReceiptStatus::Delivered,
+                                    at: unix_now(),
+                                },
+                            )
+                            .await;
+                    }
 
                     let _ = self.events_tx.send(DaemonEvent::MessageReceived {
                         scope_id: scope_id.clone(),
@@ -2416,7 +4691,7 @@ impl DaemonEngine {
                         msg_id,
                         sender: sender_rune_id,
                         privacy_level,
-                        body: plaintext.clone(),
+                        body: wire_body.body.clone(),
                         created_at: timestamp,
                     });
 
@@ -2426,7 +4701,7 @@ impl DaemonEngine {
                         channel_id: dm_channel,
                         privacy_level,
                         sender_pubkey: sender_rune_id,
-                        body: plaintext,
+                        body: wire_body.body,
                         created_at: timestamp,
                         edited_at: None,
                         is_deleted: false,
@@ -2437,7 +4712,7 @@ impl DaemonEngine {
         Ok(received)
     }
 
-    /// Pulls Common DMs and Guild Welcome invites from our blind Mailbox on `node`.
+    /// Pulls Common DMs, Guild Welcomes, Group updates, and 1-click DM chat updates from our blind Mailbox.
     pub async fn sync_mailbox(
         &mut self,
         node: &NodeEndpoint,
@@ -2478,7 +4753,15 @@ impl DaemonEngine {
             if item.seq > last_seen_seq {
                 last_seen_seq = item.seq;
             }
-            // Try opening sealed Mailbox payload first (covers both CommonDm & sealed GuildWelcome).
+            let is_blocked = self
+                .profiles
+                .active_session()
+                .is_some_and(|s| s.social_graph.blocked_users.contains(&item.sender_pubkey));
+            if is_blocked {
+                continue;
+            }
+
+            // Try opening sealed Mailbox payload first (covers CommonDm, sealed GuildWelcome, PeerControl).
             let decoded_payload = if let Ok(sealed) =
                 postcard::from_bytes::<SealedPeerPacket>(&item.ciphertext)
             {
@@ -2512,28 +4795,51 @@ impl DaemonEngine {
                         welcome_bytes,
                     });
                 }
+                MailboxWirePayload::PeerControl { control } => {
+                    if let Some(msg) = self
+                        .handle_peer_control_event(item.sender_pubkey, control)
+                        .await?
+                    {
+                        dms.push(msg);
+                    }
+                }
                 MailboxWirePayload::CommonDm {
                     msg_id,
+                    chat_id,
                     body,
+                    expires_at,
                     created_at,
+                    ..
                 } => {
-                    // Reject Common DMs from strangers & enforce shared agreed chat_level!
+                    if expires_at.is_some_and(|exp| exp <= unix_now()) {
+                        continue;
+                    }
+                    // Reject Common DMs from strangers & enforce shared chat_level!
                     let chat_level = {
                         let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
-                        if let Some(f) = s.social_graph.friends.get(&item.sender_pubkey) {
-                            f.chat_level
-                        } else if item.sender_pubkey == s.identity.rune_id() {
-                            PrivacyLevel::Common
-                        } else {
+                        let is_friend = s.social_graph.friends.contains_key(&item.sender_pubkey)
+                            || item.sender_pubkey == s.identity.rune_id();
+                        if !is_friend {
                             continue;
+                        }
+                        if let Some(cid) = chat_id {
+                            if let Some(rec) = s.social_graph.dm_chats.get(&cid) {
+                                rec.chat_level
+                            } else {
+                                PrivacyLevel::Common
+                            }
+                        } else if let Some(f) = s.social_graph.friends.get(&item.sender_pubkey) {
+                            f.chat_level
+                        } else {
+                            PrivacyLevel::Common
                         }
                     };
                     if validate_message_level(chat_level, PrivacyLevel::Common).is_err() {
                         continue;
                     }
-                    let scope_id = format!("dm:{}", item.sender_pubkey.0);
+                    let scope_id = Self::dm_scope_id(&item.sender_pubkey, chat_id);
                     self.profiles
-                        .record_local_message(
+                        .record_local_message_with_ttl(
                             &scope_id,
                             dm_channel,
                             msg_id,
@@ -2543,6 +4849,7 @@ impl DaemonEngine {
                             &body,
                             None,
                             created_at,
+                            expires_at,
                         )
                         .await?;
                     dms.push(DecryptedLocalMessage {

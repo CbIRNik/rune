@@ -2,9 +2,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    guild::{ChannelKind, HistoryVisibility, JoinPolicy},
-    ids::{ChannelId, GuildId, MessageId, NodeEndpoint, RoleId, RuneId},
+    group::GroupPermissions,
+    guild::{ChannelKind, ExploreGuildEntry, HistoryVisibility, JoinPolicy, KnockRequest},
+    identity::{UserPrivacySettings, UserProfileCard},
+    ids::{ChannelId, ChatId, GroupId, GuildId, MessageId, NodeEndpoint, RoleId, RuneId},
+    message::{ForwardMeta, LinkPreview, MentionTarget, ReceiptStatus, VoiceMessageMeta},
     privacy::{PrivacyLevel, WipePolicy},
+    voice::VoiceState,
 };
 
 /// IPC contract version exchanged on handshake between GUI (`apps/web`, `apps/desktop`) and `rune-daemon`.
@@ -28,6 +32,28 @@ pub enum LargeFileStrategy {
     ManualNode(NodeEndpoint),
     /// Automatically pick a public node with enough `max_stored_blob_bytes` and uptime.
     AutoPublicNode,
+}
+
+/// Target item for local pin / reorder / alias operations in the sidebar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SidebarItemRef {
+    Friend { rune_id: RuneId },
+    DmChat { chat_id: ChatId },
+    Group { group_id: GroupId },
+    Guild { guild_id: GuildId },
+}
+
+/// Lightweight search result returned by local `SearchMessages`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub msg_id: MessageId,
+    pub scope_id: String,
+    pub channel_id: ChannelId,
+    pub privacy_level: PrivacyLevel,
+    pub sender: RuneId,
+    pub body: String,
+    pub created_at: i64,
 }
 
 /// Commands issued by UI clients (Web UI / `gpui` / CLI) to `rune-daemon`.
@@ -76,21 +102,56 @@ pub enum ClientCommand {
     ImportRuneLink {
         link: String,
     },
+    /// Creates a new DM chat under a friend in 1 click (no peer confirmation required).
     CreateDmChat {
         peer: RuneId,
         chat_level: PrivacyLevel,
+        #[serde(default)]
+        title: Option<String>,
     },
-    AcceptDmChat {
+    /// Unilaterally lowers a DM chat's privacy level (`Secret -> Shadow -> Common`) in 1 click.
+    DowngradeDmChat {
+        chat_id: ChatId,
         peer: RuneId,
+        new_level: PrivacyLevel,
+    },
+    /// Creates a lightweight Group DM in 1 click (owner has full access; members get assigned perms).
+    CreateGroup {
+        name: String,
+        members: Vec<RuneId>,
         chat_level: PrivacyLevel,
+        #[serde(default)]
+        primary_node: Option<NodeEndpoint>,
     },
-    ProposeChatDowngrade {
-        peer: RuneId,
+    UpdateGroupMeta {
+        group_id: GroupId,
+        name: String,
+    },
+    SetGroupMemberPerms {
+        group_id: GroupId,
+        member: RuneId,
+        permissions: GroupPermissions,
+    },
+    InviteGroupMember {
+        group_id: GroupId,
+        member: RuneId,
+    },
+    KickGroupMember {
+        group_id: GroupId,
+        member: RuneId,
+    },
+    LeaveGroup {
+        group_id: GroupId,
+    },
+    DowngradeGroupPrivacy {
+        group_id: GroupId,
         new_level: PrivacyLevel,
     },
-    AcceptChatDowngrade {
-        peer: RuneId,
-        new_level: PrivacyLevel,
+    SendGroupMessage {
+        group_id: GroupId,
+        body: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
     },
     RegisterPeerAddr {
         peer: RuneId,
@@ -102,8 +163,110 @@ pub enum ClientCommand {
     CreateGuild {
         name: String,
         primary_node: NodeEndpoint,
+        #[serde(default)]
+        backup_nodes: Vec<NodeEndpoint>,
+        #[serde(default)]
+        auto_failover: bool,
         join_policy: JoinPolicy,
         history_visibility: HistoryVisibility,
+    },
+    MigrateGuildNode {
+        guild_id: GuildId,
+        new_primary_node: NodeEndpoint,
+    },
+    SubmitKnock {
+        guild_id: GuildId,
+        primary_node: NodeEndpoint,
+        intro_text: String,
+    },
+    ApproveKnock {
+        guild_id: GuildId,
+        applicant: RuneId,
+        role_id: RoleId,
+    },
+    RejectKnock {
+        guild_id: GuildId,
+        applicant: RuneId,
+    },
+    ExploreGuilds {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+    },
+    UpdateProfile {
+        display_name: String,
+        bio: String,
+        #[serde(default)]
+        publish_to_nodes: Vec<NodeEndpoint>,
+    },
+    BlockUser {
+        user: RuneId,
+    },
+    UnblockUser {
+        user: RuneId,
+    },
+    RemoveFriend {
+        peer: RuneId,
+    },
+    PinItem {
+        item: SidebarItemRef,
+        pinned: bool,
+    },
+    ReorderItem {
+        item: SidebarItemRef,
+        sort_order: u32,
+    },
+    RenameLocal {
+        item: SidebarItemRef,
+        alias: Option<String>,
+    },
+    UpdatePrivacySettings {
+        settings: UserPrivacySettings,
+    },
+    SetPeerVolume {
+        peer: RuneId,
+        /// Playback gain 0..=200 (100 = normal).
+        volume_percent: u16,
+    },
+    SearchMessages {
+        query: String,
+        #[serde(default)]
+        include_secret: bool,
+        #[serde(default)]
+        limit: u32,
+    },
+    MarkRead {
+        scope_id: String,
+        peer: Option<RuneId>,
+        msg_id: MessageId,
+    },
+    ForwardMessage {
+        source_scope_id: String,
+        source_channel_id: ChannelId,
+        source_msg_id: MessageId,
+        target_peer: Option<RuneId>,
+        target_chat_id: Option<ChatId>,
+        target_guild_id: Option<GuildId>,
+        target_channel_id: Option<ChannelId>,
+        #[serde(default)]
+        hide_original_sender: bool,
+    },
+    JoinVoice {
+        room_id: String,
+        #[serde(default)]
+        muted: bool,
+        #[serde(default)]
+        deafened: bool,
+    },
+    UpdateVoiceState {
+        room_id: String,
+        muted: bool,
+        deafened: bool,
+        screen_sharing: bool,
+    },
+    LeaveVoice {
+        room_id: String,
     },
     InviteMember {
         guild_id: GuildId,
@@ -151,13 +314,29 @@ pub enum ClientCommand {
         channel_id: ChannelId,
         body: String,
         reply_to: Option<MessageId>,
+        #[serde(default)]
+        mentions: Vec<MentionTarget>,
+        #[serde(default)]
+        voice_meta: Option<VoiceMessageMeta>,
+        #[serde(default)]
+        link_preview: Option<LinkPreview>,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
     },
     SendDirectMessage {
         peer: RuneId,
+        #[serde(default)]
+        chat_id: Option<ChatId>,
         privacy_level: PrivacyLevel,
         body: String,
         reply_to: Option<MessageId>,
         large_file_strategy: Option<LargeFileStrategy>,
+        #[serde(default)]
+        voice_meta: Option<VoiceMessageMeta>,
+        #[serde(default)]
+        link_preview: Option<LinkPreview>,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
     },
     EditMessage {
         scope_id: String,
@@ -227,18 +406,54 @@ pub enum DaemonEvent {
         primary_node: NodeEndpoint,
         welcome_bytes: Vec<u8>,
     },
-    DmChatInviteReceived {
+    DmChatCreated {
+        chat_id: ChatId,
         peer: RuneId,
         chat_level: PrivacyLevel,
+        title: Option<String>,
     },
-    ChatDowngradeProposed {
-        peer: RuneId,
-        from_level: PrivacyLevel,
-        to_level: PrivacyLevel,
+    GroupCreated {
+        group_id: GroupId,
+        name: String,
+        chat_level: PrivacyLevel,
+    },
+    GroupUpdated {
+        group_id: GroupId,
+        version: u64,
+        chat_level: PrivacyLevel,
     },
     ChatPrivacyChanged {
+        chat_id: Option<ChatId>,
         peer: RuneId,
         new_level: PrivacyLevel,
+    },
+    ReceiptUpdated {
+        scope_id: String,
+        msg_id: MessageId,
+        by: RuneId,
+        status: ReceiptStatus,
+        at: i64,
+    },
+    SearchResults {
+        hits: Vec<SearchHit>,
+    },
+    ExploreResults {
+        guilds: Vec<ExploreGuildEntry>,
+    },
+    KnockReceived {
+        request: KnockRequest,
+    },
+    ProfileUpdated {
+        card: UserProfileCard,
+    },
+    VoiceStateUpdated {
+        state: VoiceState,
+        /// `true` when this update superseded another device of the same `RuneId`.
+        transferred_from_other_device: bool,
+    },
+    MessageForwarded {
+        msg_id: MessageId,
+        forwarded_from: ForwardMeta,
     },
     CommandOk {
         command: String,
