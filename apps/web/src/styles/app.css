@@ -993,6 +993,9 @@
   outline: none;
   font-size: 14px;
   color: var(--text-msg);
+  caret-color: var(--gold-hover);
+  user-select: text;
+  -webkit-user-select: text;
   padding: 6px 4px;
 }
 
@@ -4558,25 +4561,638 @@
   color: var(--text-faint);
 }
 
-/* Clipboard Image Paste Preview & Inline Image Rendering + Lightbox */
+/* Multi-Attachment Paste / Drop Strip & Drag-and-Drop Overlay */
 .paste-preview-strip {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 10px;
+  padding: 8px 10px;
   margin-bottom: 6px;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--gold-border);
   background: #07080a;
 }
 
+.paste-preview-strip.multi {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+
+.paste-preview-items {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.paste-preview-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 24px 5px 6px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: #0c0d11;
+  max-width: 210px;
+  flex-shrink: 0;
+}
+
 .paste-preview-thumb {
-  width: 46px;
-  height: 46px;
+  width: 44px;
+  height: 44px;
   border-radius: 7px;
   object-fit: cover;
   border: 1px solid var(--border-strong);
   flex-shrink: 0;
+}
+
+.paste-preview-file-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(160, 132, 71, 0.1);
+  border: 1px solid var(--gold-border);
+  flex-shrink: 0;
+}
+
+.paste-preview-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.paste-preview-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.paste-preview-size {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.paste-preview-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+}
+
+.paste-preview-remove:hover {
+  background: rgba(201, 59, 59, 0.28);
+  color: #f4b6b6;
+}
+
+.paste-preview-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.chat-main {
+  position: relative;
+}
+
+.chat-drop-overlay {
+  position: absolute;
+  inset: 12px;
+  z-index: 60;
+  border-radius: 16px;
+  border: 1.5px dashed var(--gold-hover);
+  background: rgba(0, 0, 0, 0.88);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.chat-drop-overlay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 24px 32px;
+  border-radius: 16px;
+  border: 1px solid var(--gold-border);
+  background: #07080a;
+}
+
+.chat-drop-overlay-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.chat-drop-overlay-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  max-width: 300px;
+}
+
+/* Full-Height Discord-Style Obsidian Voice Room */
+.chat-main.voice-room-full {
+  background: #000;
+}
+
+.voice-full-room {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  background: #000;
+  color: var(--text-strong);
+  overflow: hidden;
+}
+
+.voice-full-topbar {
+  height: 54px;
+  padding: 0 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.voice-full-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.voice-full-room-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-full-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.voice-chat-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: #0c0d11;
+  color: var(--text-strong);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.voice-chat-toggle-btn:hover {
+  background: #14161c;
+  border-color: var(--gold-border);
+}
+
+.voice-return-room-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 29px;
+  padding: 0 11px;
+  border-radius: 9999px;
+  border: 1px solid var(--gold-border);
+  background: rgba(160, 132, 71, 0.12);
+  color: var(--gold-hover);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background 0.14s ease;
+}
+
+.voice-return-room-pill:hover {
+  background: rgba(160, 132, 71, 0.22);
+}
+
+.voice-full-canvas {
+  flex: 1;
+  min-height: 0;
+  padding: 24px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  overflow-y: auto;
+}
+
+.voice-full-video-grid {
+  width: 100%;
+  max-width: 1120px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 14px;
+}
+
+.voice-full-video-card {
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: #07080b;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.voice-full-video-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.voice-full-video-el {
+  width: 100%;
+  max-height: 52vh;
+  background: #000;
+  object-fit: contain;
+  display: block;
+}
+
+.voice-full-cards-grid {
+  width: 100%;
+  max-width: 1080px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+.voice-full-cards-grid.single-card {
+  max-width: 540px;
+}
+
+.voice-full-cards-grid.compact-strip {
+  grid-template-columns: repeat(auto-fit, minmax(170px, 220px));
+  justify-content: center;
+}
+
+.voice-full-card {
+  position: relative;
+  min-height: 290px;
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: linear-gradient(180deg, #101116 0%, #090a0d 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.14s ease;
+}
+
+.voice-full-card.compact {
+  min-height: 126px;
+  padding: 12px;
+}
+
+.voice-full-card.speaking {
+  border-color: var(--gold-hover);
+  box-shadow: 0 0 0 2px rgba(196, 162, 92, 0.25);
+}
+
+.voice-full-card-avatar {
+  border-radius: 9999px;
+  padding: 4px;
+  transition: box-shadow 0.16s ease;
+}
+
+.voice-full-card-avatar.speaking {
+  box-shadow: 0 0 0 3px var(--gold-hover);
+}
+
+.voice-full-card-footer {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.voice-full-name-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-strong);
+  max-width: 75%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-full-status-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.voice-status-icon-pill {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.voice-status-icon-pill.danger {
+  color: #e47d7d;
+  border-color: rgba(201, 59, 59, 0.45);
+}
+
+.voice-status-icon-pill.muted {
+  color: var(--text-muted);
+}
+
+.voice-status-icon-pill.live {
+  color: var(--status-online);
+}
+
+.voice-full-volume-popover {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  width: 154px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(6, 7, 10, 0.94);
+  border: 1px solid var(--gold-border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--gold-hover);
+}
+
+.voice-full-invite-card {
+  cursor: default;
+  border-style: dashed;
+  border-color: rgba(160, 132, 71, 0.34);
+  background: radial-gradient(circle at 50% 35%, rgba(160, 132, 71, 0.1), #07080a 72%);
+  gap: 14px;
+}
+
+.voice-invite-emblem {
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(160, 132, 71, 0.12);
+  border: 1px solid var(--gold-border);
+}
+
+.voice-invite-caption {
+  font-size: 13px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.voice-invite-cta {
+  height: 36px;
+  padding: 0 15px;
+  border-radius: 10px;
+  font-size: 12.5px;
+}
+
+/* Outgoing Ringing Call State */
+.voice-ringing-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 14px;
+  padding: 36px 40px;
+  border-radius: 20px;
+  border: 1px solid var(--border-strong);
+  background: radial-gradient(circle at 50% 30%, rgba(160, 132, 71, 0.12), #07080b 75%);
+  min-width: min(420px, 90vw);
+}
+
+.voice-ringing-avatar-wrap {
+  position: relative;
+  width: 116px;
+  height: 116px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.voice-ringing-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  border: 1.5px solid var(--gold-hover);
+  opacity: 0;
+  animation: runeRingPulse 2.2s ease-out infinite;
+}
+
+.voice-ringing-pulse.delay {
+  animation-delay: 1.1s;
+}
+
+@keyframes runeRingPulse {
+  0% {
+    transform: scale(0.84);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(1.36);
+    opacity: 0;
+  }
+}
+
+.voice-ringing-name {
+  margin: 4px 0 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.voice-ringing-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--gold-hover);
+}
+
+.voice-ringing-clock {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.voice-ringing-hint {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+/* Bottom Floating Control Dock */
+.voice-full-dock {
+  height: 76px;
+  padding: 0 22px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.voice-dock-side {
+  width: 64px;
+  display: flex;
+  align-items: center;
+}
+
+.voice-dock-side.right {
+  justify-content: flex-end;
+}
+
+.voice-dock-center {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.voice-dock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: #0d0e12;
+}
+
+.voice-dock-btn {
+  width: 42px;
+  height: 38px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-strong);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.voice-dock-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.voice-dock-btn.muted {
+  background: rgba(201, 59, 59, 0.2);
+  color: #f08a8a;
+}
+
+.voice-dock-btn.active-gold {
+  background: var(--gold-soft);
+  color: var(--gold-hover);
+}
+
+.voice-dock-hangup {
+  width: 58px;
+  height: 46px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #c93b3b;
+  color: #fff;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+
+.voice-dock-hangup:hover {
+  background: #d94646;
+}
+
+.voice-dock-hangup:active {
+  transform: scale(0.95);
+}
+
+.voice-dock-icon-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: #0b0c10;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.voice-dock-icon-btn:hover {
+  background: #14161c;
+  color: var(--text-strong);
+  border-color: var(--border-strong);
+}
+
+.voice-dock-invite-popover {
+  position: absolute;
+  bottom: 50px;
+  left: 0;
+  min-width: 248px;
+  padding: 10px;
+  border-radius: 13px;
+  background: #07080b;
+  border: 1px solid var(--gold-border);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.94);
+  z-index: 60;
 }
 
 .msg-inline-image-wrap {

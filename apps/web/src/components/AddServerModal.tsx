@@ -153,6 +153,19 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                   </button>
                 ))}
               </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6, lineHeight: 1.45 }}>
+                {joinPolicy === 'Закрытая'
+                  ? locale === 'en'
+                    ? 'Hidden from search & Explore. Only invited users with a signed guild rune can join.'
+                    : 'Скрыта из поиска и каталога «Обзор». Вход строго по личному инвайту (руне) от участника.'
+                  : joinPolicy === 'По заявке'
+                    ? locale === 'en'
+                      ? 'Listed in Explore search. Anyone can send an intro knock request; admins approve or reject.'
+                      : 'Видна в каталоге «Обзор». Любой может подать заявку со вступительным текстом — вход после одобрения админа.'
+                    : locale === 'en'
+                      ? 'Listed in Explore search. Anyone can join instantly in 1 click without approval.'
+                      : 'Видна в каталоге «Обзор». Любой может присоединиться мгновенно в 1 клик без одобрения.'}
+              </div>
             </div>
 
             <div>

@@ -485,6 +485,19 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
                         </button>
                       ))}
                     </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6, lineHeight: 1.45 }}>
+                      {joinPolicy === 'Закрытая'
+                        ? locale === 'en'
+                          ? 'Hidden from Explore search. Entry only via signed invite rune.'
+                          : 'Скрыта из поиска. Вход строго по личному инвайту (руне).'
+                        : joinPolicy === 'По заявке'
+                          ? locale === 'en'
+                            ? 'Visible in Explore search. Users submit a knock request; admins approve entry.'
+                            : 'Видна в «Обзоре». Пользователи подают заявку, а админ одобряет вход.'
+                          : locale === 'en'
+                            ? 'Visible in Explore search. Open 1-click entry without approval.'
+                            : 'Видна в «Обзоре». Мгновенный вход в 1 клик без одобрения.'}
+                    </div>
                   </div>
 
                   <div className="editor-field">

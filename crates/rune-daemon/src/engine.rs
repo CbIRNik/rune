@@ -2290,7 +2290,14 @@ impl DaemonEngine {
                 .get_guild_voice_states(&node, &s.identity, guild_id)
                 .await
         };
-        let raw_states = self.handle_node_result(res).await?;
+        let raw_states = match self.handle_node_result(res).await {
+            Ok(states) => states,
+            Err(DaemonError::RemoteNode {
+                status: 404 | 405 | 501,
+                ..
+            }) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
         let mut verified = Vec::with_capacity(raw_states.len());
         for st in raw_states {
             if verify_voice_state(&st).is_ok() {
@@ -5960,7 +5967,14 @@ impl DaemonEngine {
                 .poll_ephemeral_relay(node, &s.identity, &my_id)
                 .await
         };
-        let packets = self.handle_node_result(res).await?;
+        let packets = match self.handle_node_result(res).await {
+            Ok(pkts) => pkts,
+            Err(DaemonError::RemoteNode {
+                status: 404 | 405 | 501,
+                ..
+            }) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
 
         let mut verified_events = Vec::new();
         if let Some(p2p) = self.p2p.as_ref() {

@@ -19,9 +19,16 @@ export interface IncomingCallInvite {
   senderName: string;
   roomId: string;
   roomLabel: string;
+  callType?: 'dm' | 'group' | 'guild';
   guildId?: string;
   channelId?: string;
   receivedAt: number;
+}
+
+export interface CallResponseSignal {
+  senderId: string;
+  senderName: string;
+  roomId: string;
 }
 
 type SignalEnvelope =
@@ -32,9 +39,13 @@ type SignalEnvelope =
       kind: 'call_invite';
       roomLabel: string;
       senderName: string;
+      callType?: 'dm' | 'group' | 'guild';
       guildId?: string;
       channelId?: string;
-    };
+    }
+  | { kind: 'call_accept'; senderName: string }
+  | { kind: 'call_decline'; senderName: string }
+  | { kind: 'call_cancel'; senderName: string };
 
 interface PeerSlot {
   peerId: string;
@@ -77,6 +88,9 @@ export class VoiceRtcManager {
     remotePeers: Record<string, RemotePeerMedia>;
   }) => void;
   private onInviteFn: (invite: IncomingCallInvite) => void;
+  private onAcceptFn?: (sig: CallResponseSignal) => void;
+  private onDeclineFn?: (sig: CallResponseSignal) => void;
+  private onCancelFn?: (sig: CallResponseSignal) => void;
 
   constructor(opts: {
     sendSignal: (roomId: string, targetPeerId: string, signalJson: string) => void;
@@ -85,10 +99,16 @@ export class VoiceRtcManager {
       remotePeers: Record<string, RemotePeerMedia>;
     }) => void;
     onCallInvite: (invite: IncomingCallInvite) => void;
+    onCallAccept?: (sig: CallResponseSignal) => void;
+    onCallDecline?: (sig: CallResponseSignal) => void;
+    onCallCancel?: (sig: CallResponseSignal) => void;
   }) {
     this.sendSignalFn = opts.sendSignal;
     this.onUpdateFn = opts.onUpdate;
     this.onInviteFn = opts.onCallInvite;
+    this.onAcceptFn = opts.onCallAccept;
+    this.onDeclineFn = opts.onCallDecline;
+    this.onCancelFn = opts.onCallCancel;
   }
 
   public getActiveRoomId(): string | null {
@@ -214,16 +234,39 @@ export class VoiceRtcManager {
 
   public sendCallInvite(
     targetPeerId: string,
-    payload: { roomId: string; roomLabel: string; senderName: string; guildId?: string; channelId?: string },
+    payload: {
+      roomId: string;
+      roomLabel: string;
+      senderName: string;
+      callType?: 'dm' | 'group' | 'guild';
+      guildId?: string;
+      channelId?: string;
+    },
   ): void {
     const env: SignalEnvelope = {
       kind: 'call_invite',
       roomLabel: payload.roomLabel,
       senderName: payload.senderName,
+      callType: payload.callType,
       guildId: payload.guildId,
       channelId: payload.channelId,
     };
     this.sendSignalFn(payload.roomId, targetPeerId, JSON.stringify(env));
+  }
+
+  public sendCallAccept(targetPeerId: string, roomId: string, senderName: string): void {
+    const env: SignalEnvelope = { kind: 'call_accept', senderName };
+    this.sendSignalFn(roomId, targetPeerId, JSON.stringify(env));
+  }
+
+  public sendCallDecline(targetPeerId: string, roomId: string, senderName: string): void {
+    const env: SignalEnvelope = { kind: 'call_decline', senderName };
+    this.sendSignalFn(roomId, targetPeerId, JSON.stringify(env));
+  }
+
+  public sendCallCancel(targetPeerId: string, roomId: string, senderName: string): void {
+    const env: SignalEnvelope = { kind: 'call_cancel', senderName };
+    this.sendSignalFn(roomId, targetPeerId, JSON.stringify(env));
   }
 
   public async handleSignalPacket(packet: {
@@ -246,9 +289,37 @@ export class VoiceRtcManager {
         senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
         roomId: packet.room_id,
         roomLabel: parsed.roomLabel || 'Voice',
+        callType: parsed.callType,
         guildId: parsed.guildId,
         channelId: parsed.channelId,
         receivedAt: packet.created_at * 1000 || Date.now(),
+      });
+      return;
+    }
+
+    if (parsed.kind === 'call_accept') {
+      this.onAcceptFn?.({
+        senderId: packet.sender,
+        senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
+        roomId: packet.room_id,
+      });
+      return;
+    }
+
+    if (parsed.kind === 'call_decline') {
+      this.onDeclineFn?.({
+        senderId: packet.sender,
+        senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
+        roomId: packet.room_id,
+      });
+      return;
+    }
+
+    if (parsed.kind === 'call_cancel') {
+      this.onCancelFn?.({
+        senderId: packet.sender,
+        senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
+        roomId: packet.room_id,
       });
       return;
     }

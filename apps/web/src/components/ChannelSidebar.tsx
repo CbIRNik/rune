@@ -72,6 +72,7 @@ interface ChannelSidebarProps {
   onTransferVoiceToThisDevice: () => void;
   onSelectChannel: (channelId: string) => void;
   onToggleVoiceChannel: (channelId: string) => void;
+  onOpenVoiceRoom: () => void;
   onLeaveVoice: () => void;
   onToggleMic: () => void;
   onToggleDeafen: () => void;
@@ -120,6 +121,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onTransferVoiceToThisDevice,
   onSelectChannel,
   onToggleVoiceChannel,
+  onOpenVoiceRoom,
   onLeaveVoice,
   onToggleMic,
   onToggleDeafen,
@@ -954,8 +956,8 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           <button
             type="button"
             className="voice-qos-trigger"
-            onClick={() => setShowQosPopover((v) => !v)}
-            title={t('qosButtonTitle')}
+            onClick={onOpenVoiceRoom}
+            title={locale === 'en' ? 'Open voice room' : 'Открыть голосовую комнату'}
           >
             <div className="voice-bar-title">
               <span className="voice-live-dot" />
@@ -1104,6 +1106,15 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           )}
 
           <div style={{ display: 'flex', gap: 1, flexShrink: 0 }}>
+            <button
+              type="button"
+              className={`icon-btn ${showQosPopover ? 'active' : ''}`}
+              style={{ width: 27, height: 27 }}
+              onClick={() => setShowQosPopover((v) => !v)}
+              title={t('qosButtonTitle')}
+            >
+              <SlidersHorizontal size={13} />
+            </button>
             <button
               type="button"
               className={`icon-btn ${screenSharing ? 'active stream-live-icon' : ''}`}

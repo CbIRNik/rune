@@ -592,11 +592,20 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)?;
 
+    let allowed_ui_origin = backend.ui_url.clone();
     let webview_builder = WebViewBuilder::new()
         .with_background_color((0, 0, 0, 255))
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(&init_script)
+        .with_navigation_handler(move |url| {
+            // Strictly prevent dropped files (`file://`) or untrusted origins from navigating
+            // the desktop WebView away from the embedded Rune SPA.
+            url.starts_with(&allowed_ui_origin)
+                || url == "about:blank"
+                || url.starts_with("blob:")
+                || url.starts_with("data:")
+        })
         .with_new_window_req_handler(|url| {
             if url.starts_with("https://") || url.starts_with("http://") {
                 #[cfg(target_os = "macos")]

@@ -23,6 +23,7 @@ import { AvatarMark, RuneBrandMark } from './RuneEmblem';
 
 interface LockScreenProps {
   profiles: LocalProfile[];
+  profilesLoaded: boolean;
   activeProfileId: string;
   daemonStatus: DaemonConnectionStatus;
   daemonConfig: DaemonConnectionConfig;
@@ -51,6 +52,7 @@ type AuthView = 'login' | 'create' | 'recover' | 'daemon';
 
 export const LockScreen: React.FC<LockScreenProps> = ({
   profiles,
+  profilesLoaded,
   activeProfileId,
   daemonStatus,
   daemonConfig,
@@ -64,9 +66,12 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const { locale, setLocale, t } = useI18n();
   const visibleProfiles = profiles.filter((p) => !p.isHidden);
   const [view, setView] = useState<AuthView>(() =>
-    visibleProfiles.length === 0 && daemonStatus === 'connected' ? 'create' : 'login',
+    visibleProfiles.length === 0 && profilesLoaded && daemonStatus === 'connected'
+      ? 'create'
+      : 'login',
   );
   const autoSwitchedRef = useRef(false);
+  const userPickedCreateRef = useRef(false);
 
   const [selectedId, setSelectedId] = useState<string>(
     visibleProfiles.find((p) => p.id === activeProfileId)?.id ?? visibleProfiles[0]?.id ?? '',
@@ -76,16 +81,27 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     if (visibleProfiles.length > 0 && !visibleProfiles.some((p) => p.id === selectedId)) {
       setSelectedId(visibleProfiles[0].id);
     }
+    // If profiles arrived after mount and user did not manually click "Create account",
+    // always return to profile selection/login immediately.
+    if (
+      visibleProfiles.length > 0 &&
+      view === 'create' &&
+      !userPickedCreateRef.current
+    ) {
+      setView('login');
+      return;
+    }
     if (
       !autoSwitchedRef.current &&
       daemonStatus === 'connected' &&
+      profilesLoaded &&
       visibleProfiles.length === 0 &&
       view === 'login'
     ) {
       autoSwitchedRef.current = true;
       setView('create');
     }
-  }, [daemonStatus, selectedId, view, visibleProfiles]);
+  }, [daemonStatus, profilesLoaded, selectedId, view, visibleProfiles]);
   const [hiddenMode, setHiddenMode] = useState(false);
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -224,6 +240,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             type="button"
             className="lock-back-btn"
             onClick={() => {
+              userPickedCreateRef.current = false;
               setAuthError(null);
               setIpcError(null);
               setView('login');
@@ -246,13 +263,17 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             {!hiddenMode && visibleProfiles.length === 0 && (
               <div className="auth-hint-banner" style={{ marginBottom: 14, justifyContent: 'center', textAlign: 'center' }}>
                 <span>
-                  {daemonStatus === 'connected'
+                  {daemonStatus === 'connecting' || (daemonStatus === 'connected' && !profilesLoaded)
                     ? locale === 'en'
-                      ? 'No local accounts on this device yet. Create your Master Seed or recover an existing one.'
-                      : 'На этом устройстве ещё нет аккаунтов. Создайте Перворуну или восстановите профиль.'
-                    : locale === 'en'
-                      ? 'Connect to local rune-daemon below to create or unlock a profile.'
-                      : 'Подключите локальный rune-daemon ниже, чтобы создать или открыть профиль.'}
+                      ? 'Loading local profiles…'
+                      : 'Загрузка профилей…'
+                    : daemonStatus === 'connected'
+                      ? locale === 'en'
+                        ? 'No local accounts on this device yet. Create your Master Seed or recover an existing one.'
+                        : 'На этом устройстве ещё нет аккаунтов. Создайте Перворуну или восстановите профиль.'
+                      : locale === 'en'
+                        ? 'Connect to local rune-daemon below to create or unlock a profile.'
+                        : 'Подключите локальный rune-daemon ниже, чтобы создать или открыть профиль.'}
                 </span>
               </div>
             )}
@@ -352,7 +373,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             </div>
 
             <div className="lock-footer-links">
-              <button type="button" className="lock-link-btn" onClick={() => setView('create')}>
+              <button
+                type="button"
+                className="lock-link-btn"
+                onClick={() => {
+                  userPickedCreateRef.current = true;
+                  setView('create');
+                }}
+              >
                 {t('createAccountBtn')}
               </button>
               <button type="button" className="lock-link-btn" onClick={() => setView('recover')}>

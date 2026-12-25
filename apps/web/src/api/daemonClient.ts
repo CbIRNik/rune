@@ -984,7 +984,10 @@ export class RuneDaemonClient {
     };
   }
 
-  async sendCommand(cmd: ClientCommand): Promise<DaemonEvent[]> {
+  async sendCommand(
+    cmd: ClientCommand,
+    opts?: { silent?: boolean },
+  ): Promise<DaemonEvent[]> {
     const base = normalizeBaseUrl(this.config.baseUrl);
     const resp = await fetch(`${base}/v1/command`, {
       method: 'POST',
@@ -1001,6 +1004,9 @@ export class RuneDaemonClient {
 
     const events = (await resp.json()) as DaemonEvent[];
     for (const ev of events) {
+      if (opts?.silent && ev.type === 'error') {
+        continue;
+      }
       this.emitEvent(ev);
     }
     return events;

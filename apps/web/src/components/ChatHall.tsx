@@ -21,7 +21,6 @@ import {
   Lock,
   MessageSquareReply,
   Mic,
-  MonitorUp,
   PanelRight,
   Paperclip,
   Pause,
@@ -34,9 +33,11 @@ import {
   Search,
   Server,
   Trash2,
+  Upload,
   User,
   UserPlus,
   Users,
+  Volume2,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -64,7 +65,22 @@ import { PrivacyIcon } from './PrivacyIcon';
 import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark, RuneBrandMark } from './RuneEmblem';
 import { ScreenStreamStage } from './ScreenStreamStage';
-import { VoiceRoomStage, VoiceStageParticipant } from './VoiceRoomStage';
+import {
+  OutgoingCallInfo,
+  VoiceRoomStage,
+  VoiceStageParticipant,
+} from './VoiceRoomStage';
+
+interface PendingAttachment {
+  id: string;
+  file: File;
+  previewUrl?: string;
+  filename: string;
+  sizeBytes: number;
+  sizeLabel: string;
+  mimeType: string;
+  isImage: boolean;
+}
 
 export type ActiveChatMode = 'guild' | 'dm' | 'group';
 
@@ -94,6 +110,9 @@ interface ChatHallProps {
   canDowngradeActiveGroup: boolean;
   isInActiveCall: boolean;
   activeVoiceRoomId: string | null;
+  voiceViewMode: 'room' | 'chat';
+  isGuildVoiceChannel: boolean;
+  outgoingCall: OutgoingCallInfo | null;
   voiceStageParticipants: VoiceStageParticipant[];
   remoteVoiceMedia: Record<string, RemotePeerMedia>;
   voiceInvitableContacts: Contact[];
@@ -103,6 +122,8 @@ interface ChatHallProps {
   activeScreenStream: ActiveScreenStream | null;
   streamConfig: ScreenStreamConfig;
   activeVoiceChannelName: string;
+  onSetVoiceViewMode: (next: 'room' | 'chat') => void;
+  onCancelOutgoingCall: () => void;
   onSelectStreamPresetLive: (preset: StreamQualityPreset) => void;
   onOpenStreamSettings: () => void;
   onStopScreenStream: () => void;
@@ -346,6 +367,7 @@ const VoiceNoteCard: React.FC<{
   const [resolvedAudioUrl, setResolvedAudioUrl] = useState<string | undefined>(note.audioDataUrl);
   const waveRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const lastTimeSampleRef = useRef<{ time: number; at: number }>({ time: 0, at: 0 });
 
   useEffect(() => {
     if (note.audioDataUrl) {
@@ -380,6 +402,20 @@ const VoiceNoteCard: React.FC<{
     });
   }, [note.bars]);
 
+  const stopAndResetAudio = (audio: HTMLAudioElement | null) => {
+    if (audio) {
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {
+        // Ignore reset race.
+      }
+    }
+    setPlaying(false);
+    setProgress(0);
+    lastTimeSampleRef.current = { time: 0, at: 0 };
+  };
+
   // Bind real HTMLAudioElement when recorded audio data is present
   useEffect(() => {
     if (!resolvedAudioUrl) {
@@ -390,40 +426,58 @@ const VoiceNoteCard: React.FC<{
     audio.preload = 'metadata';
     audioRef.current = audio;
 
+    const getEffectiveDuration = (): { dur: number; isFiniteDur: boolean } => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        return { dur: audio.duration, isFiniteDur: true };
+      }
+      return { dur: Math.max(note.durationSec, 1), isFiniteDur: false };
+    };
+
     const onLoaded = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setActualDuration(audio.duration);
       }
     };
     const onTimeUpdate = () => {
-      const dur =
-        Number.isFinite(audio.duration) && audio.duration > 0
-          ? audio.duration
-          : Math.max(note.durationSec, 1);
+      const { dur, isFiniteDur } = getEffectiveDuration();
+      if (audio.ended || (isFiniteDur && audio.currentTime >= dur - 0.05)) {
+        stopAndResetAudio(audio);
+        return;
+      }
       setProgress(Math.min(1, Math.max(0, audio.currentTime / dur)));
       setEqTick((tick) => tick + 1);
     };
     const onEnded = () => {
-      setPlaying(false);
-      setProgress(0);
-      audio.currentTime = 0;
+      stopAndResetAudio(audio);
     };
     const onPause = () => {
-      if (audio.ended) return;
-      setPlaying(false);
+      if (audio.ended) {
+        stopAndResetAudio(audio);
+      } else {
+        setPlaying(false);
+      }
+    };
+    const onError = () => {
+      stopAndResetAudio(audio);
     };
 
     audio.addEventListener('loadedmetadata', onLoaded);
+    audio.addEventListener('durationchange', onLoaded);
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('pause', onPause);
+    audio.addEventListener('error', onError);
+    audio.addEventListener('abort', onError);
 
     return () => {
       audio.pause();
       audio.removeEventListener('loadedmetadata', onLoaded);
+      audio.removeEventListener('durationchange', onLoaded);
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('pause', onPause);
+      audio.removeEventListener('error', onError);
+      audio.removeEventListener('abort', onError);
       audioRef.current = null;
     };
   }, [resolvedAudioUrl, note.durationSec]);
@@ -439,11 +493,34 @@ const VoiceNoteCard: React.FC<{
     if (!playing || isScrubbing) return;
     const audio = audioRef.current;
     if (audio) {
+      lastTimeSampleRef.current = { time: audio.currentTime, at: Date.now() };
       const timer = window.setInterval(() => {
-        const dur =
-          Number.isFinite(audio.duration) && audio.duration > 0
-            ? audio.duration
-            : Math.max(actualDuration, 1);
+        const isFiniteDur = Number.isFinite(audio.duration) && audio.duration > 0;
+        const dur = isFiniteDur ? audio.duration : Math.max(actualDuration || note.durationSec, 1);
+
+        if (audio.ended || audio.paused) {
+          stopAndResetAudio(audio);
+          return;
+        }
+        if (isFiniteDur && audio.currentTime >= dur - 0.05) {
+          stopAndResetAudio(audio);
+          return;
+        }
+        // WebM MediaRecorder blobs often report `duration === Infinity` and can stall at EOF
+        // in WKWebView without firing `ended`. Detect EOF reliably when playback reaches duration
+        // and `currentTime` stops advancing.
+        const now = Date.now();
+        if (Math.abs(audio.currentTime - lastTimeSampleRef.current.time) > 0.01) {
+          lastTimeSampleRef.current = { time: audio.currentTime, at: now };
+        } else if (
+          !isFiniteDur &&
+          audio.currentTime >= Math.max(0.4, dur - 0.35) &&
+          now - lastTimeSampleRef.current.at >= 320
+        ) {
+          stopAndResetAudio(audio);
+          return;
+        }
+
         setProgress(Math.min(1, Math.max(0, audio.currentTime / dur)));
         setEqTick((tick) => tick + 1);
       }, 60);
@@ -473,11 +550,22 @@ const VoiceNoteCard: React.FC<{
         audio.pause();
         setPlaying(false);
       } else {
+        if (audio.ended || progress >= 0.98) {
+          try {
+            audio.currentTime = 0;
+          } catch {
+            // ignore
+          }
+          setProgress(0);
+        }
         audio.playbackRate = speed;
         void audio
           .play()
-          .then(() => setPlaying(true))
-          .catch(() => setPlaying(false));
+          .then(() => {
+            lastTimeSampleRef.current = { time: audio.currentTime, at: Date.now() };
+            setPlaying(true);
+          })
+          .catch(() => stopAndResetAudio(audio));
       }
     } else {
       setPlaying((p) => !p);
@@ -647,6 +735,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   canDowngradeActiveGroup,
   isInActiveCall,
   activeVoiceRoomId,
+  voiceViewMode,
+  isGuildVoiceChannel,
+  outgoingCall,
   voiceStageParticipants,
   remoteVoiceMedia,
   voiceInvitableContacts,
@@ -656,6 +747,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   activeScreenStream,
   streamConfig,
   activeVoiceChannelName,
+  onSetVoiceViewMode,
+  onCancelOutgoingCall,
   onSelectStreamPresetLive,
   onOpenStreamSettings,
   onStopScreenStream,
@@ -706,13 +799,10 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [whisperRecipients, setWhisperRecipients] = useState<WhisperRecipientRef[]>([]);
   const [whisperPickerOpen, setWhisperPickerOpen] = useState(false);
-  const [pastedImage, setPastedImage] = useState<{
-    file: File;
-    previewUrl: string;
-    filename: string;
-    sizeBytes: number;
-    sizeLabel: string;
-  } | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const dragCounterRef = useRef(0);
   const [lightboxImage, setLightboxImage] = useState<{ url: string; filename: string } | null>(null);
 
   const [showTypeMenu, setShowTypeMenu] = useState(false);
@@ -737,6 +827,40 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const ttlMenuRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    pendingAttachmentsRef.current = pendingAttachments;
+  }, [pendingAttachments]);
+
+  const clearPendingAttachments = () => {
+    for (const item of pendingAttachmentsRef.current) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+    pendingAttachmentsRef.current = [];
+    setPendingAttachments([]);
+  };
+
+  /**
+   * Restores the blinking text caret cleanly in macOS WKWebView after clipboard image
+   * paste or DOM layout shifts above `.composer-bar`.
+   */
+  const restoreComposerCaret = () => {
+    window.requestAnimationFrame(() => {
+      const el = composerInputRef.current;
+      if (!el) return;
+      const pos = el.selectionStart ?? el.value.length;
+      if (document.activeElement === el) {
+        el.blur();
+      }
+      el.focus();
+      try {
+        el.setSelectionRange(pos, pos);
+      } catch {
+        // Ignore selection errors on unsupported input states.
+      }
+    });
+  };
 
   const cleanupAudioRecorder = () => {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -764,6 +888,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   useEffect(() => {
     return () => {
       cleanupAudioRecorder();
+      for (const item of pendingAttachmentsRef.current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
     };
   }, []);
 
@@ -793,10 +920,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     setMsgContextMenu(null);
     setWhisperRecipients([]);
     setWhisperPickerOpen(false);
-    if (pastedImage) {
-      URL.revokeObjectURL(pastedImage.previewUrl);
-      setPastedImage(null);
-    }
+    clearPendingAttachments();
+    setIsDraggingOver(false);
+    dragCounterRef.current = 0;
     cleanupAudioRecorder();
     setIsRecording(false);
     setRecordSeconds(0);
@@ -932,31 +1058,145 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     );
     setDraft('');
     setWhisperPickerOpen(false);
+    restoreComposerCaret();
+  };
+
+  const enqueueFiles = (files: File[], source: 'paste' | 'drop') => {
+    if (files.length === 0) return;
+    const nowTag = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const added: PendingAttachment[] = [];
+    files.forEach((rawFile, idx) => {
+      const mime = rawFile.type || 'application/octet-stream';
+      const isImg =
+        mime.toLowerCase().startsWith('image/') ||
+        /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(rawFile.name);
+      const ext = (mime.split('/')[1] || 'png').replace('jpeg', 'jpg');
+      const needsGeneratedName =
+        source === 'paste' && (!rawFile.name || rawFile.name === 'image.png');
+      const filename = needsGeneratedName
+        ? `clipboard_${nowTag}_${idx + 1}.${ext}`
+        : rawFile.name || `attachment_${nowTag}_${idx + 1}`;
+      const normalizedFile =
+        rawFile.name === filename
+          ? rawFile
+          : new File([rawFile], filename, { type: mime });
+      added.push({
+        id: `pa-${Date.now()}-${idx}-${Math.random().toString(16).slice(2, 6)}`,
+        file: normalizedFile,
+        previewUrl: isImg ? URL.createObjectURL(normalizedFile) : undefined,
+        filename,
+        sizeBytes: normalizedFile.size,
+        sizeLabel: formatBytes(normalizedFile.size),
+        mimeType: mime,
+        isImage: isImg,
+      });
+    });
+    if (added.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...added]);
+      restoreComposerCaret();
+    }
+  };
+
+  const removePendingAttachment = (id: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.id !== id);
+    });
+    restoreComposerCaret();
   };
 
   const handlePasteClipboard = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const blob = item.getAsFile();
-        if (!blob) continue;
-        e.preventDefault();
-        const ext = (item.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-        const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        const filename = blob.name && blob.name !== 'image.png' ? blob.name : `clipboard_${ts}.${ext}`;
-        const file = new File([blob], filename, { type: item.type || 'image/png' });
-        if (pastedImage) URL.revokeObjectURL(pastedImage.previewUrl);
-        setPastedImage({
-          file,
-          previewUrl: URL.createObjectURL(file),
-          filename,
-          sizeBytes: file.size,
-          sizeLabel: formatBytes(file.size),
-        });
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const collected: File[] = [];
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i += 1) {
+        const item = dt.items[i];
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) collected.push(f);
+        }
+      }
+    } else if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i += 1) {
+        collected.push(dt.files[i]);
+      }
+    }
+    if (collected.length > 0) {
+      e.preventDefault();
+      enqueueFiles(collected, 'paste');
+    }
+  };
+
+  // Allow Cmd+V / Ctrl+V image pasting even if focus isn't inside `.composer-input`
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (voiceViewMode === 'room') return;
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl === composerInputRef.current ||
+          activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          (activeEl as HTMLElement).isContentEditable)
+      ) {
         return;
       }
+      const dt = e.clipboardData;
+      if (!dt) return;
+      const collected: File[] = [];
+      if (dt.items && dt.items.length > 0) {
+        for (let i = 0; i < dt.items.length; i += 1) {
+          const item = dt.items[i];
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            const f = item.getAsFile();
+            if (f) collected.push(f);
+          }
+        }
+      }
+      if (collected.length > 0) {
+        e.preventDefault();
+        enqueueFiles(collected, 'paste');
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [voiceViewMode]);
+
+  const handleDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current += 1;
+    setIsDraggingOver(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setIsDraggingOver(false);
+    }
+  };
+
+  const handleDropFiles = (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCounterRef.current = 0;
+    setIsDraggingOver(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      enqueueFiles(files, 'drop');
     }
   };
 
@@ -1104,22 +1344,24 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       return;
     }
     const trimmed = draft.trim();
-    if (pastedImage) {
-      const img = pastedImage;
-      URL.revokeObjectURL(img.previewUrl);
-      setPastedImage(null);
+    if (pendingAttachments.length > 0) {
+      const queued = [...pendingAttachments];
+      clearPendingAttachments();
       setDraft('');
-      onPickFile(
-        {
-          filename: img.filename,
-          sizeBytes: img.sizeBytes,
-          sizeLabel: img.sizeLabel,
-          mimeType: img.file.type || 'image/png',
-          file: img.file,
-          caption: trimmed || undefined,
-        },
-        selectedMsgType,
-      );
+      queued.forEach((att, idx) => {
+        onPickFile(
+          {
+            filename: att.filename,
+            sizeBytes: att.sizeBytes,
+            sizeLabel: att.sizeLabel,
+            mimeType: att.mimeType || 'application/octet-stream',
+            file: att.file,
+            caption: idx === 0 ? trimmed || undefined : undefined,
+          },
+          selectedMsgType,
+        );
+      });
+      restoreComposerCaret();
       return;
     }
     // If user typed `/w <exact_name>` without clicking a candidate yet:
@@ -1157,6 +1399,35 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       setIsBurning(false);
     }, 500);
   };
+
+  // Full-Height Discord-Style Voice Room View (replaces the chat canvas until "Показать чат" is clicked)
+  if (voiceViewMode === 'room' && (activeVoiceRoomId || outgoingCall)) {
+    return (
+      <main className="chat-main voice-room-full">
+        <VoiceRoomStage
+          roomLabel={activeVoiceChannelName}
+          isGuildVoiceChannel={isGuildVoiceChannel}
+          outgoingCall={outgoingCall}
+          participants={voiceStageParticipants}
+          remoteMedia={remoteVoiceMedia}
+          localScreenStream={activeScreenStream?.stream ?? null}
+          micMuted={micMuted}
+          deafened={deafened}
+          screenSharing={Boolean(activeScreenStream)}
+          peerVolumes={peerVolumes}
+          invitableContacts={voiceInvitableContacts}
+          onShowChat={() => onSetVoiceViewMode('chat')}
+          onToggleMic={onToggleMic}
+          onToggleDeafen={onToggleDeafen}
+          onOpenScreenShare={onOpenStreamSettings}
+          onLeaveVoice={onLeaveVoice}
+          onCancelOutgoingCall={onCancelOutgoingCall}
+          onSetPeerVolume={onSetPeerVolume}
+          onInviteToCall={onInviteToCall}
+        />
+      </main>
+    );
+  }
 
   const isEmptySanctuary =
     (mode === 'guild' && !channel) ||
@@ -1279,14 +1550,38 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       dmChat.title !== 'Secret');
 
   return (
-    <main className="chat-main">
+    <main
+      className={`chat-main ${isDraggingOver ? 'dragging-files' : ''}`}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDropFiles}
+    >
+      {isDraggingOver && (
+        <div className="chat-drop-overlay" aria-hidden="true">
+          <div className="chat-drop-overlay-card">
+            <Upload size={26} color="var(--gold-hover)" />
+            <div className="chat-drop-overlay-title">
+              {locale === 'en' ? 'Drop files to attach' : 'Отпустите файлы, чтобы прикрепить'}
+            </div>
+            <div className="chat-drop-overlay-sub">
+              {locale === 'en'
+                ? 'Images and files will be encrypted end-to-end before sending'
+                : 'Картинки и файлы будут зашифрованы сквозным шифрованием перед отправкой'}
+            </div>
+          </div>
+        </div>
+      )}
+
       <input
         ref={fileInputRef}
         type="file"
+        multiple
         style={{ display: 'none' }}
         onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) {
+          const picked = Array.from(e.target.files ?? []);
+          if (picked.length === 1) {
+            const file = picked[0];
             onPickFile(
               {
                 filename: file.name,
@@ -1297,6 +1592,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               },
               selectedMsgType,
             );
+          } else if (picked.length > 1) {
+            enqueueFiles(picked, 'drop');
           }
           e.target.value = '';
         }}
@@ -1404,43 +1701,41 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </>
           )}
 
-          {(mode === 'dm' || mode === 'group') && (
-            <>
-              <button
-                type="button"
-                className={`icon-btn ${isInActiveCall ? 'active' : ''}`}
-                onClick={onToggleCall}
-                title={
-                  isInActiveCall
-                    ? locale === 'en'
-                      ? 'End call'
-                      : 'Завершить звонок'
-                    : locale === 'en'
-                      ? 'Start voice call'
-                      : 'Позвонить'
-                }
-                style={
-                  isInActiveCall
-                    ? { color: 'var(--status-online)', borderColor: 'rgba(63, 175, 108, 0.45)' }
-                    : undefined
-                }
-              >
-                {isInActiveCall ? <PhoneOff size={14.5} /> : <Phone size={14.5} />}
-              </button>
+          {(activeVoiceRoomId || outgoingCall) && (
+            <button
+              type="button"
+              className="voice-return-room-pill"
+              onClick={() => onSetVoiceViewMode('room')}
+              title={locale === 'en' ? 'Return to voice room' : 'Вернуться в голосовую комнату'}
+            >
+              <span className="voice-live-dot" />
+              <Volume2 size={13} />
+              <span>{locale === 'en' ? 'Room' : 'В комнату'}</span>
+            </button>
+          )}
 
-              <button
-                type="button"
-                className={`icon-btn ${activeScreenStream ? 'active' : ''}`}
-                onClick={onOpenStreamSettings}
-                title={
-                  activeScreenStream
-                    ? t('streamSettingsBtn')
-                    : t('screenShareStart')
-                }
-              >
-                <MonitorUp size={14.5} />
-              </button>
-            </>
+          {(mode === 'dm' || mode === 'group') && (
+            <button
+              type="button"
+              className={`icon-btn ${isInActiveCall || outgoingCall ? 'active' : ''}`}
+              onClick={onToggleCall}
+              title={
+                isInActiveCall || outgoingCall
+                  ? locale === 'en'
+                    ? 'End call'
+                    : 'Завершить звонок'
+                  : locale === 'en'
+                    ? 'Start voice call'
+                    : 'Позвонить'
+              }
+              style={
+                isInActiveCall || outgoingCall
+                  ? { color: 'var(--status-online)', borderColor: 'rgba(63, 175, 108, 0.45)' }
+                  : undefined
+              }
+            >
+              {isInActiveCall || outgoingCall ? <PhoneOff size={14.5} /> : <Phone size={14.5} />}
+            </button>
           )}
 
           <button
@@ -1541,26 +1836,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           )}
         </div>
       </header>
-
-      {activeVoiceRoomId && (
-        <VoiceRoomStage
-          roomLabel={activeVoiceChannelName}
-          participants={voiceStageParticipants}
-          remoteMedia={remoteVoiceMedia}
-          localScreenStream={activeScreenStream?.stream ?? null}
-          micMuted={micMuted}
-          deafened={deafened}
-          screenSharing={Boolean(activeScreenStream)}
-          peerVolumes={peerVolumes}
-          invitableContacts={voiceInvitableContacts}
-          onToggleMic={onToggleMic}
-          onToggleDeafen={onToggleDeafen}
-          onOpenScreenShare={onOpenStreamSettings}
-          onLeaveVoice={onLeaveVoice}
-          onSetPeerVolume={onSetPeerVolume}
-          onInviteToCall={onInviteToCall}
-        />
-      )}
 
       {activeScreenStream && (
         <ScreenStreamStage
@@ -2123,33 +2398,61 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 </div>
               )}
 
-              {pastedImage && (
-                <div className="paste-preview-strip">
-                  <img
-                    src={pastedImage.previewUrl}
-                    alt={pastedImage.filename}
-                    className="paste-preview-thumb"
-                  />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, color: 'var(--text-strong)', fontWeight: 500 }}>
-                      {pastedImage.filename}
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {pastedImage.sizeLabel} ·{' '}
-                      {locale === 'en' ? 'Ready to send (add caption or press Enter)' : 'Готово к отправке (Enter)'}
-                    </div>
+              {pendingAttachments.length > 0 && (
+                <div className="paste-preview-strip multi">
+                  <div className="paste-preview-items">
+                    {pendingAttachments.map((att) => (
+                      <div key={att.id} className="paste-preview-card">
+                        {att.isImage && att.previewUrl ? (
+                          <img
+                            src={att.previewUrl}
+                            alt={att.filename}
+                            className="paste-preview-thumb"
+                          />
+                        ) : (
+                          <div className="paste-preview-file-icon">
+                            <FileArchive size={16} color="var(--gold-hover)" />
+                          </div>
+                        )}
+                        <div className="paste-preview-meta">
+                          <div className="paste-preview-name" title={att.filename}>
+                            {att.filename}
+                          </div>
+                          <div className="paste-preview-size">{att.sizeLabel}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="paste-preview-remove"
+                          onClick={() => removePendingAttachment(att.id)}
+                          aria-label={locale === 'en' ? 'Remove attachment' : 'Убрать вложение'}
+                        >
+                          <X size={11.5} />
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    style={{ width: 24, height: 24 }}
-                    onClick={() => {
-                      URL.revokeObjectURL(pastedImage.previewUrl);
-                      setPastedImage(null);
-                    }}
-                  >
-                    <X size={13} />
-                  </button>
+                  <div className="paste-preview-footer">
+                    <span>
+                      {pendingAttachments.length}{' '}
+                      {locale === 'en'
+                        ? pendingAttachments.length === 1
+                          ? 'attachment · paste more (⌘V) or press Enter'
+                          : 'attachments · paste more (⌘V) or press Enter'
+                        : pendingAttachments.length === 1
+                          ? 'вложение · можно вставить ещё (⌘V) или Enter'
+                          : 'вложений · можно вставить ещё (⌘V) или Enter'}
+                    </span>
+                    <button
+                      type="button"
+                      className="lock-link-btn"
+                      onClick={() => {
+                        clearPendingAttachments();
+                        restoreComposerCaret();
+                      }}
+                    >
+                      {locale === 'en' ? 'Clear all' : 'Очистить'}
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2321,6 +2624,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     </div>
 
                     <input
+                      ref={composerInputRef}
                       className="composer-input"
                       value={draft}
                       onChange={(e) => setDraft(e.target.value)}
@@ -2394,7 +2698,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     <button
                       type="submit"
                       className="send-circle-btn"
-                      disabled={!draft.trim() && !pastedImage}
+                      disabled={!draft.trim() && pendingAttachments.length === 0}
                       title={t('sendTitle')}
                     >
                       <ArrowUp size={16} strokeWidth={1.85} />

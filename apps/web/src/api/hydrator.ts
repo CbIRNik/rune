@@ -116,6 +116,27 @@ export function isLoopbackEndpoint(ep: NodeEndpointWire): boolean {
   );
 }
 
+export function isPrivateNetworkEndpoint(ep: NodeEndpointWire): boolean {
+  const host = formatNodeHost(ep).split(':')[0].toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.ts.net') ||
+    host.startsWith('127.') ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.')
+  ) {
+    return true;
+  }
+  const octets = host.split('.').map((p) => Number(p));
+  if (octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    // 100.64.0.0/10 (Tailscale CGNAT) or 172.16.0.0/12 (RFC1918)
+    if (octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127) return true;
+    if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true;
+  }
+  return false;
+}
+
 export function nodeEndpointToDescriptor(
   ep: NodeEndpointWire,
   idx: number,
@@ -124,11 +145,12 @@ export function nodeEndpointToDescriptor(
 ): NodeDescriptor {
   const host = formatNodeHost(ep);
   const isLocal = isLoopbackEndpoint(ep);
+  const looksPrivate = isLocal || isPrivateNetworkEndpoint(ep);
   return {
     id: ep.node_id,
     name: host,
     address: ep.api_url || host,
-    mode: isLocal ? 'private' : 'public',
+    mode: looksPrivate ? 'private' : 'public',
     isHome,
     isEmbedded: false,
     pingMs: isLocal ? 1 : 28 + idx * 7,
