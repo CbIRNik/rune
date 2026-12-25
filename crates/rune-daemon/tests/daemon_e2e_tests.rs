@@ -1204,8 +1204,9 @@ async fn v11_groups_ttl_search_forward_receipts_blocking_profiles_knocks_explore
     assert!(!receipts.is_empty() || !receipts_alt.is_empty());
 
     // Bob sends Read receipt (enabled by default), then disables `send_read_receipts`!
-    let scope_from_alice = format!("dm:{}", alice_acc.rune_id.0);
-    bob.mark_message_read(scope_from_alice.clone(), Some(alice_acc.rune_id), common_msg_id)
+    let scope_from_bob = format!("dm:{}", alice_acc.rune_id.0);
+    let alice_local_scope = format!("dm:{}", bob_acc.rune_id.0);
+    bob.mark_message_read(scope_from_bob, Some(alice_acc.rune_id), common_msg_id)
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1213,7 +1214,7 @@ async fn v11_groups_ttl_search_forward_receipts_blocking_profiles_knocks_explore
     let read_rec = alice
         .profiles()
         .storage()
-        .list_receipts_for_message(alice_pid, &scope_from_alice, &common_msg_id)
+        .list_receipts_for_message(alice_pid, &alice_local_scope, &common_msg_id)
         .await
         .unwrap();
     assert!(read_rec.iter().any(|r| r.status == ReceiptStatus::Read));

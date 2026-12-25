@@ -248,9 +248,16 @@ impl ReleaseManifest {
         Ok((candidate, key_id))
     }
 
-    /// Picks the best artifact matching the current OS & CPU architecture.
+    /// Picks the best desktop/GUI artifact matching the current OS & CPU architecture.
     pub fn select_artifact_for_current_platform(&self) -> Result<(String, &ReleaseArtifact), UpdaterError> {
         select_artifact_for_keys(&self.artifacts, current_platform_artifact_keys())
+    }
+
+    /// Picks the best headless `rune-node` artifact matching the current server OS & CPU architecture.
+    pub fn select_node_artifact_for_current_platform(
+        &self,
+    ) -> Result<(String, &ReleaseArtifact), UpdaterError> {
+        select_artifact_for_keys(&self.artifacts, current_node_platform_artifact_keys())
     }
 
     /// Looks up any artifact inside this manifest by its 64-hex BLAKE3 digest.
@@ -304,6 +311,24 @@ pub fn current_platform_artifact_keys() -> &'static [&'static str] {
     )))]
     {
         &["universal-tar"]
+    }
+}
+
+pub fn current_node_platform_artifact_keys() -> &'static [&'static str] {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        &["rune-node-linux-x86_64"]
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        &["rune-node-linux-aarch64"]
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        &["rune-node-linux-x86_64", "rune-node-linux-aarch64"]
     }
 }
 
@@ -531,6 +556,12 @@ pub fn build_and_sign_manifest_for_dir(
 pub fn infer_artifact_key(filename: &str) -> Option<&'static str> {
     let lower = filename.to_ascii_lowercase();
     if lower.starts_with("rune-node-") {
+        if lower.ends_with("-linux-x86_64.tar.gz") {
+            return Some("rune-node-linux-x86_64");
+        }
+        if lower.ends_with("-linux-aarch64.tar.gz") || lower.ends_with("-linux-arm64.tar.gz") {
+            return Some("rune-node-linux-aarch64");
+        }
         return None;
     }
     if lower.ends_with("-macos-universal.dmg") {

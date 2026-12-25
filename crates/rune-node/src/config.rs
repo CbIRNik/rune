@@ -131,6 +131,14 @@ pub struct NodeSection {
     pub mirror_to: Vec<String>,
     /// Whether this node seeds signed Rune client releases via `iroh-blobs`.
     pub mirror_releases: bool,
+    /// Enable automatic background update checks (and self-swap when binary is writable).
+    pub auto_update: bool,
+    /// Interval in seconds between automatic update checks (default: 21600 = 6 hours, min: 300).
+    pub auto_update_interval_secs: u64,
+    /// Optional custom HTTPS URL for `latest.json` (defaults to official GitHub Releases).
+    pub update_manifest_url: Option<String>,
+    /// Optional peer `rune-node` URLs or `rune://node/...` links used as P2P update mirrors.
+    pub update_peer_nodes: Vec<String>,
 }
 
 impl Default for NodeSection {
@@ -144,6 +152,10 @@ impl Default for NodeSection {
             owners: Vec::new(),
             mirror_to: Vec::new(),
             mirror_releases: false,
+            auto_update: false,
+            auto_update_interval_secs: 21600,
+            update_manifest_url: None,
+            update_peer_nodes: Vec::new(),
         }
     }
 }
@@ -207,7 +219,7 @@ impl Default for StorageSection {
             max_vault_size_kb: 256,
             public_vault_ttl_days: 90,
             max_guilds: 50,
-            max_inline_event_kb: 32,
+            max_inline_event_kb: 512,
             max_stored_blob_bytes: ByteSize(25 * 1024 * 1024), // 25MB
             max_guild_messages_mb: 50,
             max_guild_blobs_mb: 500,
@@ -268,9 +280,9 @@ impl NodeConfig {
                 "storage.max_stored_blob_bytes cannot exceed limits.max_disk_bytes".into(),
             ));
         }
-        if self.storage.max_inline_event_kb == 0 || self.storage.max_inline_event_kb > 1024 {
+        if self.storage.max_inline_event_kb == 0 || self.storage.max_inline_event_kb > 2048 {
             return Err(NodeError::Config(
-                "storage.max_inline_event_kb must be within 1..=1024".into(),
+                "storage.max_inline_event_kb must be within 1..=2048".into(),
             ));
         }
         if self.storage.max_vault_size_kb == 0 || self.storage.max_vault_size_kb > 4096 {
@@ -331,11 +343,43 @@ impl NodeConfig {
     }
 
     pub fn to_endpoint(&self, node_id: NodeId) -> NodeEndpoint {
+        let advertised_quic = advertise_quic_addr(
+            &self.node.listen_quic,
+            self.node.public_api_url.as_deref(),
+        );
         NodeEndpoint {
             node_id,
             relay_url: self.node.public_relay_url.clone(),
             api_url: self.node.public_api_url.clone(),
-            direct_addrs: vec![self.node.listen_quic.clone()],
+            direct_addrs: vec![advertised_quic],
         }
     }
+}
+
+/// Replaces wildcard bind hosts (`0.0.0.0:<port>` / `[::]:<port>`) with the public host
+/// parsed from `public_api_url` so exported `rune://node/...` links carry a reachable QUIC address.
+fn advertise_quic_addr(listen_quic: &str, public_api_url: Option<&str>) -> String {
+    let port = listen_quic
+        .strip_prefix("0.0.0.0:")
+        .or_else(|| listen_quic.strip_prefix("[::]:"));
+    if let (Some(port_str), Some(api)) = (port, public_api_url) {
+        let stripped = api
+            .trim()
+            .strip_prefix("https://")
+            .or_else(|| api.trim().strip_prefix("http://"))
+            .unwrap_or(api.trim());
+        let authority = stripped.split('/').next().unwrap_or("");
+        let host = if authority.starts_with('[') {
+            authority
+                .find(']')
+                .map(|i| &authority[..=i])
+                .unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if !host.is_empty() && host != "0.0.0.0" {
+            return format!("{host}:{port_str}");
+        }
+    }
+    listen_quic.to_string()
 }

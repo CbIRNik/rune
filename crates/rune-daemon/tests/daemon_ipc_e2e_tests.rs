@@ -1518,3 +1518,450 @@ async fn hybrid_auto_update_node_mirror_fallback_and_direct_p2p_peer_seeding() {
     bob_ipc.handle.abort();
     node_task.abort();
 }
+
+#[tokio::test]
+async fn v013_ephemeral_relay_privacy_tiers_read_receipts_node_url_blobs_and_delete_chat() {
+    use base64::Engine as _;
+    use rune_daemon::ipc::DEFAULT_DM_CHANNEL_ID;
+    use rune_proto::ReceiptStatus;
+
+    let node_dir = TempDir::new().unwrap();
+    let (node_ep, node_task) = spawn_node(&node_dir).await;
+    let node_url = node_ep.api_url.clone().unwrap();
+
+    let daemons_dir = TempDir::new().unwrap();
+    let alice_ipc = spawn_ipc_daemon(&daemons_dir, "alice-v013").await;
+    let bob_ipc = spawn_ipc_daemon(&daemons_dir, "bob-v013").await;
+
+    let mut alice_ws =
+        connect_ws(alice_ipc.addr, &alice_ipc.token, Some("http://localhost:5173")).await;
+    let mut bob_ws =
+        connect_ws(bob_ipc.addr, &bob_ipc.token, Some("http://127.0.0.1:5173")).await;
+
+    for (ws, name) in [(&mut alice_ws, "alice-v013"), (&mut bob_ws, "bob-v013")] {
+        send_cmd(
+            ws,
+            &ClientCommand::Handshake {
+                client_name: name.into(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| {
+            matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+        })
+        .await;
+    }
+
+    // 1. Create Alice & Bob accounts
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Alice".into(),
+            local_password: "alice-pass".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let alice_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Bob".into(),
+            local_password: "bob-pass".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let bob_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    // 2. Connect node using plain URL (`http://127.0.0.1:<port>`) without needing `rune://node/...`!
+    for ws in [&mut alice_ws, &mut bob_ws] {
+        send_cmd(
+            ws,
+            &ClientCommand::ConnectNodeUrl {
+                address: node_url.clone(),
+            },
+        )
+        .await;
+        let (nid, reachable) = recv_until(ws, |ev| match ev {
+            DaemonEvent::NodeInfo {
+                node_id,
+                reachable,
+                error,
+                ..
+            } => {
+                assert!(error.is_none());
+                Some((node_id, reachable))
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(nid, node_ep.node_id);
+        assert!(reachable);
+    }
+
+    // 3. Exchange contact runes WITHOUT manually calling `RegisterPeerAddr`!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::GenerateContactRune {
+            routing_hints: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let alice_rune = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ContactRuneGenerated { link } => Some(link),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::GenerateContactRune {
+            routing_hints: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let bob_rune = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ContactRuneGenerated { link } => Some(link),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(&mut alice_ws, &ClientCommand::ImportRuneLink { link: bob_rune }).await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(&mut bob_ws, &ClientCommand::ImportRuneLink { link: alice_rune }).await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    // 4. SuperSecret MUST fail with `peer_offline` before Bob polls the RAM-only ephemeral relay!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateDmChat {
+            peer: bob_id,
+            chat_level: PrivacyLevel::SuperSecret,
+            title: Some("Burn".into()),
+            primary_node: None,
+        },
+    )
+    .await;
+    let ss_chat_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::DmChatCreated { chat_id, .. } => Some(chat_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: Some(ss_chat_id),
+            privacy_level: PrivacyLevel::SuperSecret,
+            body: "should fail while offline".into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
+        },
+    )
+    .await;
+    let err_code = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::Error { code, .. } => Some(code),
+        _ => None,
+    })
+    .await;
+    assert_eq!(err_code, "peer_offline");
+
+    // 5. Bob polls the RAM-only ephemeral relay -> Bob is now live online!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PollEphemeralRelay {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    // Now Alice sends a SuperSecret message -> succeeds over RAM-only relay!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: Some(ss_chat_id),
+            privacy_level: PrivacyLevel::SuperSecret,
+            body: "ephemeral via RAM relay".into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::MessageReceived { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PollEphemeralRelay {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let bob_ss_body = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::MessageReceived {
+            privacy_level: PrivacyLevel::SuperSecret,
+            body,
+            ..
+        } => Some(body),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_ss_body, "ephemeral via RAM relay");
+
+    // 6. Shadow chat + TTL (`expires_at`) + strict Read Receipt (`MarkRead` -> `ReceiptUpdated`)!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateDmChat {
+            peer: bob_id,
+            chat_level: PrivacyLevel::Shadow,
+            title: Some("Shadow Room".into()),
+            primary_node: None,
+        },
+    )
+    .await;
+    let shadow_chat_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::DmChatCreated { chat_id, .. } => Some(chat_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: Some(shadow_chat_id),
+            privacy_level: PrivacyLevel::Shadow,
+            body: "shadow ttl secret".into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: Some(60),
+        },
+    )
+    .await;
+    let (shadow_msg_id, alice_exp) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageReceived {
+            msg_id,
+            expires_at,
+            ..
+        } => Some((msg_id, expires_at)),
+        _ => None,
+    })
+    .await;
+    assert!(alice_exp.is_some(), "TTL message must return expires_at");
+
+    // Bob polls ephemeral relay and receives the Shadow TTL message
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PollEphemeralRelay {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let (bob_shadow_id, bob_exp) = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::MessageReceived {
+            msg_id,
+            privacy_level: PrivacyLevel::Shadow,
+            expires_at,
+            ..
+        } => Some((msg_id, expires_at)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob_shadow_id, shadow_msg_id);
+    assert!(bob_exp.is_some());
+
+    // Alice polls both ephemeral relay & direct P2P inbox (auto-punched via PeerEndpointAnnounce!)
+    // -> receives Delivered receipt (NOT Read yet!).
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::PollEphemeralRelay {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    send_cmd(&mut alice_ws, &ClientCommand::DrainP2pInbox).await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(
+            ev,
+            DaemonEvent::ReceiptUpdated {
+                msg_id,
+                status: ReceiptStatus::Delivered,
+                ..
+            } if msg_id == shadow_msg_id
+        )
+        .then_some(())
+    })
+    .await;
+
+    // Bob explicitly opens chat -> sends `MarkRead` -> Alice receives `ReceiptStatus::Read` with remapped scope!
+    let bob_scope = format!("dm:{}:{}", alice_id.0, shadow_chat_id.0);
+    let alice_scope = format!("dm:{}:{}", bob_id.0, shadow_chat_id.0);
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::MarkRead {
+            scope_id: bob_scope,
+            peer: Some(alice_id),
+            msg_id: shadow_msg_id,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::PollEphemeralRelay {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    send_cmd(&mut alice_ws, &ClientCommand::DrainP2pInbox).await;
+    let read_scope = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ReceiptUpdated {
+            scope_id,
+            msg_id,
+            status: ReceiptStatus::Read,
+            ..
+        } if msg_id == shadow_msg_id => Some(scope_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(read_scope, alice_scope);
+
+    // Verify `ListMessages` hydrates both `expires_at` and `receipt_status: Some(Read)`!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ListMessages {
+            scope_id: alice_scope.clone(),
+            channel_id: DEFAULT_DM_CHANNEL_ID,
+            include_secret: false,
+        },
+    )
+    .await;
+    let hist = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageHistory { messages, .. } => Some(messages),
+        _ => None,
+    })
+    .await;
+    assert_eq!(hist.len(), 1);
+    assert!(hist[0].expires_at.is_some());
+    assert_eq!(hist[0].receipt_status, Some(ReceiptStatus::Read));
+
+    // 7. Encrypted file blob upload & download end-to-end!
+    let file_bytes = b"Encrypted PDF / PNG payload for Rune v0.1.3!";
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::UploadFileBlob {
+            node: Some(node_ep.clone()),
+            guild_id: None,
+            filename: "secret-doc.pdf".into(),
+            mime_type: "application/pdf".into(),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(file_bytes),
+            p2p_only: false,
+        },
+    )
+    .await;
+    let blob_ref_json = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::FileBlobUploaded { blob_ref_json, .. } => Some(blob_ref_json),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::DownloadFileBlob {
+            blob_ref_json,
+            peer_owner: Some(alice_id),
+        },
+    )
+    .await;
+    let dl_b64 = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::FileBlobDownloaded {
+            filename,
+            data_b64,
+            ..
+        } => {
+            assert_eq!(filename.as_deref(), Some("secret-doc.pdf"));
+            Some(data_b64)
+        }
+        _ => None,
+    })
+    .await;
+    let decrypted = base64::engine::general_purpose::STANDARD
+        .decode(dl_b64)
+        .unwrap();
+    assert_eq!(decrypted.as_slice(), file_bytes);
+
+    // 8. DeleteDmChat wipes local messages and removes the chat from WorkspaceSnapshot!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::DeleteDmChat {
+            peer: bob_id,
+            chat_id: Some(shadow_chat_id),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::DmChatDeleted { chat_id: Some(c), .. } if c == shadow_chat_id)
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ListMessages {
+            scope_id: alice_scope,
+            channel_id: DEFAULT_DM_CHANNEL_ID,
+            include_secret: false,
+        },
+    )
+    .await;
+    let hist_after_del = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageHistory { messages, .. } => Some(messages),
+        _ => None,
+    })
+    .await;
+    assert!(hist_after_del.is_empty());
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    node_task.abort();
+}

@@ -886,3 +886,155 @@ async fn v11_ttl_profiles_knocks_and_explore_http_endpoints() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn node_hybrid_self_update_via_peer_mirror_snapshot_and_atomic_swap() {
+    use rune_node::updater::{NodeUpdateOptions, NodeUpdateOutcome, run_node_update};
+    use rune_updater::manifest::{
+        DEFAULT_CHUNK_SIZE, ReleaseManifest, TrustedReleaseKey, compute_artifact_metadata,
+        current_node_platform_artifact_keys, parse_signing_key_hex,
+    };
+
+    let work = TempDir::new().unwrap();
+    let sk_hex = "99".repeat(32);
+    let sk = parse_signing_key_hex(&sk_hex).unwrap();
+    let vk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let trusted_key = TrustedReleaseKey::from_hex("node-upd-key", &vk_hex).unwrap();
+
+    // 1. Build a real .tar.gz containing a fake new `rune-node` binary (padded >300 KiB for multi-chunk BLAKE3!)
+    let pkg_src = work.path().join("pkg-src");
+    std::fs::create_dir_all(&pkg_src).unwrap();
+    let mut new_bin_bytes = b"#!/bin/sh\necho rune-node 9.9.9\n# ".to_vec();
+    new_bin_bytes.extend((0usize..(320 * 1024)).map(|i| b'a' + (i % 26) as u8));
+    std::fs::write(pkg_src.join("rune-node"), &new_bin_bytes).unwrap();
+
+    let tarball_path = work.path().join("rune-node-9.9.9-linux-x86_64.tar.gz");
+    let tar_status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&tarball_path)
+        .arg("-C")
+        .arg(&pkg_src)
+        .arg("rune-node")
+        .status()
+        .unwrap();
+    assert!(tar_status.success());
+    let tarball_bytes = std::fs::read(&tarball_path).unwrap();
+
+    let node_key = current_node_platform_artifact_keys()[0].to_string();
+    let art_meta = compute_artifact_metadata(
+        &tarball_path,
+        "http://127.0.0.1:1/unreachable-github/rune-node-9.9.9-linux-x86_64.tar.gz".into(),
+        DEFAULT_CHUNK_SIZE,
+    )
+    .unwrap();
+    let mut artifacts = std::collections::BTreeMap::new();
+    artifacts.insert(node_key.clone(), art_meta.clone());
+    let mut manifest = ReleaseManifest {
+        version: "9.9.9".into(),
+        min_protocol_version: 1,
+        published_at: "2026-12-25T21:20:00Z".into(),
+        changelog: "Node hybrid self-update test".into(),
+        artifacts,
+        signing_key_id: None,
+        signature_ed25519: String::new(),
+    };
+    manifest
+        .sign(&sk, Some(trusted_key.key_id.clone()))
+        .unwrap();
+
+    // 2. Start a peer mirror `rune-node` with `mirror_releases = true` holding the signed release
+    let peer_dir = TempDir::new().unwrap();
+    let mut peer_cfg = NodeConfig::public_preset(peer_dir.path().to_path_buf(), None);
+    peer_cfg.node.mirror_releases = true;
+    let peer_kp = NodeKeyPair::load_or_generate(&peer_cfg.key_path()).unwrap();
+    let peer_storage = NodeStorage::open(&peer_cfg.db_path(), &peer_cfg.blobs_dir())
+        .await
+        .unwrap();
+    let peer_svc = NodeService::new(peer_cfg, peer_kp, peer_storage)
+        .with_trusted_release_keys(vec![trusted_key.clone()]);
+    peer_svc.put_release_manifest(manifest.clone()).unwrap();
+    peer_svc
+        .put_release_artifact(&art_meta.blake3, &tarball_bytes)
+        .unwrap();
+
+    let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let peer_handle = tokio::spawn(async move {
+        let _ = axum::serve(peer_listener, build_router(peer_svc)).await;
+    });
+    let peer_url = format!("http://{peer_addr}");
+
+    // 3. Prepare target node installation (SQLite DB + `node.toml` with `mirror_releases = true` + old binary)
+    let target_dir = TempDir::new().unwrap();
+    let cfg_path = target_dir.path().join("node.toml");
+    let mut target_cfg = NodeConfig::public_preset(target_dir.path().join("data"), None);
+    target_cfg.node.mirror_releases = true;
+    target_cfg.save_toml(&cfg_path).unwrap();
+    let _target_storage = NodeStorage::open(&target_cfg.db_path(), &target_cfg.blobs_dir())
+        .await
+        .unwrap();
+
+    let target_bin = target_dir.path().join("rune-node");
+    std::fs::write(&target_bin, b"old-binary-v0.1.2").unwrap();
+
+    // 4. First verify `--check-only` discovers v9.9.9 from the P2P mirror when GitHub URL fails!
+    let check_outcome = run_node_update(NodeUpdateOptions {
+        config_path: Some(cfg_path.clone()),
+        current_version: "0.1.2".into(),
+        manifest_url: "http://127.0.0.1:1/unreachable-github/latest.json".into(),
+        peer_mirror_urls: vec![peer_url.clone()],
+        trusted_keys: vec![trusted_key.clone()],
+        target_binary: target_bin.clone(),
+        check_only: true,
+        sync_mirror: true,
+        restart_service: None,
+        skip_exec_smoke_test: true,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        check_outcome,
+        NodeUpdateOutcome::UpdateAvailable {
+            ref latest_version,
+            ref source,
+            ..
+        } if latest_version == "9.9.9" && source == "node_mirror_p2p"
+    ));
+
+    // 5. Run full 1-command update -> falls back to P2P mirror, creates SQLite snapshot, atomically swaps binary, syncs mirror!
+    let updated = run_node_update(NodeUpdateOptions {
+        config_path: Some(cfg_path.clone()),
+        current_version: "0.1.2".into(),
+        manifest_url: "http://127.0.0.1:1/unreachable-github/latest.json".into(),
+        peer_mirror_urls: vec![peer_url.clone()],
+        trusted_keys: vec![trusted_key.clone()],
+        target_binary: target_bin.clone(),
+        check_only: false,
+        sync_mirror: true,
+        restart_service: None,
+        skip_exec_smoke_test: true,
+    })
+    .await
+    .unwrap();
+
+    match updated {
+        NodeUpdateOutcome::Updated {
+            previous_version,
+            new_version,
+            source,
+            db_backup_path,
+            mirror_synced,
+            ..
+        } => {
+            assert_eq!(previous_version, "0.1.2");
+            assert_eq!(new_version, "9.9.9");
+            assert_eq!(source, "node_mirror_p2p");
+            assert!(db_backup_path.unwrap().is_file());
+            assert_eq!(mirror_synced, 1);
+        }
+        other => panic!("expected Updated outcome, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&target_bin).unwrap(), new_bin_bytes);
+
+    peer_handle.abort();
+}

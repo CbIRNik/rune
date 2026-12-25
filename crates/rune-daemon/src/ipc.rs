@@ -40,8 +40,8 @@ use crate::{
     profile::ProfileUnlockResult,
 };
 
-const MAX_IPC_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
-const MAX_IPC_WS_FRAME_BYTES: usize = 256 * 1024; // 256 KiB
+const MAX_IPC_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (loopback authenticated file blob uploads)
+const MAX_IPC_WS_FRAME_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const MAX_CONCURRENT_IPC_WS: usize = 32;
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_PROTOCOL_NAME: &str = "rune-ipc.v1";
@@ -822,10 +822,15 @@ async fn dispatch_command_inner(
                 }])
             }
             RuneLink::Node(n) => {
-                eng.add_known_node(n.endpoint).await?;
-                Ok(vec![DaemonEvent::CommandOk {
-                    command: "import_node_rune".into(),
-                }])
+                let ep = n.endpoint;
+                eng.add_known_node(ep.clone()).await?;
+                let info_ev = probe_node_event(&eng, &ep).await;
+                Ok(vec![
+                    info_ev,
+                    DaemonEvent::CommandOk {
+                        command: "import_node_rune".into(),
+                    },
+                ])
             }
             RuneLink::Guild(g) => {
                 let cfg = eng
@@ -875,6 +880,22 @@ async fn dispatch_command_inner(
                     peer,
                     new_level,
                 }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::DeleteDmChat { peer, chat_id } => {
+            eng.delete_dm_chat(&peer, chat_id).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::DmChatDeleted { peer, chat_id }])
+            } else {
+                Ok(vec![])
+            }
+        }
+        ClientCommand::LeaveGuild { guild_id } => {
+            eng.leave_guild(&guild_id).await?;
+            if include_broadcast {
+                Ok(vec![DaemonEvent::GuildLeft { guild_id }])
             } else {
                 Ok(vec![])
             }
@@ -994,6 +1015,7 @@ async fn dispatch_command_inner(
                     .unwrap_or(PrivacyLevel::Common);
                 (s.identity.rune_id(), lvl)
             };
+            let now = unix_now();
             Ok(vec![DaemonEvent::MessageReceived {
                 scope_id: format!("group:{}", group_id.0),
                 channel_id: DEFAULT_DM_CHANNEL_ID,
@@ -1001,7 +1023,9 @@ async fn dispatch_command_inner(
                 sender,
                 privacy_level,
                 body,
-                created_at: unix_now(),
+                created_at: now,
+                expires_at: ttl_secs.map(|s| now.saturating_add(s as i64)),
+                receipt_status: None,
             }])
         }
         ClientCommand::RegisterPeerAddr {
@@ -1321,6 +1345,8 @@ async fn dispatch_command_inner(
                     privacy_level: dm.privacy_level,
                     body: dm.body,
                     created_at: dm.created_at,
+                    expires_at: dm.expires_at,
+                    receipt_status: None,
                 });
             }
             for w in welcomes {
@@ -1357,6 +1383,8 @@ async fn dispatch_command_inner(
                         privacy_level: m.privacy_level,
                         body: m.body,
                         created_at: m.created_at,
+                        expires_at: m.expires_at,
+                        receipt_status: None,
                     })
                     .collect())
             } else {
@@ -1426,6 +1454,7 @@ async fn dispatch_command_inner(
                 .ok_or(DaemonError::ProfileLocked)?
                 .identity
                 .rune_id();
+            let now = unix_now();
             Ok(vec![DaemonEvent::MessageReceived {
                 scope_id: format!("guild:{}", guild_id.0),
                 channel_id,
@@ -1433,7 +1462,9 @@ async fn dispatch_command_inner(
                 sender,
                 privacy_level: PrivacyLevel::Common,
                 body,
-                created_at: unix_now(),
+                created_at: now,
+                expires_at: ttl_secs.map(|s| now.saturating_add(s as i64)),
+                receipt_status: None,
             }])
         }
         ClientCommand::SendDirectMessage {
@@ -1467,6 +1498,7 @@ async fn dispatch_command_inner(
                 .ok_or(DaemonError::ProfileLocked)?
                 .identity
                 .rune_id();
+            let now = unix_now();
             Ok(vec![DaemonEvent::MessageReceived {
                 scope_id: DaemonEngine::dm_scope_id(&peer, chat_id),
                 channel_id: DEFAULT_DM_CHANNEL_ID,
@@ -1474,7 +1506,9 @@ async fn dispatch_command_inner(
                 sender,
                 privacy_level,
                 body,
-                created_at: unix_now(),
+                created_at: now,
+                expires_at: ttl_secs.map(|s| now.saturating_add(s as i64)),
+                receipt_status: None,
             }])
         }
         ClientCommand::EditMessage {
@@ -1597,6 +1631,15 @@ async fn dispatch_command_inner(
             channel_id,
             include_secret,
         } => {
+            let now = unix_now();
+            let _ = eng.purge_expired_local_messages(now).await;
+            let (pid, my_id) = {
+                let s = eng
+                    .profiles()
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                (s.profile_id, s.identity.rune_id())
+            };
             let mut msgs = eng
                 .profiles()
                 .read_decrypted_messages(&scope_id, &channel_id)
@@ -1609,20 +1652,46 @@ async fn dispatch_command_inner(
             {
                 msgs.extend(secret_msgs);
             }
+            let scope_receipts = eng
+                .profiles()
+                .storage()
+                .list_receipts_for_scope(pid, &scope_id)
+                .await
+                .unwrap_or_default();
+            let mut receipt_map: std::collections::HashMap<rune_proto::MessageId, rune_proto::ReceiptStatus> =
+                std::collections::HashMap::new();
+            for r in scope_receipts {
+                if r.by_pubkey == my_id {
+                    continue;
+                }
+                receipt_map
+                    .entry(r.msg_id)
+                    .and_modify(|cur| {
+                        if matches!(r.status, rune_proto::ReceiptStatus::Read) {
+                            *cur = rune_proto::ReceiptStatus::Read;
+                        }
+                    })
+                    .or_insert(r.status);
+            }
             msgs.sort_by_key(|m| m.created_at);
             let hydrated: Vec<HydratedMessage> = msgs
                 .into_iter()
-                .filter(|m| !m.is_deleted)
-                .map(|m| HydratedMessage {
-                    msg_id: m.msg_id,
-                    scope_id: m.scope_id,
-                    channel_id: m.channel_id,
-                    privacy_level: m.privacy_level,
-                    sender: m.sender_pubkey,
-                    body: m.body,
-                    created_at: m.created_at,
-                    edited_at: m.edited_at,
-                    is_deleted: m.is_deleted,
+                .filter(|m| !m.is_deleted && m.expires_at.is_none_or(|exp| exp > now))
+                .map(|m| {
+                    let receipt_status = receipt_map.get(&m.msg_id).copied();
+                    HydratedMessage {
+                        msg_id: m.msg_id,
+                        scope_id: m.scope_id,
+                        channel_id: m.channel_id,
+                        privacy_level: m.privacy_level,
+                        sender: m.sender_pubkey,
+                        body: m.body,
+                        created_at: m.created_at,
+                        edited_at: m.edited_at,
+                        is_deleted: m.is_deleted,
+                        expires_at: m.expires_at,
+                        receipt_status,
+                    }
                 })
                 .collect();
             Ok(vec![DaemonEvent::MessageHistory {
@@ -1660,53 +1729,100 @@ async fn dispatch_command_inner(
                 command: "remove_known_node".into(),
             }])
         }
-        ClientCommand::CheckNodeInfo { node } => {
-            match eng.check_node_info(&node).await {
-                Ok((info, ping_ms)) => {
-                    let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
-                        endpoint: node.clone(),
-                        is_public: info.storage_mode == "public",
-                        access_ticket: None,
+        ClientCommand::CheckNodeInfo { node } => Ok(vec![probe_node_event(&eng, &node).await]),
+        ClientCommand::ConnectNodeUrl { address } => {
+            let (ep, info, ping_ms) = eng.connect_node_address(&address).await?;
+            let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
+                endpoint: ep.clone(),
+                is_public: info.storage_mode == "public",
+                access_ticket: None,
+            })
+            .encode()
+            .unwrap_or_default();
+            Ok(vec![
+                DaemonEvent::NodeInfo {
+                    node_id: ep.node_id,
+                    reachable: true,
+                    ping_ms: Some(ping_ms),
+                    max_blob_bytes: info.max_stored_blob_bytes,
+                    allow_public_vaults: info.allow_public_vaults,
+                    accepting_new_guilds: info.accepting_new_guilds,
+                    relay_mode: info.relay_mode,
+                    storage_mode: info.storage_mode,
+                    current_guilds: info.current_guilds,
+                    max_guilds: info.max_guilds,
+                    rune_link,
+                    error: None,
+                },
+                DaemonEvent::CommandOk {
+                    command: "connect_node_url".into(),
+                },
+            ])
+        }
+        ClientCommand::PollEphemeralRelay { node } => {
+            let msgs = eng
+                .poll_ephemeral_relay(&node, DEFAULT_DM_CHANNEL_ID)
+                .await?;
+            if include_broadcast {
+                let mut out: Vec<DaemonEvent> = msgs
+                    .into_iter()
+                    .map(|m| DaemonEvent::MessageReceived {
+                        scope_id: m.scope_id,
+                        channel_id: m.channel_id,
+                        msg_id: m.msg_id,
+                        sender: m.sender_pubkey,
+                        privacy_level: m.privacy_level,
+                        body: m.body,
+                        created_at: m.created_at,
+                        expires_at: m.expires_at,
+                        receipt_status: None,
                     })
-                    .encode()
-                    .unwrap_or_default();
-                    Ok(vec![DaemonEvent::NodeInfo {
-                        node_id: node.node_id,
-                        reachable: true,
-                        ping_ms: Some(ping_ms),
-                        max_blob_bytes: info.max_stored_blob_bytes,
-                        allow_public_vaults: info.allow_public_vaults,
-                        accepting_new_guilds: info.accepting_new_guilds,
-                        relay_mode: info.relay_mode,
-                        storage_mode: info.storage_mode,
-                        current_guilds: info.current_guilds,
-                        max_guilds: info.max_guilds,
-                        rune_link,
-                    }])
-                }
-                Err(_) => {
-                    let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
-                        endpoint: node.clone(),
-                        is_public: true,
-                        access_ticket: None,
-                    })
-                    .encode()
-                    .unwrap_or_default();
-                    Ok(vec![DaemonEvent::NodeInfo {
-                        node_id: node.node_id,
-                        reachable: false,
-                        ping_ms: None,
-                        max_blob_bytes: 0,
-                        allow_public_vaults: false,
-                        accepting_new_guilds: false,
-                        relay_mode: String::new(),
-                        storage_mode: String::new(),
-                        current_guilds: 0,
-                        max_guilds: 0,
-                        rune_link,
-                    }])
-                }
+                    .collect();
+                out.push(DaemonEvent::CommandOk {
+                    command: "poll_ephemeral_relay".into(),
+                });
+                Ok(out)
+            } else {
+                Ok(vec![DaemonEvent::CommandOk {
+                    command: "poll_ephemeral_relay".into(),
+                }])
             }
+        }
+        ClientCommand::UploadFileBlob {
+            node,
+            guild_id,
+            filename,
+            mime_type,
+            data_b64,
+            p2p_only,
+        } => {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(data_b64.trim())
+                .map_err(|e| DaemonError::InvalidState(format!("invalid base64 file data: {e}")))?;
+            let (ext_ref, size_bytes) = eng
+                .upload_file_blob(node, guild_id, filename, mime_type, &raw, p2p_only)
+                .await?;
+            let blob_ref_json = serde_json::to_string(&ext_ref)
+                .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+            Ok(vec![DaemonEvent::FileBlobUploaded {
+                blob_ref_json,
+                size_bytes,
+            }])
+        }
+        ClientCommand::DownloadFileBlob {
+            blob_ref_json,
+            peer_owner,
+        } => {
+            let ext_ref: rune_proto::ExternalBlobRef = serde_json::from_str(&blob_ref_json)
+                .map_err(|e| DaemonError::InvalidState(format!("invalid ExternalBlobRef: {e}")))?;
+            let bytes = eng
+                .fetch_and_decrypt_blob(&ext_ref, peer_owner.as_ref())
+                .await?;
+            Ok(vec![DaemonEvent::FileBlobDownloaded {
+                filename: ext_ref.filename,
+                mime_type: ext_ref.mime_type,
+                data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            }])
         }
         ClientCommand::UpdateVaultConfig { config } => {
             let now = unix_now();
@@ -1772,6 +1888,60 @@ async fn dispatch_command_inner(
         ClientCommand::ApplyUpdate => {
             let ev = eng.apply_update().await?;
             Ok(vec![ev])
+        }
+    }
+}
+
+async fn probe_node_event(
+    eng: &DaemonEngine,
+    node: &rune_proto::NodeEndpoint,
+) -> DaemonEvent {
+    match eng.check_node_info(node).await {
+        Ok((info, ping_ms)) => {
+            let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
+                endpoint: node.clone(),
+                is_public: info.storage_mode == "public",
+                access_ticket: None,
+            })
+            .encode()
+            .unwrap_or_default();
+            DaemonEvent::NodeInfo {
+                node_id: node.node_id,
+                reachable: true,
+                ping_ms: Some(ping_ms),
+                max_blob_bytes: info.max_stored_blob_bytes,
+                allow_public_vaults: info.allow_public_vaults,
+                accepting_new_guilds: info.accepting_new_guilds,
+                relay_mode: info.relay_mode,
+                storage_mode: info.storage_mode,
+                current_guilds: info.current_guilds,
+                max_guilds: info.max_guilds,
+                rune_link,
+                error: None,
+            }
+        }
+        Err(err) => {
+            let rune_link = RuneLink::Node(rune_proto::NodeRuneLink {
+                endpoint: node.clone(),
+                is_public: true,
+                access_ticket: None,
+            })
+            .encode()
+            .unwrap_or_default();
+            DaemonEvent::NodeInfo {
+                node_id: node.node_id,
+                reachable: false,
+                ping_ms: None,
+                max_blob_bytes: 0,
+                allow_public_vaults: false,
+                accepting_new_guilds: false,
+                relay_mode: String::new(),
+                storage_mode: String::new(),
+                current_guilds: 0,
+                max_guilds: 0,
+                rune_link,
+                error: Some(err.to_string()),
+            }
         }
     }
 }

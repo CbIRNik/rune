@@ -113,6 +113,9 @@ pub fn build_router(service: NodeService) -> Router {
             "/v1/mailboxes/{recipient}",
             post(push_mailbox).get(fetch_mailbox).delete(purge_mailbox),
         )
+        // Strictly RAM-only Ephemeral Relay (NAT traversal for Shadow/Secret/SuperSecret)
+        .route("/v1/relay/{recipient}", post(push_ephemeral_relay))
+        .route("/v1/relay/{recipient}/poll", get(poll_ephemeral_relay))
         // Blind Profile Vaults
         .route("/v1/vaults", put(put_vault))
         .route("/v1/vaults/{owner}", get(get_vault).delete(delete_vault))
@@ -832,6 +835,57 @@ async fn purge_mailbox(
     let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
     match service.purge_mailbox(&requester, &recipient).await {
         Ok(deleted) => Ok(Json(serde_json::json!({ "deleted": deleted }))),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct PushEphemeralRelayBody {
+    payload: Vec<u8>,
+    #[serde(default)]
+    require_online: bool,
+}
+
+async fn push_ephemeral_relay(
+    State(service): State<NodeService>,
+    AxumPath(recipient_hex): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let recipient = parse_rune_id(&recipient_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/relay/{recipient_hex}");
+    let sender = extract_required_auth(&headers, "POST", &path, &body, now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    let parsed: PushEphemeralRelayBody = serde_json::from_slice(&body)
+        .map_err(|e| NodeError::BadRequest(format!("invalid relay JSON: {e}")))?;
+    match service
+        .push_ephemeral_relay(
+            &sender,
+            &recipient,
+            parsed.payload,
+            parsed.require_online,
+            ticket.as_ref(),
+            now,
+        )
+        .await
+    {
+        Ok(()) => Ok(StatusCode::ACCEPTED),
+        Err(e) => Err(map_service_err(&service, Some(&sender), e).await),
+    }
+}
+
+async fn poll_ephemeral_relay(
+    State(service): State<NodeService>,
+    AxumPath(recipient_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let recipient = parse_rune_id(&recipient_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/relay/{recipient_hex}/poll");
+    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    match service.poll_ephemeral_relay(&requester, &recipient, now).await {
+        Ok(packets) => Ok(Json(packets)),
         Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
     }
 }

@@ -10,8 +10,10 @@ import {
   LocalProfile,
   NodeDescriptor,
   PairedDevice,
+  ReceiptStatus,
   VaultSyncMode,
 } from '../types/rune';
+import { decodeRichMessage } from '../utils/richMessage';
 import {
   fromWirePrivacy,
   GroupConfigWire,
@@ -118,25 +120,19 @@ export function nodeEndpointToDescriptor(
   idx: number,
   isHome: boolean,
   vaultNodes: NodeEndpointWire[],
-  embeddedNodeId?: string,
 ): NodeDescriptor {
   const host = formatNodeHost(ep);
   const isLocal = isLoopbackEndpoint(ep);
-  const isEmbedded = Boolean(embeddedNodeId && ep.node_id === embeddedNodeId);
   return {
     id: ep.node_id,
-    name: isEmbedded
-      ? 'Local Rune Node'
-      : isLocal
-        ? 'Localhost Node'
-        : host,
+    name: host,
     address: ep.api_url || host,
     mode: isLocal ? 'private' : 'public',
     isHome,
-    isEmbedded,
+    isEmbedded: false,
     pingMs: isLocal ? 1 : 28 + idx * 7,
-    uptime: isLocal ? '100%' : '—',
-    maxBlobMb: isLocal ? 100 : 50,
+    uptime: '—',
+    maxBlobMb: 25,
     vaultStored: vaultNodes.some((n) => n.node_id === ep.node_id),
     nodeEndpoint: ep,
   };
@@ -170,7 +166,6 @@ export interface HydratedWorkspaceState {
 
 export function hydrateWorkspaceSnapshot(
   snap: WorkspaceSnapshotWire,
-  embeddedNode?: NodeEndpointWire,
   locale: 'ru' | 'en' = 'ru',
 ): HydratedWorkspaceState {
   const userProfileMap = new Map(snap.user_profiles.map((c) => [c.rune_id, c]));
@@ -201,30 +196,29 @@ export function hydrateWorkspaceSnapshot(
   };
 
   // Build known nodes list in persisted priority order (index 0 = Primary node for guilds, DMs, groups).
-  // External/private nodes in `known_nodes` ALWAYS keep priority ahead of the embedded loopback node!
+  // Loopback (127.0.0.1 / localhost) endpoints are excluded since gray loopback nodes cannot route friend traffic.
   const nodeMap = new Map<string, NodeEndpointWire>();
   for (const ep of snap.social_graph.known_nodes ?? []) {
-    nodeMap.set(ep.node_id, ep);
+    if (!isLoopbackEndpoint(ep)) {
+      nodeMap.set(ep.node_id, ep);
+    }
   }
   for (const g of snap.guilds) {
-    if (!nodeMap.has(g.primary_node.node_id)) {
+    if (!isLoopbackEndpoint(g.primary_node) && !nodeMap.has(g.primary_node.node_id)) {
       nodeMap.set(g.primary_node.node_id, g.primary_node);
     }
     for (const b of g.backup_nodes) {
-      if (!nodeMap.has(b.node_id)) nodeMap.set(b.node_id, b);
+      if (!isLoopbackEndpoint(b) && !nodeMap.has(b.node_id)) nodeMap.set(b.node_id, b);
     }
   }
   const vaultManual = snap.social_graph.vault_config?.manual_nodes ?? [];
   for (const vn of vaultManual) {
-    if (!nodeMap.has(vn.node_id)) nodeMap.set(vn.node_id, vn);
-  }
-  if (embeddedNode && !nodeMap.has(embeddedNode.node_id)) {
-    nodeMap.set(embeddedNode.node_id, embeddedNode);
+    if (!isLoopbackEndpoint(vn) && !nodeMap.has(vn.node_id)) nodeMap.set(vn.node_id, vn);
   }
 
   const orderedNodes = Array.from(nodeMap.values());
   const nodes = orderedNodes.map((ep, idx) =>
-    nodeEndpointToDescriptor(ep, idx, idx === 0, vaultManual, embeddedNode?.node_id),
+    nodeEndpointToDescriptor(ep, idx, idx === 0, vaultManual),
   );
 
   // Contacts from SocialGraph.friends
@@ -429,16 +423,28 @@ export function hydrateMessages(
     .filter((m) => !m.is_deleted)
     .map((m) => {
       const isMe = m.sender === selfRuneId;
+      const rich = decodeRichMessage(m.body);
+      let receiptStatus: ReceiptStatus | undefined;
+      if (isMe) {
+        if (m.receipt_status === 'Read') receiptStatus = 'read';
+        else if (m.receipt_status === 'Delivered') receiptStatus = 'delivered';
+        else receiptStatus = 'sent';
+      }
       return {
         id: m.msg_id,
         scopeId: uiScopeKey,
         senderId: isMe ? 'me' : m.sender,
         senderName: isMe ? selfDisplayName : nameMap.get(m.sender) || `${m.sender.slice(0, 8)}…`,
-        body: m.body,
+        body: rich.text,
         createdAt: formatUnixClock(m.created_at),
         edited: Boolean(m.edited_at),
         privacyLevel: fromWirePrivacy(m.privacy_level),
-        receiptStatus: 'delivered',
+        receiptStatus,
+        expiresAtMs: typeof m.expires_at === 'number' && m.expires_at > 0 ? m.expires_at * 1000 : undefined,
+        replyTo: rich.replyTo,
+        forwardedFrom: rich.forwardedFrom,
+        voiceNote: rich.voiceNote,
+        attachment: rich.attachment,
       };
     });
 }

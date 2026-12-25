@@ -6,7 +6,7 @@ use reqwest::{Client, StatusCode, header::HeaderMap, redirect};
 use rune_core::{CoreError, keys::IdentityKeyPair, traits::Transport};
 use rune_proto::{
     AccountTombstone, BlobId, Envelope, EnvelopeDelete, ExploreGuildEntry, GuildConfig, GuildId,
-    Hash32, KnockRequest, MessageId, NodeAccessTicket, NodeEndpoint, ProfileVaultBlob,
+    Hash32, KnockRequest, MessageId, NodeAccessTicket, NodeEndpoint, NodeId, ProfileVaultBlob,
     PublicKeyBytes, RuneId, UserProfileCard,
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ const MAX_DOWNLOAD_BLOB_BYTES: usize = 256 * 1024 * 1024; // 256 MiB OOM guard
 /// Subset of `GET /v1/info` returned by a `rune-node`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RemoteNodeInfo {
+    #[serde(default)]
+    pub node_id: Option<NodeId>,
     pub max_stored_blob_bytes: u64,
     pub max_inline_event_kb: u32,
     pub allow_public_vaults: bool,
@@ -37,6 +39,13 @@ pub struct RemoteNodeInfo {
     pub max_guilds: u32,
     #[serde(default)]
     pub mirror_releases: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RemoteEphemeralRelayPacket {
+    pub sender: RuneId,
+    pub payload: Vec<u8>,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -173,10 +182,66 @@ impl NodeHttpClient {
     }
 
     pub async fn get_info(&self, node: &NodeEndpoint) -> Result<RemoteNodeInfo, DaemonError> {
-        let url = format!("{}/v1/info", Self::base_url(node)?);
+        let base = Self::base_url(node)?;
+        self.get_info_by_url(&base).await
+    }
+
+    pub async fn get_info_by_url(&self, base_url: &str) -> Result<RemoteNodeInfo, DaemonError> {
+        let url = format!("{}/v1/info", base_url.trim_end_matches('/'));
         let resp = self
             .http
             .get(&url)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    pub async fn push_ephemeral_relay(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        recipient: &RuneId,
+        payload: Vec<u8>,
+        require_online: bool,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/relay/{}", recipient.to_hex());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "payload": payload,
+            "require_online": require_online,
+        }))
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let headers = Self::signed_headers(identity, "POST", &path, &body, ticket)?;
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        let _ = Self::check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn poll_ephemeral_relay(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        recipient: &RuneId,
+    ) -> Result<Vec<RemoteEphemeralRelayPacket>, DaemonError> {
+        let base = Self::base_url(node)?;
+        let path = format!("/v1/relay/{}/poll", recipient.to_hex());
+        let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        let resp = self
+            .http
+            .get(format!("{base}{path}"))
+            .headers(headers)
             .send()
             .await
             .map_err(|e| DaemonError::Network(e.to_string()))?;

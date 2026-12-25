@@ -331,6 +331,8 @@ export interface HydratedMessageWire {
   created_at: number;
   edited_at: number | null;
   is_deleted: boolean;
+  expires_at?: number | null;
+  receipt_status?: WireReceiptStatus | null;
 }
 
 export interface WorkspaceSnapshotWire {
@@ -388,6 +390,8 @@ export type ClientCommand =
       primary_node?: NodeEndpointWire | null;
     }
   | { type: 'downgrade_dm_chat'; chat_id: string; peer: string; new_level: WirePrivacyLevel }
+  | { type: 'delete_dm_chat'; peer: string; chat_id: string | null }
+  | { type: 'leave_guild'; guild_id: string }
   | {
       type: 'create_group';
       name: string;
@@ -527,6 +531,22 @@ export type ClientCommand =
   | { type: 'set_primary_node'; node_id: string }
   | { type: 'remove_known_node'; node_id: string }
   | { type: 'check_node_info'; node: NodeEndpointWire }
+  | { type: 'connect_node_url'; address: string }
+  | { type: 'poll_ephemeral_relay'; node: NodeEndpointWire }
+  | {
+      type: 'upload_file_blob';
+      node: NodeEndpointWire | null;
+      guild_id: string | null;
+      filename: string;
+      mime_type: string;
+      data_b64: string;
+      p2p_only: boolean;
+    }
+  | {
+      type: 'download_file_blob';
+      blob_ref_json: string;
+      peer_owner: string | null;
+    }
   | { type: 'update_vault_config'; config: VaultConfigWire }
   | { type: 'export_profile_backup'; backup_password: string }
   | { type: 'get_update_settings' }
@@ -570,6 +590,8 @@ export type DaemonEvent =
       chat_level: WirePrivacyLevel;
       title: string | null;
     }
+  | { type: 'dm_chat_deleted'; peer: string; chat_id: string | null }
+  | { type: 'guild_left'; guild_id: string }
   | {
       type: 'group_created';
       group_id: string;
@@ -615,6 +637,8 @@ export type DaemonEvent =
       privacy_level: WirePrivacyLevel;
       body: string;
       created_at: number;
+      expires_at?: number | null;
+      receipt_status?: WireReceiptStatus | null;
     }
   | {
       type: 'message_edited';
@@ -653,6 +677,14 @@ export type DaemonEvent =
       current_guilds: number;
       max_guilds: number;
       rune_link: string;
+      error?: string | null;
+    }
+  | { type: 'file_blob_uploaded'; blob_ref_json: string; size_bytes: number }
+  | {
+      type: 'file_blob_downloaded';
+      filename: string | null;
+      mime_type: string;
+      data_b64: string;
     }
   | {
       type: 'update_settings';

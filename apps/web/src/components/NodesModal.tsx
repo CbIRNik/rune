@@ -6,7 +6,6 @@ import {
   Plus,
   RefreshCw,
   Server,
-  Shield,
   Star,
   Trash2,
   X,
@@ -97,8 +96,8 @@ export const NodesModal: React.FC<NodesModalProps> = ({
 
         <p style={{ margin: '0 0 14px', fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
           {locale === 'en'
-            ? 'Connect your private or public rune-node via rune://node/... link. The primary node is used by default for new guilds, Common DMs, and Common groups — and you can pick any connected node when creating a chat.'
-            : 'Подключите приватную или публичную rune-node по ссылке rune://node/... Основная нода используется по умолчанию для новых гильдий, обычных ЛС и групп — при создании любого чата можно выбрать конкретную ноду.'}
+            ? 'Connect any public or private rune-node using a rune://node/... link or direct address (e.g. 77.239.127.114:8445). The primary node handles guilds, Common DMs, and encrypted vault sync.'
+            : 'Подключите любую публичную или приватную rune-node по ссылке rune://node/... или напрямую по адресу (например, 77.239.127.114:8445). Основная нода используется по умолчанию для гильдий, обычных ЛС и групп.'}
         </p>
 
         <form
@@ -110,7 +109,11 @@ export const NodesModal: React.FC<NodesModalProps> = ({
             style={{ flex: 1, height: 36, fontSize: 12.5, fontFamily: 'var(--font-mono)' }}
             value={linkInput}
             onChange={(e) => setLinkInput(e.target.value)}
-            placeholder="rune://node/..."
+            placeholder={
+              locale === 'en'
+                ? 'rune://node/... or http://ip:8445'
+                : 'rune://node/... или http://ip:8445'
+            }
             autoFocus
           />
           <button
@@ -193,23 +196,14 @@ export const NodesModal: React.FC<NodesModalProps> = ({
                         color: 'var(--text-muted)',
                       }}
                     >
-                      {node.isEmbedded ? (
-                        <>
-                          <Shield size={11} />
-                          {locale === 'en' ? 'Embedded local' : 'Встроенная локальная'}
-                        </>
-                      ) : (
-                        <>
-                          <Globe size={11} />
-                          {node.mode === 'private'
-                            ? locale === 'en'
-                              ? 'Private'
-                              : 'Приватная'
-                            : locale === 'en'
-                              ? 'External'
-                              : 'Внешняя'}
-                        </>
-                      )}
+                      <Globe size={11} />
+                      {node.mode === 'private'
+                        ? locale === 'en'
+                          ? 'Private'
+                          : 'Приватная'
+                        : locale === 'en'
+                          ? 'Public'
+                          : 'Публичная'}
                     </span>
                   </div>
 
@@ -232,7 +226,7 @@ export const NodesModal: React.FC<NodesModalProps> = ({
                             : ''
                         }`
                       : node.reachable === false
-                        ? ` · ${locale === 'en' ? 'Unreachable' : 'Недоступна'}`
+                        ? ` · ${locale === 'en' ? 'Unreachable' : 'Недоступна'}${node.lastError ? ` (${node.lastError})` : ''}`
                         : ` · ${t('upToWord')} ${node.maxBlobMb} ${t('mbUnit')}`}
                   </div>
                 </div>
@@ -268,17 +262,15 @@ export const NodesModal: React.FC<NodesModalProps> = ({
                     </button>
                   )}
 
-                  {!node.isEmbedded && (
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      style={{ width: 28, height: 28 }}
-                      title={locale === 'en' ? 'Disconnect node' : 'Отключить ноду'}
-                      onClick={() => void onRemoveNode(node.id)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 28, height: 28 }}
+                    title={locale === 'en' ? 'Disconnect node' : 'Отключить ноду'}
+                    onClick={() => void onRemoveNode(node.id)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
                 </div>
               </div>
             );

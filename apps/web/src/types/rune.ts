@@ -373,14 +373,21 @@ export interface MessageAttachment {
   filename: string;
   sizeLabel: string;
   sizeBytes?: number;
+  mimeType?: string;
   deliveryMode?: 'node' | 'p2p' | 'external_node';
   storageNode?: string;
+  /** Inline base64 data URL for small attachments (embedded inside E2EE body). */
+  dataUrl?: string;
+  /** Serialized `ExternalBlobRef` JSON for larger encrypted blobs stored on node or P2P. */
+  blobRefJson?: string;
 }
 
 export interface VoiceNote {
   id: string;
   durationSec: number;
   bars: number[];
+  /** Recorded Opus/MP4/WebM audio payload encoded as a data URL inside E2EE body. */
+  audioDataUrl?: string;
 }
 
 export interface LinkPreviewCard {
@@ -430,6 +437,7 @@ export interface NodeDescriptor {
   currentGuilds?: number;
   maxGuilds?: number;
   runeLink?: string;
+  lastError?: string;
   vaultStored?: boolean;
   nodeEndpoint?: {
     node_id: string;

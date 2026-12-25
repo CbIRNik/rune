@@ -11,6 +11,7 @@ pub mod keys;
 pub mod p2p;
 pub mod service;
 pub mod storage;
+pub mod updater;
 pub mod ws;
 
 pub use error::NodeError;

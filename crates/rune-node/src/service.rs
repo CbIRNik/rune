@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use rune_core::{
     guild::{
@@ -35,6 +38,43 @@ pub const AUTH_MAX_SKEW_SECS: i64 = 300;
 pub const DOMAIN_NODE_AUTH: &[u8] = b"rune:v1:node-auth:";
 /// MLS framing overhead allowance above `max_inline_event_kb` for envelope submissions.
 const MLS_ENVELOPE_FRAMING_OVERHEAD: usize = 16 * 1024;
+/// Strictly RAM-only ephemeral relay limits (ZERO disk/SQLite writes for Shadow/Secret/SuperSecret!).
+const EPHEMERAL_RELAY_TTL_SECS: i64 = 60;
+const EPHEMERAL_RELAY_ONLINE_WINDOW_SECS: i64 = 20;
+const EPHEMERAL_RELAY_MAX_PACKET_BYTES: usize = 1024 * 1024; // 1 MiB
+const EPHEMERAL_RELAY_MAX_PER_USER: usize = 64;
+const EPHEMERAL_RELAY_MAX_USERS: usize = 4096;
+
+/// Single sealed P2P wire packet held strictly in RAM while relaying between online peers behind NAT.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralRelayPacket {
+    pub sender: RuneId,
+    pub payload: Vec<u8>,
+    pub created_at: i64,
+}
+
+#[derive(Default)]
+struct EphemeralRelayState {
+    queues: HashMap<RuneId, VecDeque<EphemeralRelayPacket>>,
+    last_poll: HashMap<RuneId, i64>,
+}
+
+impl EphemeralRelayState {
+    fn prune(&mut self, now: i64) {
+        self.queues.retain(|_, q| {
+            while let Some(front) = q.front() {
+                if now.saturating_sub(front.created_at) > EPHEMERAL_RELAY_TTL_SECS {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+        self.last_poll
+            .retain(|_, ts| now.saturating_sub(*ts) <= EPHEMERAL_RELAY_TTL_SECS * 2);
+    }
+}
 
 /// Public capability & quota summary returned by `GET /v1/info`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +149,7 @@ pub struct NodeService {
     keys: Arc<NodeKeyPair>,
     storage: NodeStorage,
     hub: EventHub,
+    ephemeral_relay: Arc<tokio::sync::Mutex<EphemeralRelayState>>,
     release_cache: Option<Arc<ReleaseCache>>,
     trusted_release_keys: Arc<Vec<TrustedReleaseKey>>,
 }
@@ -125,6 +166,7 @@ impl NodeService {
             keys: Arc::new(keys),
             storage,
             hub: EventHub::new(),
+            ephemeral_relay: Arc::new(tokio::sync::Mutex::new(EphemeralRelayState::default())),
             release_cache,
             trusted_release_keys: Arc::new(builtin_trusted_keys()),
         }
@@ -772,6 +814,119 @@ impl NodeService {
             ));
         }
         self.storage.purge_mailbox(recipient).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Strictly RAM-only Ephemeral Relay (NAT fallback for Shadow/Secret/SuperSecret)
+    // ZERO SQLite / disk persistence — packets vanish immediately on poll or 60s TTL.
+    // -------------------------------------------------------------------------
+
+    fn ensure_relay_enabled(&self) -> Result<(), NodeError> {
+        if matches!(self.config.relay.mode, RelayMode::Off) {
+            return Err(NodeError::ServiceUnavailable(
+                "relay role is disabled on this node".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn push_ephemeral_relay(
+        &self,
+        sender: &RuneId,
+        recipient: &RuneId,
+        payload: Vec<u8>,
+        require_online: bool,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        self.ensure_relay_enabled()?;
+        self.ensure_not_tombstoned(sender).await?;
+        self.ensure_not_tombstoned(recipient).await?;
+
+        if matches!(self.config.relay.mode, RelayMode::Private)
+            && !self.config.is_owner(sender)
+            && !self.config.node.owners.is_empty()
+        {
+            let Some(t) = ticket else {
+                return Err(NodeError::Forbidden(
+                    "private relay requires owner identity or valid NodeAccessTicket".into(),
+                ));
+            };
+            verify_node_access_ticket(
+                t,
+                &self.node_id(),
+                &self.config.node.owners,
+                sender,
+                now,
+            )
+            .map_err(|e| NodeError::Forbidden(e.to_string()))?;
+        }
+
+        if payload.is_empty() {
+            return Err(NodeError::BadRequest("empty relay payload".into()));
+        }
+        if payload.len() > EPHEMERAL_RELAY_MAX_PACKET_BYTES {
+            return Err(NodeError::BlobTooLarge {
+                size: payload.len() as u64,
+                max_allowed: EPHEMERAL_RELAY_MAX_PACKET_BYTES as u64,
+            });
+        }
+
+        let mut state = self.ephemeral_relay.lock().await;
+        state.prune(now);
+
+        if require_online {
+            let is_online = state
+                .last_poll
+                .get(recipient)
+                .is_some_and(|&ts| now.saturating_sub(ts) <= EPHEMERAL_RELAY_ONLINE_WINDOW_SECS);
+            if !is_online {
+                return Err(NodeError::NotFound("recipient is currently offline".into()));
+            }
+        }
+
+        if !state.queues.contains_key(recipient) && state.queues.len() >= EPHEMERAL_RELAY_MAX_USERS
+        {
+            return Err(NodeError::QuotaExceeded(
+                "ephemeral relay active user cap reached".into(),
+            ));
+        }
+
+        let q = state.queues.entry(*recipient).or_default();
+        while q.len() >= EPHEMERAL_RELAY_MAX_PER_USER {
+            q.pop_front();
+        }
+        q.push_back(EphemeralRelayPacket {
+            sender: *sender,
+            payload,
+            created_at: now,
+        });
+        Ok(())
+    }
+
+    pub async fn poll_ephemeral_relay(
+        &self,
+        requester: &RuneId,
+        recipient: &RuneId,
+        now: i64,
+    ) -> Result<Vec<EphemeralRelayPacket>, NodeError> {
+        self.ensure_relay_enabled()?;
+        self.ensure_not_tombstoned(requester).await?;
+        if requester != recipient {
+            return Err(NodeError::Forbidden(
+                "cannot poll another user's ephemeral relay queue".into(),
+            ));
+        }
+
+        let mut state = self.ephemeral_relay.lock().await;
+        state.prune(now);
+        state.last_poll.insert(*recipient, now);
+        let packets = state
+            .queues
+            .remove(recipient)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default();
+        Ok(packets)
     }
 
     // -------------------------------------------------------------------------

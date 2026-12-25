@@ -562,6 +562,7 @@ impl DaemonEngine {
         if let Some(addr) = peer_p2p_addr {
             self.peer_addrs.insert(friend_id, addr);
         }
+        self.announce_my_endpoint_to_peer(&friend_id).await;
         Ok(friend_id)
     }
 
@@ -575,17 +576,122 @@ impl DaemonEngine {
         outcome
     }
 
+    async fn announce_my_endpoint_to_peer(&mut self, peer: &RuneId) {
+        let Some(addr_json) = self.p2p_addr().and_then(|a| serde_json::to_string(&a).ok()) else {
+            return;
+        };
+        self.send_peer_control_or_mailbox(
+            peer,
+            PeerChatControlKind::PeerEndpointAnnounce {
+                endpoint_addr_json: addr_json,
+            },
+            true,
+        )
+        .await;
+    }
+
+    /// Sends a signed `PeerWireRequest` over direct `iroh` QUIC first; if direct UDP punching
+    /// is unavailable (e.g. symmetric NAT), falls back to a shared node's strictly RAM-only
+    /// ephemeral relay (NEVER written to SQLite/disk; enforces live recipient heartbeat when `require_online_relay == true`).
+    async fn send_peer_wire_request_direct_or_relay(
+        &mut self,
+        peer: &RuneId,
+        req: &PeerWireRequest,
+        require_online_relay: bool,
+        preferred_node: Option<&NodeEndpoint>,
+    ) -> Result<(), DaemonError> {
+        if let (Some(p2p), Some(addr)) = (self.p2p.as_ref(), self.peer_addrs.get(peer).cloned())
+            && matches!(p2p.send_request(addr, req).await, Ok(PeerWireResponse::Ack))
+        {
+            return Ok(());
+        }
+
+        let relay_candidates: Vec<NodeEndpoint> = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let mut nodes = Vec::new();
+            let mut push_unique = |ep: NodeEndpoint| {
+                if ep.api_url.is_some() && !nodes.iter().any(|n: &NodeEndpoint| n.node_id == ep.node_id) {
+                    nodes.push(ep);
+                }
+            };
+            if let Some(pref) = preferred_node {
+                push_unique(pref.clone());
+            }
+            if let Some(f) = s.social_graph.friends.get(peer) {
+                for n in f.routing_hints.iter().filter(|n| !is_loopback_node(n)) {
+                    push_unique(n.clone());
+                }
+            }
+            for n in s
+                .social_graph
+                .known_nodes
+                .iter()
+                .filter(|n| !is_loopback_node(n))
+            {
+                push_unique(n.clone());
+            }
+            if let Some(f) = s.social_graph.friends.get(peer) {
+                for n in &f.routing_hints {
+                    push_unique(n.clone());
+                }
+            }
+            for n in &s.social_graph.known_nodes {
+                push_unique(n.clone());
+            }
+            nodes
+        };
+
+        if relay_candidates.is_empty() {
+            return Err(DaemonError::PeerOffline);
+        }
+
+        let raw_req = postcard::to_allocvec(req)
+            .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+
+        for node in relay_candidates {
+            let res = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                self.node_client
+                    .push_ephemeral_relay(
+                        &node,
+                        &s.identity,
+                        peer,
+                        raw_req.clone(),
+                        require_online_relay,
+                        None,
+                    )
+                    .await
+            };
+            match self.handle_node_result(res).await {
+                Ok(()) => return Ok(()),
+                Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
+                Err(_) => continue,
+            }
+        }
+
+        Err(DaemonError::PeerOffline)
+    }
+
     async fn send_peer_chat_control(
-        &self,
+        &mut self,
         peer: &RuneId,
         control: PeerChatControlKind,
     ) -> Result<(), DaemonError> {
-        let p2p = self.p2p.as_ref().ok_or(DaemonError::PeerOffline)?;
-        let addr = self
-            .peer_addrs
-            .get(peer)
-            .cloned()
-            .ok_or(DaemonError::PeerOffline)?;
+        self.send_peer_chat_control_via(peer, control, None).await
+    }
+
+    async fn send_peer_chat_control_via(
+        &mut self,
+        peer: &RuneId,
+        control: PeerChatControlKind,
+        preferred_node: Option<&NodeEndpoint>,
+    ) -> Result<(), DaemonError> {
         let now = unix_now();
         let (my_id, sig) = {
             let s = self
@@ -597,26 +703,19 @@ impl DaemonEngine {
                 sign_peer_chat_control(&s.identity, peer, &control, now)?,
             )
         };
-        let resp = p2p
-            .send_request(
-                addr,
-                &PeerWireRequest::ChatControl {
-                    sender_rune_id: my_id,
-                    recipient_rune_id: *peer,
-                    control,
-                    timestamp: now,
-                    signature: sig,
-                },
-            )
-            .await?;
-        if !matches!(resp, PeerWireResponse::Ack) {
-            return Err(DaemonError::PeerOffline);
-        }
-        Ok(())
+        let req = PeerWireRequest::ChatControl {
+            sender_rune_id: my_id,
+            recipient_rune_id: *peer,
+            control,
+            timestamp: now,
+            signature: sig,
+        };
+        self.send_peer_wire_request_direct_or_relay(peer, &req, true, preferred_node)
+            .await
     }
 
-    /// Sends a control message over P2P first, falling back to the peer's blind Mailbox ONLY for
-    /// allowed `Common` control events when a routing hint + X25519 key exist.
+    /// Sends a control message over P2P (or RAM-only ephemeral relay) first, falling back to the
+    /// peer's blind Mailbox ONLY for allowed `Common` control events when a routing hint + X25519 key exist.
     async fn send_peer_control_or_mailbox(
         &mut self,
         peer: &RuneId,
@@ -634,7 +733,11 @@ impl DaemonEngine {
         allow_mailbox_fallback: bool,
         preferred_node: Option<&NodeEndpoint>,
     ) {
-        if self.send_peer_chat_control(peer, control.clone()).await.is_ok() {
+        if self
+            .send_peer_chat_control_via(peer, control.clone(), preferred_node)
+            .await
+            .is_ok()
+        {
             return;
         }
         if !allow_mailbox_fallback {
@@ -737,6 +840,7 @@ impl DaemonEngine {
         }
 
         let allow_mb = chat_level == PrivacyLevel::Common;
+        self.announce_my_endpoint_to_peer(peer).await;
         self.send_peer_control_or_mailbox_via(
             peer,
             PeerChatControlKind::CreateDmChat {
@@ -756,6 +860,72 @@ impl DaemonEngine {
             title,
         });
         Ok(record)
+    }
+
+    /// Deletes a DM sub-chat (or clears default DM history with `peer`) locally.
+    pub async fn delete_dm_chat(
+        &mut self,
+        peer: &RuneId,
+        chat_id: Option<ChatId>,
+    ) -> Result<(), DaemonError> {
+        let now = unix_now();
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let scope_id = Self::dm_scope_id(peer, chat_id);
+        let mut graph_changed = false;
+
+        if let Some(cid) = chat_id {
+            if self.ephemeral_super_secret_chats.remove(&cid).is_some() {
+                self.profiles.burn_super_secret_session(peer);
+            }
+            if let Some(s) = self.profiles.active_session_mut()
+                && s.social_graph.dm_chats.remove(&cid).is_some()
+            {
+                graph_changed = true;
+            }
+        }
+
+        self.profiles
+            .storage()
+            .delete_messages_for_scope(pid, &scope_id)
+            .await?;
+
+        if graph_changed {
+            self.profiles.save_active_social_graph(now).await?;
+        }
+        let _ = self.events_tx.send(DaemonEvent::DmChatDeleted {
+            peer: *peer,
+            chat_id,
+        });
+        Ok(())
+    }
+
+    /// Leaves a guild locally, removing its membership, MLS state, and cached messages.
+    pub async fn leave_guild(&mut self, guild_id: &GuildId) -> Result<(), DaemonError> {
+        let now = unix_now();
+        let pid = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let scope_id = format!("guild:{}", guild_id.0);
+        self.mls_groups.remove(guild_id);
+        if let Some(s) = self.profiles.active_session_mut() {
+            s.social_graph.guilds.remove(guild_id);
+        }
+        self.profiles
+            .storage()
+            .delete_messages_for_scope(pid, &scope_id)
+            .await?;
+        self.profiles.save_active_social_graph(now).await?;
+        self.persist_mls_state().await?;
+        let _ = self.events_tx.send(DaemonEvent::GuildLeft {
+            guild_id: *guild_id,
+        });
+        Ok(())
     }
 
     /// Unilaterally lowers a DM chat's privacy level (`Secret -> Shadow -> Common`) in **1 click**
@@ -2068,6 +2238,154 @@ impl DaemonEngine {
         let info = self.node_client.get_info(node).await?;
         let ping_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
         Ok((info, ping_ms))
+    }
+
+    /// Connects a node from `rune://node/...`, `https://.../join/node/...`, `http(s)://host:port`,
+    /// or `host:port`, immediately probes `/v1/info`, and persists the node in `known_nodes`.
+    pub async fn connect_node_address(
+        &mut self,
+        address: &str,
+    ) -> Result<(NodeEndpoint, crate::node_client::RemoteNodeInfo, u32), DaemonError> {
+        let trimmed = address.trim();
+        if trimmed.is_empty() {
+            return Err(DaemonError::InvalidState("empty node address".into()));
+        }
+
+        // Convert web invite links (`http(s)://.../join/node/<payload>`) into `rune://node/<payload>`.
+        let normalized_rune = if let Some(idx) = trimmed.find("/join/node/") {
+            format!("rune://node/{}", &trimmed[idx + "/join/node/".len()..])
+        } else {
+            trimmed.to_string()
+        };
+
+        if normalized_rune.starts_with("rune://") {
+            let parsed = RuneLink::decode(&normalized_rune)?;
+            let RuneLink::Node(n) = parsed else {
+                return Err(DaemonError::InvalidState("expected rune://node/... link".into()));
+            };
+            let endpoint = n.endpoint;
+            self.add_known_node(endpoint.clone()).await?;
+            let (info, ping_ms) = self.check_node_info(&endpoint).await?;
+            return Ok((endpoint, info, ping_ms));
+        }
+
+        // Plain HTTP(S) URL or IP:port
+        let base_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.trim_end_matches('/').to_string()
+        } else if trimmed.contains(':') {
+            format!("http://{}", trimmed.trim_end_matches('/'))
+        } else {
+            format!("http://{}:8445", trimmed.trim_end_matches('/'))
+        };
+
+        let start = std::time::Instant::now();
+        let info = self.node_client.get_info_by_url(&base_url).await?;
+        let ping_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let node_id = info.node_id.ok_or_else(|| {
+            DaemonError::Network("node /v1/info did not return node_id".into())
+        })?;
+        let endpoint = NodeEndpoint {
+            node_id,
+            relay_url: None,
+            api_url: Some(base_url),
+            direct_addrs: vec![],
+        };
+        self.add_known_node(endpoint.clone()).await?;
+        Ok((endpoint, info, ping_ms))
+    }
+
+    /// Encrypts a file blob (`XChaCha20-Poly1305`) and uploads it to a storage node (checking
+    /// `max_stored_blob_bytes`) or hosts it strictly P2P on `DaemonP2p` when `p2p_only == true`.
+    pub async fn upload_file_blob(
+        &mut self,
+        node: Option<NodeEndpoint>,
+        guild_id: Option<GuildId>,
+        filename: String,
+        mime_type: String,
+        plaintext_bytes: &[u8],
+        p2p_only: bool,
+    ) -> Result<(ExternalBlobRef, u64), DaemonError> {
+        let (my_id, my_device_id, target_node) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let chosen = node
+                .or_else(|| {
+                    s.social_graph
+                        .known_nodes
+                        .iter()
+                        .find(|n| !is_loopback_node(n))
+                        .cloned()
+                })
+                .or_else(|| s.social_graph.known_nodes.first().cloned());
+            (s.identity.rune_id(), s.device.device_id(), chosen)
+        };
+
+        let (max_allowed, locations) = if p2p_only {
+            (u64::MAX, vec![BlobLocation::Peer(my_device_id)])
+        } else {
+            let target = target_node.ok_or_else(|| {
+                DaemonError::Network("no storage node connected for file upload".into())
+            })?;
+            let info = self.node_client.get_info(&target).await?;
+            (
+                info.max_stored_blob_bytes,
+                vec![BlobLocation::StorageNode(target)],
+            )
+        };
+
+        let (content_payload, blob_opt) = prepare_content_payload(
+            plaintext_bytes,
+            0, // Force ExternalRef for explicit file blob upload
+            max_allowed,
+            ExternalContentMeta {
+                mime_type,
+                filename: Some(filename),
+                blurhash: None,
+                thumbnail: None,
+                locations: locations.clone(),
+            },
+        )?;
+
+        let ContentPayload::ExternalRef(ext_ref) = content_payload else {
+            return Err(DaemonError::InvalidState("file expected ExternalRef".into()));
+        };
+        let enc_blob = blob_opt.ok_or_else(|| DaemonError::InvalidState("missing blob".into()))?;
+        let size_bytes = plaintext_bytes.len() as u64;
+
+        match &locations[0] {
+            BlobLocation::StorageNode(n) => {
+                let effective_guild = guild_id.unwrap_or(GuildId(my_id.0));
+                let up_res = {
+                    let s = self
+                        .profiles
+                        .active_session()
+                        .ok_or(DaemonError::ProfileLocked)?;
+                    self.node_client
+                        .upload_blob(
+                            n,
+                            &s.identity,
+                            &effective_guild,
+                            &enc_blob.blob_id,
+                            enc_blob.ciphertext,
+                            None,
+                        )
+                        .await
+                };
+                self.handle_node_result(up_res).await?;
+            }
+            BlobLocation::Peer(_) => {
+                let p2p = self
+                    .p2p
+                    .as_ref()
+                    .ok_or_else(|| DaemonError::InvalidState("P2P endpoint not running".into()))?;
+                p2p.host_p2p_blob(enc_blob.blob_id, enc_blob.ciphertext)
+                    .await;
+            }
+        }
+
+        Ok((*ext_ref, size_bytes))
     }
 
     pub async fn sync_vault_to_node(&mut self, node: &NodeEndpoint) -> Result<(), DaemonError> {
@@ -3637,6 +3955,8 @@ impl DaemonEngine {
                             privacy_level: PrivacyLevel::Common,
                             body: text.to_string(),
                             created_at: *created_at,
+                            expires_at: *expires_at,
+                            receipt_status: None,
                         });
                     }
                     ChatPayload::MessageEdit {
@@ -3921,32 +4241,24 @@ impl DaemonEngine {
                     let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
                     sign_peer_dm(&s.identity, &msg_id, peer, privacy_level, &packet, now)?
                 };
-                let delivered = if let (Some(p2p), Some(addr)) =
-                    (self.p2p.as_ref(), self.peer_addrs.get(peer).cloned())
-                {
-                    matches!(
-                        p2p.send_request(
-                            addr,
-                            &PeerWireRequest::DirectMessage {
-                                msg_id,
-                                sender_rune_id: my_id,
-                                sender_device_id: my_dev_id,
-                                recipient_rune_id: *peer,
-                                privacy_level,
-                                packet,
-                                timestamp: now,
-                                signature: sig,
-                            },
-                        )
-                        .await,
-                        Ok(PeerWireResponse::Ack)
-                    )
-                } else {
-                    false
+                let wire_req = PeerWireRequest::DirectMessage {
+                    msg_id,
+                    sender_rune_id: my_id,
+                    sender_device_id: my_dev_id,
+                    recipient_rune_id: *peer,
+                    privacy_level,
+                    packet,
+                    timestamp: now,
+                    signature: sig,
                 };
+                // Try direct iroh P2P first, then live RAM-only ephemeral relay (NEVER hits node SQLite!).
+                let delivered = self
+                    .send_peer_wire_request_direct_or_relay(peer, &wire_req, true, friend_node.as_ref())
+                    .await
+                    .is_ok();
 
                 if !delivered {
-                    // Peer offline -> queue in Forward-Encrypted local Outbox (NEVER sent to any node!).
+                    // Peer offline -> queue in Forward-Encrypted local Outbox (NEVER stored on any node!).
                     self.profiles
                         .enqueue_offline_message(
                             msg_id,
@@ -3963,14 +4275,7 @@ impl DaemonEngine {
                 Ok(msg_id)
             }
             PrivacyLevel::SuperSecret => {
-                // Must NEVER touch any node or SQLite; peer MUST be online right now!
-                let p2p = self.p2p.as_ref().ok_or(DaemonError::PeerOffline)?;
-                let addr = self
-                    .peer_addrs
-                    .get(peer)
-                    .cloned()
-                    .ok_or(DaemonError::PeerOffline)?;
-
+                // Must NEVER touch any node SQLite or client disk; peer MUST be live online right now!
                 let wire_body = DirectMessageWireBody {
                     body: body.clone(),
                     chat_id,
@@ -3986,24 +4291,23 @@ impl DaemonEngine {
                     let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
                     sign_peer_dm(&s.identity, &msg_id, peer, PrivacyLevel::SuperSecret, &packet, now)?
                 };
-                let resp = p2p
-                    .send_request(
-                        addr,
-                        &PeerWireRequest::DirectMessage {
-                            msg_id,
-                            sender_rune_id: my_id,
-                            sender_device_id: my_dev_id,
-                            recipient_rune_id: *peer,
-                            privacy_level: PrivacyLevel::SuperSecret,
-                            packet,
-                            timestamp: now,
-                            signature: sig,
-                        },
-                    )
-                    .await?;
-                if !matches!(resp, PeerWireResponse::Ack) {
-                    return Err(DaemonError::PeerOffline);
-                }
+                let wire_req = PeerWireRequest::DirectMessage {
+                    msg_id,
+                    sender_rune_id: my_id,
+                    sender_device_id: my_dev_id,
+                    recipient_rune_id: *peer,
+                    privacy_level: PrivacyLevel::SuperSecret,
+                    packet,
+                    timestamp: now,
+                    signature: sig,
+                };
+                self.send_peer_wire_request_direct_or_relay(
+                    peer,
+                    &wire_req,
+                    true,
+                    friend_node.as_ref(),
+                )
+                .await?;
 
                 // Store ONLY in RAM buffer!
                 self.profiles
@@ -4083,17 +4387,34 @@ impl DaemonEngine {
             .await?;
 
         if send_read && let Some(p) = peer {
-            let _ = self
-                .send_peer_chat_control(
-                    &p,
-                    PeerChatControlKind::DeliveryReceipt {
-                        scope_id: scope_id.clone(),
-                        msg_id,
-                        status: ReceiptStatus::Read,
-                        at: now,
-                    },
-                )
-                .await;
+            let is_common_chat = self.profiles.active_session().is_none_or(|s| {
+                if let Some(rest) = scope_id.strip_prefix("dm:")
+                    && let Some((_, cid_str)) = rest.split_once(':')
+                    && let Ok(cid_uuid) = Uuid::parse_str(cid_str)
+                {
+                    let cid = ChatId(cid_uuid);
+                    if self.ephemeral_super_secret_chats.contains_key(&cid) {
+                        return false;
+                    }
+                    return s
+                        .social_graph
+                        .dm_chats
+                        .get(&cid)
+                        .is_none_or(|c| c.chat_level == PrivacyLevel::Common);
+                }
+                true
+            });
+            self.send_peer_control_or_mailbox(
+                &p,
+                PeerChatControlKind::DeliveryReceipt {
+                    scope_id: scope_id.clone(),
+                    msg_id,
+                    status: ReceiptStatus::Read,
+                    at: now,
+                },
+                is_common_chat,
+            )
+            .await;
         }
         let _ = self.events_tx.send(DaemonEvent::ReceiptUpdated {
             scope_id,
@@ -4223,14 +4544,8 @@ impl DaemonEngine {
     }
 
     /// Delivers queued Forward-Encrypted `Shadow` and `Secret` outbox items to `peer` directly
-    /// over `iroh` P2P once `peer` is online (works even while `Secret` layer is locked!).
+    /// over `iroh` P2P (or live RAM-only ephemeral relay) once `peer` is online (works even while `Secret` layer is locked!).
     pub async fn drain_p2p_outbox(&mut self, peer: &RuneId) -> Result<usize, DaemonError> {
-        let Some(p2p) = self.p2p.as_ref() else {
-            return Ok(0);
-        };
-        let Some(addr) = self.peer_addrs.get(peer).cloned() else {
-            return Ok(0);
-        };
         let (pid, my_id, my_dev_id) = {
             let s = self
                 .profiles
@@ -4256,22 +4571,21 @@ impl DaemonEngine {
                 let s = self.profiles.active_session().ok_or(DaemonError::ProfileLocked)?;
                 sign_peer_dm(&s.identity, &item.msg_id, peer, item.privacy_level, &packet, now)?
             };
-            let resp = p2p
-                .send_request(
-                    addr.clone(),
-                    &PeerWireRequest::DirectMessage {
-                        msg_id: item.msg_id,
-                        sender_rune_id: my_id,
-                        sender_device_id: my_dev_id,
-                        recipient_rune_id: *peer,
-                        privacy_level: item.privacy_level,
-                        packet,
-                        timestamp: now,
-                        signature: sig,
-                    },
-                )
-                .await;
-            if matches!(resp, Ok(PeerWireResponse::Ack)) {
+            let wire_req = PeerWireRequest::DirectMessage {
+                msg_id: item.msg_id,
+                sender_rune_id: my_id,
+                sender_device_id: my_dev_id,
+                recipient_rune_id: *peer,
+                privacy_level: item.privacy_level,
+                packet,
+                timestamp: now,
+                signature: sig,
+            };
+            if self
+                .send_peer_wire_request_direct_or_relay(peer, &wire_req, true, None)
+                .await
+                .is_ok()
+            {
                 self.profiles
                     .storage()
                     .remove_outbox_item(pid, &item.msg_id)
@@ -4291,24 +4605,20 @@ impl DaemonEngine {
         self.profiles.burn_super_secret_session(peer);
         self.ephemeral_super_secret_chats.retain(|_, p| p != peer);
         if burn_for_both
-            && let (Some(p2p), Some(addr), Some(s)) = (
-                self.p2p.as_ref(),
-                self.peer_addrs.get(peer).cloned(),
-                self.profiles.active_session(),
-            )
+            && let Some((my_id, sig, now)) = self.profiles.active_session().map(|s| {
+                let now = unix_now();
+                let sig = sign_peer_burn(&s.identity, peer, now);
+                (s.identity.rune_id(), sig, now)
+            })
         {
-            let now = unix_now();
-            let sig = sign_peer_burn(&s.identity, peer, now);
-            let _ = p2p
-                .send_request(
-                    addr,
-                    &PeerWireRequest::BurnSuperSecret {
-                        sender_rune_id: s.identity.rune_id(),
-                        recipient_rune_id: *peer,
-                        timestamp: now,
-                        signature: sig,
-                    },
-                )
+            let req = PeerWireRequest::BurnSuperSecret {
+                sender_rune_id: my_id,
+                recipient_rune_id: *peer,
+                timestamp: now,
+                signature: sig,
+            };
+            let _ = self
+                .send_peer_wire_request_direct_or_relay(peer, &req, true, None)
                 .await;
         }
         let _ = self
@@ -4626,6 +4936,8 @@ impl DaemonEngine {
                         privacy_level,
                         body: text.clone(),
                         created_at,
+                        expires_at: eff_exp,
+                        receipt_status: None,
                     });
                     return Ok(Some(DecryptedLocalMessage {
                         msg_id: inner_id,
@@ -4637,6 +4949,7 @@ impl DaemonEngine {
                         created_at,
                         edited_at: None,
                         is_deleted: false,
+                        expires_at: eff_exp,
                     }));
                 }
                 Ok(None)
@@ -4650,12 +4963,22 @@ impl DaemonEngine {
                 if !is_friend {
                     return Ok(None);
                 }
+                // Remap peer-perspective DM scope (`dm:<my_id>[:<chat_id>]`) to our local DM scope
+                // (`dm:<sender_id>[:<chat_id>]`) so receipts match our outgoing chat!
+                let my_prefix = format!("dm:{}", my_id.0);
+                let local_scope_id = if scope_id == my_prefix {
+                    format!("dm:{}", sender_rune_id.0)
+                } else if let Some(rest) = scope_id.strip_prefix(&format!("{my_prefix}:")) {
+                    format!("dm:{}:{rest}", sender_rune_id.0)
+                } else {
+                    scope_id
+                };
                 self.profiles
                     .storage()
                     .upsert_receipt(
                         pid,
                         &StoredReceipt {
-                            scope_id: scope_id.clone(),
+                            scope_id: local_scope_id.clone(),
                             msg_id,
                             by_pubkey: sender_rune_id,
                             status,
@@ -4664,7 +4987,7 @@ impl DaemonEngine {
                     )
                     .await?;
                 let _ = self.events_tx.send(DaemonEvent::ReceiptUpdated {
-                    scope_id,
+                    scope_id: local_scope_id,
                     msg_id,
                     by: sender_rune_id,
                     status,
@@ -4697,7 +5020,95 @@ impl DaemonEngine {
                 let _ = self.apply_remote_voice_state(*state);
                 Ok(None)
             }
+            PeerChatControlKind::PeerEndpointAnnounce { endpoint_addr_json } => {
+                if !is_friend {
+                    return Ok(None);
+                }
+                if let Ok(addr) = serde_json::from_str::<EndpointAddr>(&endpoint_addr_json) {
+                    let is_new = self
+                        .peer_addrs
+                        .get(&sender_rune_id)
+                        .is_none_or(|existing| existing != &addr);
+                    self.peer_addrs.insert(sender_rune_id, addr);
+                    if is_new {
+                        if let Some(my_json) =
+                            self.p2p_addr().and_then(|a| serde_json::to_string(&a).ok())
+                        {
+                            let _ = self
+                                .send_peer_chat_control(
+                                    &sender_rune_id,
+                                    PeerChatControlKind::PeerEndpointAnnounce {
+                                        endpoint_addr_json: my_json,
+                                    },
+                                )
+                                .await;
+                        }
+                        let _ = self.drain_p2p_outbox(&sender_rune_id).await;
+                    }
+                }
+                Ok(None)
+            }
         }
+    }
+
+    /// Polls a connected node's strictly RAM-only ephemeral relay (`GET /v1/relay/{my_id}/poll`),
+    /// verifies every sealed `PeerWireRequest` signature + replay window, processes them through
+    /// the exact same P2P pipeline, and flushes any queued offline `Shadow`/`Secret` outbox items.
+    pub async fn poll_ephemeral_relay(
+        &mut self,
+        node: &NodeEndpoint,
+        dm_channel: ChannelId,
+    ) -> Result<Vec<DecryptedLocalMessage>, DaemonError> {
+        let (pid, my_id) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            (s.profile_id, s.identity.rune_id())
+        };
+        let res = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            self.node_client
+                .poll_ephemeral_relay(node, &s.identity, &my_id)
+                .await
+        };
+        let packets = self.handle_node_result(res).await?;
+
+        let mut verified_events = Vec::new();
+        if let Some(p2p) = self.p2p.as_ref() {
+            for pkt in packets {
+                if let Ok(ev) = p2p
+                    .verify_relayed_request(my_id, pkt.sender, &pkt.payload)
+                    .await
+                {
+                    verified_events.push(ev);
+                }
+            }
+        }
+
+        let msgs = self
+            .process_p2p_event_batch(verified_events, dm_channel)
+            .await?;
+
+        // Opportunistically drain queued Shadow/Secret outbox items for any peer who just came online!
+        let outbox_peers: BTreeSet<RuneId> = self
+            .profiles
+            .storage()
+            .list_outbox(pid)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| matches!(i.privacy_level, PrivacyLevel::Shadow | PrivacyLevel::Secret))
+            .filter_map(|i| i.recipient_pubkey)
+            .collect();
+        for peer in outbox_peers {
+            let _ = self.drain_p2p_outbox(&peer).await;
+        }
+
+        Ok(msgs)
     }
 
     /// Drains incoming direct P2P messages (`Shadow`/`Secret`/`SuperSecret`, Group DMs,
@@ -4712,9 +5123,16 @@ impl DaemonEngine {
                 drained.push(ev);
             }
         }
+        self.process_p2p_event_batch(drained, dm_channel).await
+    }
 
+    async fn process_p2p_event_batch(
+        &mut self,
+        events: Vec<IncomingP2pEvent>,
+        dm_channel: ChannelId,
+    ) -> Result<Vec<DecryptedLocalMessage>, DaemonError> {
         let mut received = Vec::new();
-        for ev in drained {
+        for ev in events {
             match ev {
                 IncomingP2pEvent::BurnSuperSecret { sender_rune_id } => {
                     let is_allowed = self.profiles.active_session().is_some_and(|s| {
@@ -4784,10 +5202,12 @@ impl DaemonEngine {
                     }
 
                     // Reject unsolicited P2P DMs from strangers (friends-only by Rune link!).
+                    let mut created_chat_event = None;
+                    let mut should_save_graph = false;
                     let (chat_level, wire_body) = {
                         let s = self
                             .profiles
-                            .active_session()
+                            .active_session_mut()
                             .ok_or(DaemonError::ProfileLocked)?;
                         let is_friend = s.social_graph.friends.contains_key(&sender_rune_id)
                             || sender_rune_id == s.identity.rune_id();
@@ -4806,7 +5226,38 @@ impl DaemonEngine {
                                 PrivacyLevel::SuperSecret
                             } else if let Some(rec) = s.social_graph.dm_chats.get(&cid) {
                                 rec.chat_level
+                            } else if privacy_level == PrivacyLevel::SuperSecret {
+                                self.ephemeral_super_secret_chats
+                                    .insert(cid, sender_rune_id);
+                                s.super_secret_sessions.entry(sender_rune_id).or_default();
+                                created_chat_event = Some(DaemonEvent::DmChatCreated {
+                                    chat_id: cid,
+                                    peer: sender_rune_id,
+                                    chat_level: PrivacyLevel::SuperSecret,
+                                    title: None,
+                                });
+                                PrivacyLevel::SuperSecret
                             } else {
+                                s.social_graph.dm_chats.insert(
+                                    cid,
+                                    DmChatRecord {
+                                        chat_id: cid,
+                                        peer: sender_rune_id,
+                                        chat_level: privacy_level,
+                                        title: None,
+                                        local_alias: None,
+                                        pinned: false,
+                                        sort_order: 0,
+                                        created_at: timestamp,
+                                    },
+                                );
+                                should_save_graph = true;
+                                created_chat_event = Some(DaemonEvent::DmChatCreated {
+                                    chat_id: cid,
+                                    peer: sender_rune_id,
+                                    chat_level: privacy_level,
+                                    title: None,
+                                });
                                 privacy_level
                             }
                         } else if let Some(f) = s.social_graph.friends.get(&sender_rune_id) {
@@ -4819,6 +5270,12 @@ impl DaemonEngine {
                         }
                         (chat_level, wb)
                     };
+                    if should_save_graph {
+                        let _ = self.profiles.save_active_social_graph(unix_now()).await;
+                    }
+                    if let Some(ev) = created_chat_event {
+                        let _ = self.events_tx.send(ev);
+                    }
 
                     if wire_body.expires_at.is_some_and(|exp| exp <= unix_now()) {
                         continue;
@@ -4844,7 +5301,7 @@ impl DaemonEngine {
                         )
                         .await?;
 
-                    // Send automatic DeliveryReceipt (`Delivered`) for non-SuperSecret P2P DMs best-effort!
+                    // Send automatic DeliveryReceipt (`Delivered`, NOT `Read`) for non-SuperSecret P2P DMs!
                     if privacy_level != PrivacyLevel::SuperSecret {
                         let _ = self
                             .send_peer_chat_control(
@@ -4867,6 +5324,8 @@ impl DaemonEngine {
                         privacy_level,
                         body: wire_body.body.clone(),
                         created_at: timestamp,
+                        expires_at: wire_body.expires_at,
+                        receipt_status: None,
                     });
 
                     received.push(DecryptedLocalMessage {
@@ -4879,6 +5338,7 @@ impl DaemonEngine {
                         created_at: timestamp,
                         edited_at: None,
                         is_deleted: false,
+                        expires_at: wire_body.expires_at,
                     });
                 }
             }
@@ -5050,6 +5510,17 @@ impl DaemonEngine {
                             expires_at,
                         )
                         .await?;
+                    self.send_peer_control_or_mailbox(
+                        &item.sender_pubkey,
+                        PeerChatControlKind::DeliveryReceipt {
+                            scope_id: scope_id.clone(),
+                            msg_id,
+                            status: ReceiptStatus::Delivered,
+                            at: unix_now(),
+                        },
+                        true,
+                    )
+                    .await;
                     dms.push(DecryptedLocalMessage {
                         msg_id,
                         scope_id,
@@ -5060,6 +5531,7 @@ impl DaemonEngine {
                         created_at,
                         edited_at: None,
                         is_deleted: false,
+                        expires_at,
                     });
                 }
             }

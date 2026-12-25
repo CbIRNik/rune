@@ -1,7 +1,8 @@
-import React from 'react';
-import { Lock, Plus, Server } from 'lucide-react';
+import React, { useState } from 'react';
+import { Lock, LogOut, Plus, Server, Settings, Users } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { Guild } from '../types/rune';
+import { ContextMenu, ContextMenuState } from './ContextMenu';
 import { GuildMark, RuneBrandMark } from './RuneEmblem';
 
 interface GuildRailProps {
@@ -12,6 +13,8 @@ interface GuildRailProps {
   externalNodesCount: number;
   onSelectDmMode: () => void;
   onSelectGuild: (guildId: string) => void;
+  onManageGuild: (guildId: string) => void;
+  onLeaveGuild: (guildId: string) => void;
   onOpenAddServer: () => void;
   onOpenNodes: () => void;
   onLockApp: () => void;
@@ -25,11 +28,14 @@ export const GuildRail: React.FC<GuildRailProps> = ({
   externalNodesCount,
   onSelectDmMode,
   onSelectGuild,
+  onManageGuild,
+  onLeaveGuild,
   onOpenAddServer,
   onOpenNodes,
   onLockApp,
 }) => {
   const { locale, t } = useI18n();
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
 
   return (
     <nav className="guild-rail" aria-label={t('serversAria')}>
@@ -62,6 +68,35 @@ export const GuildRail: React.FC<GuildRailProps> = ({
                 type="button"
                 className={`rail-circle-btn ${isActive ? 'active' : ''}`}
                 onClick={() => onSelectGuild(guild.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setCtxMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    items: [
+                      {
+                        id: 'open-g',
+                        label: guild.localAlias || guild.name,
+                        icon: <Users size={13} />,
+                        onClick: () => onSelectGuild(guild.id),
+                      },
+                      {
+                        id: 'manage-g',
+                        label: t('guildManageTitle'),
+                        icon: <Settings size={13} color="var(--gold-hover)" />,
+                        onClick: () => onManageGuild(guild.id),
+                      },
+                      {
+                        id: 'leave-g',
+                        label: locale === 'en' ? 'Leave guild' : 'Покинуть гильдию',
+                        icon: <LogOut size={13} />,
+                        danger: true,
+                        dividerBefore: true,
+                        onClick: () => onLeaveGuild(guild.id),
+                      },
+                    ],
+                  });
+                }}
                 title={guild.name}
               >
                 <GuildMark seed={guild.runeSeed} size={23} active={isActive} />
@@ -105,6 +140,7 @@ export const GuildRail: React.FC<GuildRailProps> = ({
           <Lock size={15} />
         </button>
       </div>
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </nav>
   );
 };

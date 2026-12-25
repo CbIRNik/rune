@@ -6,6 +6,7 @@ import {
   CheckCheck,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -13,22 +14,23 @@ import {
   FileUp,
   Flame,
   Forward,
-  HardDriveUpload,
   Hash,
   KeyRound,
   Lock,
   MessageSquareReply,
   Mic,
+  MonitorUp,
   PanelRight,
   Paperclip,
   Pause,
   Pencil,
+  Phone,
+  PhoneOff,
   Play,
   Plus,
   Radio,
   Search,
   Server,
-  ShieldAlert,
   Trash2,
   UserPlus,
   Users,
@@ -44,12 +46,14 @@ import {
   GroupChat,
   GuildChannel,
   LocalProfile,
+  MessageAttachment,
   PRIVACY_RANK,
   PrivacyLevel,
   ScreenStreamConfig,
   StreamQualityPreset,
   VoiceNote,
 } from '../types/rune';
+import { ContextMenu, ContextMenuItem, ContextMenuState } from './ContextMenu';
 import { PrivacyIcon } from './PrivacyIcon';
 import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark, RuneBrandMark } from './RuneEmblem';
@@ -65,6 +69,7 @@ interface ChatHallProps {
   groupChat: GroupChat | null;
   messages: ChatMessage[];
   freshMessageId: string | null;
+  secretPinConfigured: boolean;
   secretUnlocked: boolean;
   antiSpyBlur: boolean;
   showMembers: boolean;
@@ -72,18 +77,22 @@ interface ChatHallProps {
   nodeLimitMb: number;
   mentionCandidates: string[];
   canDowngradeActiveGroup: boolean;
+  isInActiveCall: boolean;
   activeScreenStream: ActiveScreenStream | null;
   streamConfig: ScreenStreamConfig;
   activeVoiceChannelName: string;
   onSelectStreamPresetLive: (preset: StreamQualityPreset) => void;
   onOpenStreamSettings: () => void;
   onStopScreenStream: () => void;
+  onToggleCall: () => void;
+  onConfigureSecretPin: (password: string) => void;
   onUnlockSecretLayer: (password: string) => void;
   onLockSecretLayer: () => void;
   onToggleAntiSpyBlur: () => void;
   onForceEnableAntiSpyBlur: () => void;
   onBurnSuperSecret: (burnForBoth: boolean) => void;
   onDowngradeChatPrivacy: (newLevel: PrivacyLevel) => void;
+  onDeleteActiveDmChat?: () => void;
   onOpenSearch: () => void;
   onOpenAddServer: () => void;
   onOpenNewChat: () => void;
@@ -102,12 +111,20 @@ interface ChatHallProps {
     ttlSecs?: number | null,
   ) => void;
   onPickFile: (
-    fileInfo: { filename: string; sizeBytes: number; sizeLabel: string },
+    fileInfo: {
+      filename: string;
+      sizeBytes: number;
+      sizeLabel: string;
+      mimeType: string;
+      file?: File;
+    },
     privacyLevel: PrivacyLevel,
   ) => void;
+  onDownloadAttachment: (attachment: MessageAttachment, senderId: string) => void;
   onEditMessage: (msgId: string, newBody: string) => void;
   onDeleteMessage: (msgId: string) => void;
   onToggleMembers: () => void;
+  onNotify: (msg: string) => void;
 }
 
 function formatDuration(sec: number): string {
@@ -187,7 +204,9 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
   const [eqTick, setEqTick] = useState(0);
+  const [actualDuration, setActualDuration] = useState<number>(note.durationSec);
   const waveRef = useRef<HTMLDivElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const normalizedBars = useMemo(() => {
     const target = 36;
@@ -200,8 +219,76 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
     });
   }, [note.bars]);
 
+  // Bind real HTMLAudioElement when recorded audio data is present
+  useEffect(() => {
+    if (!note.audioDataUrl) {
+      audioRef.current = null;
+      return;
+    }
+    const audio = new Audio(note.audioDataUrl);
+    audio.preload = 'metadata';
+    audioRef.current = audio;
+
+    const onLoaded = () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        setActualDuration(audio.duration);
+      }
+    };
+    const onTimeUpdate = () => {
+      const dur =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : Math.max(note.durationSec, 1);
+      setProgress(Math.min(1, Math.max(0, audio.currentTime / dur)));
+      setEqTick((tick) => tick + 1);
+    };
+    const onEnded = () => {
+      setPlaying(false);
+      setProgress(0);
+      audio.currentTime = 0;
+    };
+    const onPause = () => {
+      if (audio.ended) return;
+      setPlaying(false);
+    };
+
+    audio.addEventListener('loadedmetadata', onLoaded);
+    audio.addEventListener('timeupdate', onTimeUpdate);
+    audio.addEventListener('ended', onEnded);
+    audio.addEventListener('pause', onPause);
+
+    return () => {
+      audio.pause();
+      audio.removeEventListener('loadedmetadata', onLoaded);
+      audio.removeEventListener('timeupdate', onTimeUpdate);
+      audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('pause', onPause);
+      audioRef.current = null;
+    };
+  }, [note.audioDataUrl, note.durationSec]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (audio) {
+      audio.playbackRate = speed;
+    }
+  }, [speed]);
+
   useEffect(() => {
     if (!playing || isScrubbing) return;
+    const audio = audioRef.current;
+    if (audio) {
+      const timer = window.setInterval(() => {
+        const dur =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration
+            : Math.max(actualDuration, 1);
+        setProgress(Math.min(1, Math.max(0, audio.currentTime / dur)));
+        setEqTick((tick) => tick + 1);
+      }, 60);
+      return () => window.clearInterval(timer);
+    }
+    // Demo fallback when no audioDataUrl is attached
     const totalMs = Math.max(note.durationSec, 1) * 1000;
     const stepMs = 60;
     const timer = window.setInterval(() => {
@@ -216,7 +303,42 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
       });
     }, stepMs);
     return () => window.clearInterval(timer);
-  }, [playing, isScrubbing, note.durationSec, speed]);
+  }, [playing, isScrubbing, note.durationSec, actualDuration, speed]);
+
+  const togglePlayback = () => {
+    const audio = audioRef.current;
+    if (audio) {
+      if (playing) {
+        audio.pause();
+        setPlaying(false);
+      } else {
+        audio.playbackRate = speed;
+        void audio
+          .play()
+          .then(() => setPlaying(true))
+          .catch(() => setPlaying(false));
+      }
+    } else {
+      setPlaying((p) => !p);
+    }
+  };
+
+  const seekToRatio = (ratio: number) => {
+    const clamped = Math.max(0, Math.min(1, ratio));
+    setProgress(clamped);
+    const audio = audioRef.current;
+    if (audio) {
+      const dur =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : Math.max(actualDuration, 1);
+      try {
+        audio.currentTime = clamped * dur;
+      } catch {
+        // Ignore seek errors before metadata loads.
+      }
+    }
+  };
 
   const computeRatio = (clientX: number): number => {
     const el = waveRef.current;
@@ -229,37 +351,38 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsScrubbing(true);
-    setProgress(computeRatio(e.clientX));
+    seekToRatio(computeRatio(e.clientX));
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = computeRatio(e.clientX);
     setHoverRatio(r);
     if (isScrubbing) {
-      setProgress(r);
+      seekToRatio(r);
     }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isScrubbing) {
-      setProgress(computeRatio(e.clientX));
+      seekToRatio(computeRatio(e.clientX));
       setIsScrubbing(false);
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
   };
 
-  const currentSec = Math.round(progress * note.durationSec);
+  const displayDuration = Math.max(1, Math.round(actualDuration || note.durationSec));
+  const currentSec = Math.round(progress * displayDuration);
   const timeDisplay =
     playing || progress > 0
-      ? `${formatDuration(currentSec)} / ${formatDuration(note.durationSec)}`
-      : formatDuration(note.durationSec);
+      ? `${formatDuration(currentSec)} / ${formatDuration(displayDuration)}`
+      : formatDuration(displayDuration);
 
   return (
     <div className={`voice-note-card ${playing ? 'playing' : ''}`}>
       <button
         type="button"
         className="voice-play-btn"
-        onClick={() => setPlaying((p) => !p)}
+        onClick={togglePlayback}
         aria-label={playing ? t('voicePause') : t('voicePlay')}
       >
         {playing ? <Pause size={13} /> : <Play size={13} style={{ marginLeft: 1 }} />}
@@ -271,7 +394,7 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
         role="slider"
         aria-label={t('voiceSeekAria')}
         aria-valuemin={0}
-        aria-valuemax={note.durationSec}
+        aria-valuemax={displayDuration}
         aria-valuenow={currentSec}
         tabIndex={0}
         onPointerDown={handlePointerDown}
@@ -282,9 +405,9 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
         }}
         onKeyDown={(e) => {
           if (e.key === 'ArrowRight') {
-            setProgress((p) => Math.min(1, p + 0.1));
+            seekToRatio(progress + 0.1);
           } else if (e.key === 'ArrowLeft') {
-            setProgress((p) => Math.max(0, p - 0.1));
+            seekToRatio(progress - 0.1);
           }
         }}
       >
@@ -324,7 +447,7 @@ const VoiceNoteCard: React.FC<{ note: VoiceNote }> = ({ note }) => {
             className="voice-hover-tip"
             style={{ left: `${Math.min(92, Math.max(8, hoverRatio * 100))}%` }}
           >
-            {formatDuration(Math.round(hoverRatio * note.durationSec))}
+            {formatDuration(Math.round(hoverRatio * displayDuration))}
           </span>
         )}
       </div>
@@ -351,6 +474,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   groupChat,
   messages,
   freshMessageId,
+  secretPinConfigured,
   secretUnlocked,
   antiSpyBlur,
   showMembers,
@@ -358,18 +482,22 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   nodeLimitMb,
   mentionCandidates,
   canDowngradeActiveGroup,
+  isInActiveCall,
   activeScreenStream,
   streamConfig,
   activeVoiceChannelName,
   onSelectStreamPresetLive,
   onOpenStreamSettings,
   onStopScreenStream,
+  onToggleCall,
+  onConfigureSecretPin,
   onUnlockSecretLayer,
   onLockSecretLayer,
   onToggleAntiSpyBlur,
   onForceEnableAntiSpyBlur,
   onBurnSuperSecret,
   onDowngradeChatPrivacy,
+  onDeleteActiveDmChat,
   onOpenSearch,
   onOpenAddServer,
   onOpenNewChat,
@@ -379,9 +507,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onSendMessage,
   onSendVoiceNote,
   onPickFile,
+  onDownloadAttachment,
   onEditMessage,
   onDeleteMessage,
   onToggleMembers,
+  onNotify,
 }) => {
   const { locale, t, privacyMeta, statusLabel, ttlOptions, formatBytes, formatRemainingTtl } =
     useI18n();
@@ -403,13 +533,49 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [liveEqBars, setLiveEqBars] = useState<number[]>([]);
+  const [msgContextMenu, setMsgContextMenu] = useState<ContextMenuState | null>(null);
   const capturedWaveformRef = useRef<number[]>([]);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordStartedAtRef = useRef<number>(0);
 
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const burnMenuRef = useRef<HTMLDivElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const ttlMenuRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const cleanupAudioRecorder = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stop error.
+      }
+    }
+    mediaRecorderRef.current = null;
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) track.stop();
+      mediaStreamRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    analyserRef.current = null;
+    audioChunksRef.current = [];
+  };
+
+  useEffect(() => {
+    return () => {
+      cleanupAudioRecorder();
+    };
+  }, []);
 
   const chatFloor: PrivacyLevel =
     mode === 'guild'
@@ -434,6 +600,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     setShowBurnMenu(false);
     setShowAttachMenu(false);
     setShowTtlMenu(false);
+    setMsgContextMenu(null);
+    cleanupAudioRecorder();
     setIsRecording(false);
     setRecordSeconds(0);
   }, [chatFloor, scopeKey]);
@@ -475,21 +643,28 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   useEffect(() => {
     if (!isRecording) return;
     const secTimer = window.setInterval(() => {
-      setRecordSeconds((s) => s + 1);
-    }, 1000);
-    let phase = 0;
+      const elapsed = Math.max(1, Math.round((Date.now() - recordStartedAtRef.current) / 1000));
+      setRecordSeconds(elapsed);
+    }, 300);
+    const freqBuf = new Uint8Array(64);
     const eqTimer = window.setInterval(() => {
-      phase += 0.45;
-      const speechPulse = 0.55 + 0.45 * Math.sin(phase * 0.7) * Math.cos(phase * 0.31);
-      const nextBars = Array.from({ length: 28 }, (_, i) => {
-        const envelope = Math.sin(((i + 1) / 29) * Math.PI);
-        const ripple = 0.5 + 0.5 * Math.sin(phase * 1.4 + i * 0.55);
-        const val = Math.round(14 + 80 * envelope * (0.35 + 0.65 * speechPulse * ripple));
-        return Math.max(14, Math.min(96, val));
-      });
+      const analyser = analyserRef.current;
+      let nextBars: number[];
+      if (analyser) {
+        analyser.getByteFrequencyData(freqBuf);
+        nextBars = Array.from({ length: 28 }, (_, i) => {
+          const bin = Math.min(freqBuf.length - 1, Math.floor((i / 28) * 36) + 1);
+          const amp = freqBuf[bin] / 255;
+          return Math.max(14, Math.min(96, Math.round(14 + amp * 82)));
+        });
+        const avg = nextBars.reduce((acc, v) => acc + v, 0) / nextBars.length;
+        capturedWaveformRef.current.push(Math.round(avg));
+      } else {
+        nextBars = Array.from({ length: 28 }, () => 18 + Math.round(Math.random() * 24));
+        capturedWaveformRef.current.push(nextBars[14]);
+      }
       setLiveEqBars(nextBars);
-      capturedWaveformRef.current.push(nextBars[14]);
-    }, 120);
+    }, 90);
     return () => {
       window.clearInterval(secTimer);
       window.clearInterval(eqTimer);
@@ -516,18 +691,79 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     setDraft((prev) => prev.replace(/@([A-Za-zА-Яа-яЁё0-9_-]*)$/, `@${name} `));
   };
 
-  const superSecretBlockedOffline =
-    mode === 'dm' && selectedMsgType === 'super_secret' && dmChat?.peerStatus === 'offline';
+  const handleStartRecording = async () => {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      onNotify(
+        locale === 'en'
+          ? 'Microphone recording is unavailable in this environment'
+          : 'Запись с микрофона недоступна в этой среде',
+      );
+      return;
+    }
 
-  const handleStartRecording = () => {
-    if (superSecretBlockedOffline) return;
-    capturedWaveformRef.current = [];
-    setIsRecording(true);
-    setRecordSeconds(1);
-    setLiveEqBars(Array.from({ length: 28 }, (_, i) => 22 + Math.round(Math.sin(i * 0.4) * 32 + 24)));
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 128;
+          analyser.smoothingTimeConstant = 0.7;
+          source.connect(analyser);
+          audioCtxRef.current = ctx;
+          analyserRef.current = analyser;
+        }
+      } catch {
+        // Proceed with recording even if AudioContext is restricted.
+      }
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+        'audio/webm',
+      ];
+      const mimeType = preferredTypes.find(
+        (mt) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(mt),
+      );
+      const recorder = new MediaRecorder(stream, {
+        ...(mimeType ? { mimeType } : {}),
+        audioBitsPerSecond: 24000,
+      });
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+      mediaRecorderRef.current = recorder;
+      capturedWaveformRef.current = [];
+      recordStartedAtRef.current = Date.now();
+      recorder.start(250);
+      setIsRecording(true);
+      setRecordSeconds(1);
+      setLiveEqBars(Array.from({ length: 28 }, () => 18));
+    } catch {
+      cleanupAudioRecorder();
+      onNotify(
+        locale === 'en'
+          ? 'Microphone permission denied — allow access in System Settings'
+          : 'Нет доступа к микрофону — разрешите доступ в настройках системы',
+      );
+    }
   };
 
   const handleCancelRecording = () => {
+    cleanupAudioRecorder();
     setIsRecording(false);
     setRecordSeconds(0);
     setLiveEqBars([]);
@@ -535,16 +771,57 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   };
 
   const handleFinishRecording = () => {
-    const duration = Math.max(1, recordSeconds);
-    const raw = capturedWaveformRef.current;
+    const recorder = mediaRecorderRef.current;
+    const duration = Math.max(
+      1,
+      Math.round((Date.now() - recordStartedAtRef.current) / 1000) || recordSeconds,
+    );
+    const raw = [...capturedWaveformRef.current];
     const bars = Array.from({ length: 36 }, (_, i) => {
-      if (raw.length >= 6) {
+      if (raw.length >= 4) {
         const idx = Math.floor((i / 36) * raw.length);
-        return raw[idx] ?? 42;
+        return Math.max(14, Math.min(96, raw[idx] ?? 36));
       }
       return Math.max(16, Math.min(92, Math.round(28 + Math.sin(i * 0.55) * 34 + ((i * 17) % 24))));
     });
-    onSendVoiceNote({ id: `vn-${Date.now()}`, durationSec: duration, bars }, selectedMsgType, ttlSecs);
+    const sendLevel = selectedMsgType;
+    const sendTtl = ttlSecs;
+
+    const finalizeBlob = (blob: Blob) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const audioDataUrl = typeof reader.result === 'string' ? reader.result : undefined;
+        onSendVoiceNote(
+          { id: `vn-${Date.now()}`, durationSec: duration, bars, audioDataUrl },
+          sendLevel,
+          sendTtl,
+        );
+      };
+      reader.readAsDataURL(blob);
+    };
+
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.onstop = () => {
+        const mime = recorder.mimeType || 'audio/webm';
+        const blob = new Blob(audioChunksRef.current, { type: mime });
+        cleanupAudioRecorder();
+        if (blob.size > 0) {
+          finalizeBlob(blob);
+        } else {
+          onNotify(
+            locale === 'en' ? 'Empty recording discarded' : 'Пустая запись отменена',
+          );
+        }
+      };
+      try {
+        recorder.stop();
+      } catch {
+        cleanupAudioRecorder();
+      }
+    } else {
+      cleanupAudioRecorder();
+    }
+
     setIsRecording(false);
     setRecordSeconds(0);
     setLiveEqBars([]);
@@ -553,7 +830,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (superSecretBlockedOffline) return;
     if (isRecording) {
       handleFinishRecording();
       return;
@@ -708,6 +984,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 filename: file.name,
                 sizeBytes: file.size,
                 sizeLabel: formatBytes(file.size),
+                mimeType: file.type || 'application/octet-stream',
+                file,
               },
               selectedMsgType,
             );
@@ -772,6 +1050,45 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         </div>
 
         <div className="chat-topbar-right">
+          {(mode === 'dm' || mode === 'group') && (
+            <>
+              <button
+                type="button"
+                className={`icon-btn ${isInActiveCall ? 'active' : ''}`}
+                onClick={onToggleCall}
+                title={
+                  isInActiveCall
+                    ? locale === 'en'
+                      ? 'End call'
+                      : 'Завершить звонок'
+                    : locale === 'en'
+                      ? 'Start voice call'
+                      : 'Позвонить'
+                }
+                style={
+                  isInActiveCall
+                    ? { color: 'var(--status-online)', borderColor: 'rgba(63, 175, 108, 0.45)' }
+                    : undefined
+                }
+              >
+                {isInActiveCall ? <PhoneOff size={14.5} /> : <Phone size={14.5} />}
+              </button>
+
+              <button
+                type="button"
+                className={`icon-btn ${activeScreenStream ? 'active' : ''}`}
+                onClick={onOpenStreamSettings}
+                title={
+                  activeScreenStream
+                    ? t('streamSettingsBtn')
+                    : t('screenShareStart')
+                }
+              >
+                <MonitorUp size={14.5} />
+              </button>
+            </>
+          )}
+
           <button
             type="button"
             className="icon-btn"
@@ -780,6 +1097,17 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           >
             <Search size={14.5} />
           </button>
+
+          {mode === 'dm' && dmChat && onDeleteActiveDmChat && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onDeleteActiveDmChat}
+              title={locale === 'en' ? 'Delete chat' : 'Удалить чат'}
+            >
+              <Trash2 size={14} />
+            </button>
+          )}
 
           {(chatFloor === 'secret' || chatFloor === 'super_secret') && !isSecretLocked && (
             <button
@@ -877,26 +1205,57 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             className="secret-gate-card"
             onSubmit={(e) => {
               e.preventDefault();
-              onUnlockSecretLayer(secretPassword || 'unlock');
+              const pwd = secretPassword.trim();
+              if (!pwd) return;
+              if (!secretPinConfigured) {
+                onConfigureSecretPin(pwd);
+              } else {
+                onUnlockSecretLayer(pwd);
+              }
               setSecretPassword('');
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'center' }}>
               <RuneBrandMark size={30} />
             </div>
-            <h3>{t('secretChatHeading')}</h3>
-            <p>{t('secretChatPrompt')}</p>
+            <h3>
+              {!secretPinConfigured
+                ? locale === 'en'
+                  ? 'Set Secret Layer PIN'
+                  : 'Задайте пароль секретного слоя'
+                : t('secretChatHeading')}
+            </h3>
+            <p>
+              {!secretPinConfigured
+                ? locale === 'en'
+                  ? 'Secret chats are encrypted with a separate RAM-only local password.'
+                  : 'Секретные чаты шифруются отдельным локальным паролем, который хранится только в оперативной памяти.'
+                : t('secretChatPrompt')}
+            </p>
             <input
               type="password"
               className="field-input"
               value={secretPassword}
               onChange={(e) => setSecretPassword(e.target.value)}
-              placeholder={t('secretLayerPlaceholder')}
+              placeholder={
+                !secretPinConfigured ? t('newPasswordPlaceholder') : t('secretLayerPlaceholder')
+              }
               autoFocus
             />
-            <button type="submit" className="btn-primary" style={{ width: '100%', marginTop: 12 }}>
+            <button
+              type="submit"
+              className="btn-primary"
+              style={{ width: '100%', marginTop: 12 }}
+              disabled={!secretPassword.trim()}
+            >
               <KeyRound size={14} />
-              <span>{t('openBtn')}</span>
+              <span>
+                {!secretPinConfigured
+                  ? locale === 'en'
+                    ? 'Set PIN & Open'
+                    : 'Задать пароль и открыть'
+                  : t('openBtn')}
+              </span>
             </button>
           </form>
         </div>
@@ -932,11 +1291,76 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 const isEditing = editingId === msg.id;
                 const isFresh = msg.id === freshMessageId;
                 const forwardAllowed = canForwardMessage(msg.privacyLevel);
+                const hasTtl = typeof msg.expiresAtMs === 'number';
+
+                const openMsgContextMenu = (e: React.MouseEvent) => {
+                  e.preventDefault();
+                  const items: ContextMenuItem[] = [
+                    {
+                      id: 'reply',
+                      label: t('replyTitle'),
+                      icon: <MessageSquareReply size={13} />,
+                      onClick: () =>
+                        setReplyTo({
+                          senderName: msg.senderName,
+                          excerpt: msg.voiceNote
+                            ? `${t('voiceMessageLabel')} (${formatDuration(msg.voiceNote.durationSec)})`
+                            : msg.attachment
+                              ? msg.attachment.filename
+                              : msg.body.length > 56
+                                ? `${msg.body.slice(0, 56)}…`
+                                : msg.body,
+                        }),
+                    },
+                    {
+                      id: 'forward',
+                      label: t('forwardTitle'),
+                      icon: <Forward size={13} />,
+                      disabled: !forwardAllowed,
+                      onClick: () => {
+                        if (forwardAllowed) onForwardMessage(msg);
+                      },
+                    },
+                  ];
+                  if (msg.body) {
+                    items.push({
+                      id: 'copy',
+                      label: t('copy'),
+                      icon: <Copy size={13} />,
+                      onClick: () => {
+                        navigator.clipboard?.writeText(msg.body).catch(() => {});
+                        onNotify(t('copied'));
+                      },
+                    });
+                  }
+                  if (isOwn && msg.body) {
+                    items.push({
+                      id: 'edit',
+                      label: t('editTitle'),
+                      icon: <Pencil size={13} />,
+                      dividerBefore: true,
+                      onClick: () => {
+                        setEditingId(msg.id);
+                        setEditDraft(msg.body);
+                      },
+                    });
+                  }
+                  items.push({
+                    id: 'delete',
+                    label: t('deleteTitle'),
+                    icon: <Trash2 size={13} />,
+                    danger: true,
+                    dividerBefore: !(isOwn && msg.body),
+                    onClick: () => onDeleteMessage(msg.id),
+                  });
+                  setMsgContextMenu({ x: e.clientX, y: e.clientY, items });
+                };
 
                 return (
                   <article
                     key={msg.id}
-                    className={`msg-row ${isFresh ? 'fresh' : ''} ${isEditing ? 'editing' : ''}`}
+                    className={`msg-row ${isFresh ? 'fresh' : ''} ${isEditing ? 'editing' : ''} ${hasTtl ? 'ttl-message' : ''}`}
+                    onContextMenu={openMsgContextMenu}
                   >
                     <AvatarMark
                       name={msg.senderName}
@@ -1092,6 +1516,17 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                                   : ''}
                             </div>
                           </div>
+                          {(msg.attachment.dataUrl || msg.attachment.blobRefJson) && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 28, height: 28, flexShrink: 0 }}
+                              title={locale === 'en' ? 'Download file' : 'Скачать файл'}
+                              onClick={() => onDownloadAttachment(msg.attachment!, msg.senderId)}
+                            >
+                              <Download size={13.5} />
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1183,15 +1618,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 </div>
               )}
 
-              {superSecretBlockedOffline && (
-                <div className="composer-warn-strip">
-                  <ShieldAlert size={13.5} color="var(--priv-super)" />
-                  <span>
-                    {dmChat?.peerName} {t('superSecretOfflineWarn')}
-                  </span>
-                </div>
-              )}
-
               {replyTo && (
                 <div className="composer-reply-strip">
                   <span>
@@ -1267,26 +1693,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                               <FileUp size={13.5} color="var(--gold-hover)" />
                             </span>
                             <span className="msg-type-item-label">{t('pickFromDisk')}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="msg-type-item"
-                            onClick={() => {
-                              setShowAttachMenu(false);
-                              onPickFile(
-                                {
-                                  filename: 'rune-release-v2.bundle',
-                                  sizeBytes: 84 * 1024 * 1024,
-                                  sizeLabel: `84.0 ${t('mbUnit')}`,
-                                },
-                                selectedMsgType,
-                              );
-                            }}
-                          >
-                            <span className="msg-type-item-icon">
-                              <HardDriveUpload size={13.5} color="var(--priv-shadow)" />
-                            </span>
-                            <span className="msg-type-item-label">{t('testLargeFile')}</span>
                           </button>
                         </div>
                       )}
@@ -1382,16 +1788,13 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     <input
                       className="composer-input"
                       value={draft}
-                      disabled={superSecretBlockedOffline}
                       onChange={(e) => setDraft(e.target.value)}
                       placeholder={
-                        superSecretBlockedOffline
-                          ? t('waitingPeerOnline')
-                          : mode === 'guild'
-                            ? `${t('writeInChannel')} #${channel?.name ?? ''}`
-                            : mode === 'group' && groupChat
-                              ? `${t('writeInGroup')} ${groupChat.localAlias || groupChat.name}`
-                              : `${t('writeToPeer')} ${dmChat?.peerName ?? ''}`
+                        mode === 'guild'
+                          ? `${t('writeInChannel')} #${channel?.name ?? ''}`
+                          : mode === 'group' && groupChat
+                            ? `${t('writeInGroup')} ${groupChat.localAlias || groupChat.name}`
+                            : `${t('writeToPeer')} ${dmChat?.peerName ?? ''}`
                       }
                     />
 
@@ -1442,8 +1845,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       type="button"
                       className="icon-btn"
                       style={{ width: 34, height: 34 }}
-                      disabled={superSecretBlockedOffline}
-                      onClick={handleStartRecording}
+                      onClick={() => void handleStartRecording()}
                       title={t('recordVoiceTitle')}
                     >
                       <Mic size={15} />
@@ -1452,7 +1854,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     <button
                       type="submit"
                       className="send-circle-btn"
-                      disabled={!draft.trim() || superSecretBlockedOffline}
+                      disabled={!draft.trim()}
                       title={t('sendTitle')}
                     >
                       <ArrowUp size={16} strokeWidth={1.85} />
@@ -1464,6 +1866,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           </form>
         </>
       )}
+
+      <ContextMenu menu={msgContextMenu} onClose={() => setMsgContextMenu(null)} />
     </main>
   );
 };

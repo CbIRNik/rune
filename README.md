@@ -47,25 +47,25 @@
 
 ### Linux (Ubuntu / Debian)
 ```bash
-sudo apt install ./Rune-0.1.2-linux-x86_64.deb
+sudo apt install ./Rune-0.1.3-linux-x86_64.deb
 rune
 ```
 Для портативного архива:
 ```bash
-tar -xzf Rune-0.1.2-linux-x86_64.tar.gz
-cd Rune-0.1.2-linux-x86_64 && ./run.sh
+tar -xzf Rune-0.1.3-linux-x86_64.tar.gz
+cd Rune-0.1.3-linux-x86_64 && ./run.sh
 ```
 *(На Linux требуются системные библиотеки `libgtk-3-0` и `libwebkit2gtk-4.1-0`.)*
 
 ### Windows 10 / 11
-1. Распакуйте `Rune-0.1.2-windows-x86_64.zip` в любую папку (например `C:\Rune`).
+1. Распакуйте `Rune-0.1.3-windows-x86_64.zip` в любую папку (например `C:\Rune`).
 2. Запустите `rune.exe` (использует встроенный в Windows Microsoft Edge WebView2).
 
 ### Универсальный релиз (любая ОС и архитектура)
 Подходит для запуска на любой платформе (macOS, Linux, Windows, BSD, ARM) в связке с локальным `rune daemon` или `rune-daemon`:
 ```bash
-tar -xzf Rune-0.1.2-universal.tar.gz
-cd Rune-0.1.2-universal
+tar -xzf Rune-0.1.3-universal.tar.gz
+cd Rune-0.1.3-universal
 node serve-web.mjs
 # Откройте http://127.0.0.1:5174 и подключите токен из ipc.token
 ```
@@ -82,13 +82,14 @@ shasum -a 256 -c SHA256SUMS.txt
 Бинарник `rune` работает в трёх режимах:
 
 ```bash
-rune                      # Запуск нативного десктопного GUI (+ встроенные daemon и local-node)
+rune                      # Запуск нативного десктопного GUI (+ встроенный rune-daemon)
 rune daemon [OPTIONS]     # Запуск локального headless-демона (127.0.0.1 + 0600 Bearer-токен)
 rune node init --mode public --data-dir ./node-data
 rune node run --config ./node.toml
+sudo rune-node update     # Обновление серверной ноды 1 командой (Ed25519 + BLAKE3 + бэкап SQLite)
 ```
 
-После `rune node init` генерируется ссылка `rune://node/...`, которую можно добавить в **Настройки → Для продвинутых** у себя и друзей.
+После `rune node init` генерируется ссылка `rune://node/...`, которую можно добавить в **Подключённые ноды** (иконка сервера в левой панели) по ссылке или прямому адресу `http://<ip>:8445`. Для автоматического обновления ноды включите `auto_update = true` в `node.toml` или используйте `rune-node-update.timer`.
 
 ---
 
@@ -101,11 +102,12 @@ rune/
 ├── crates/
 │   ├── rune-proto/      # Типы протокола, шифрованные конверты, GuildConfig, GroupConfig, IPC-контракт
 │   ├── rune-core/       # BIP-39, Ed25519/X25519, OpenMLS, Argon2id lock, Vault, 4 уровня приватности
-│   ├── rune-node/       # Zero-knowledge серверная нода (HTTP/WS + iroh QUIC + SQLite + blob-хранилище)
+│   ├── rune-updater/    # Гибридные автообновления (GitHub + P2P, Ed25519 + BLAKE3 + SHA-256)
+│   ├── rune-node/       # Zero-knowledge серверная нода (HTTP/WS + iroh QUIC + SQLite + RAM-only relay)
 │   └── rune-daemon/     # Локальный E2EE/P2P демон, зашифрованная SQLite, защищённый loopback IPC
 ├── apps/
 │   ├── web/             # Продакшен-фронтенд (Vite + React + TypeScript + WebGL2 3D rune-gen)
-│   └── desktop/         # Нативное multi-call приложение (tao + wry + встроенные daemon & local-node)
+│   └── desktop/         # Нативное multi-call приложение (tao + wry + встроенный rune-daemon)
 ├── packaging/
 │   ├── macos/           # Info.plist, генератор иконок (.icns/.png/.ico), build-dmg.sh
 │   ├── linux/           # rune.desktop, сборщик .tar.gz и .deb (build-linux.sh)

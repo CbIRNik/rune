@@ -9,6 +9,8 @@ import {
   HeadphoneOff,
   Headphones,
   Lock,
+  LogOut,
+  MessageSquare,
   Mic,
   MicOff,
   MonitorUp,
@@ -21,6 +23,7 @@ import {
   Signal,
   SlidersHorizontal,
   Smartphone,
+  Trash2,
   UserMinus,
   UserPlus,
   Users,
@@ -39,6 +42,7 @@ import {
   StreamQualityPreset,
 } from '../types/rune';
 import { ActiveChatMode } from './ChatHall';
+import { ContextMenu, ContextMenuState } from './ContextMenu';
 import { PrivacyIcon } from './PrivacyIcon';
 import { AvatarMark } from './RuneEmblem';
 
@@ -53,6 +57,7 @@ interface ChannelSidebarProps {
   activeGroupId: string | null;
   currentUser: LocalProfile;
   joinedVoiceChannelId: string | null;
+  activeVoiceLabel?: string;
   micMuted: boolean;
   deafened: boolean;
   screenSharing: boolean;
@@ -70,7 +75,9 @@ interface ChannelSidebarProps {
   onToggleMic: () => void;
   onToggleDeafen: () => void;
   onSelectDm: (dmId: string) => void;
+  onDeleteDmChat: (chat: DirectChat) => void;
   onSelectGroup: (groupId: string) => void;
+  onLeaveGroup: (groupId: string) => void;
   onOpenNewChat: (preselectedPeerId?: string) => void;
   onOpenCreateGroup: () => void;
   onOpenAddServer: () => void;
@@ -96,6 +103,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   activeGroupId,
   currentUser,
   joinedVoiceChannelId,
+  activeVoiceLabel,
   micMuted,
   deafened,
   screenSharing,
@@ -113,7 +121,9 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onToggleMic,
   onToggleDeafen,
   onSelectDm,
+  onDeleteDmChat,
   onSelectGroup,
+  onLeaveGroup,
   onOpenNewChat,
   onOpenCreateGroup,
   onOpenAddServer,
@@ -132,6 +142,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   const [showQosPopover, setShowQosPopover] = useState(false);
   const [volumePeerId, setVolumePeerId] = useState<string | null>(null);
   const [friendMenuId, setFriendMenuId] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [expandedPeers, setExpandedPeers] = useState<Record<string, boolean>>({
     tormund: true,
     freya: true,
@@ -523,6 +534,35 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                             : undefined,
                         }}
                         onClick={() => onSelectGroup(grp.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setCtxMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            items: [
+                              {
+                                id: 'open-grp',
+                                label: locale === 'en' ? 'Open group' : 'Открыть группу',
+                                icon: <MessageSquare size={13} />,
+                                onClick: () => onSelectGroup(grp.id),
+                              },
+                              {
+                                id: 'pin-grp',
+                                label: grp.pinned ? t('unpinGroup') : t('pinGroup'),
+                                icon: <Pin size={13} color="var(--gold-hover)" />,
+                                onClick: () => onPinGroup(grp.id),
+                              },
+                              {
+                                id: 'leave-grp',
+                                label: locale === 'en' ? 'Leave group' : 'Покинуть группу',
+                                icon: <LogOut size={13} />,
+                                danger: true,
+                                dividerBefore: true,
+                                onClick: () => onLeaveGroup(grp.id),
+                              },
+                            ],
+                          });
+                        }}
                       >
                         <div className="group-avatar-badge" style={{ borderColor: color }}>
                           <Users size={14} color={color} />
@@ -611,6 +651,48 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                   <div className="friend-tree-group" key={contact.id}>
                     <div
                       className={`friend-header-row ${!isExpanded && hasActiveChat ? 'has-active-collapsed' : ''}`}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setCtxMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          items: [
+                            {
+                              id: 'new-dm',
+                              label: `${t('newChatWith')} ${display}`,
+                              icon: <Plus size={13} color="var(--gold-hover)" />,
+                              onClick: () => onOpenNewChat(contact.id),
+                            },
+                            {
+                              id: 'pin-f',
+                              label: contact.pinned ? t('unpin') : t('pinTop'),
+                              icon: <Pin size={13} />,
+                              onClick: () => onPinFriend(contact.id),
+                            },
+                            {
+                              id: 'rename-f',
+                              label: t('renameLocal'),
+                              icon: <Edit3 size={13} />,
+                              onClick: () => onRenameFriendLocal(contact.id, display),
+                            },
+                            {
+                              id: 'block-f',
+                              label: t('addToBlacklist'),
+                              icon: <Ban size={13} />,
+                              danger: true,
+                              dividerBefore: true,
+                              onClick: () => onBlockFriend(contact.id),
+                            },
+                            {
+                              id: 'remove-f',
+                              label: t('removeFriend'),
+                              icon: <UserMinus size={13} />,
+                              danger: true,
+                              onClick: () => onRemoveFriend(contact.id),
+                            },
+                          ],
+                        });
+                      }}
                     >
                       <button
                         type="button"
@@ -762,6 +844,35 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                                   : undefined,
                               }}
                               onClick={() => onSelectDm(chat.id)}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                setCtxMenu({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  items: [
+                                    {
+                                      id: 'open-dm',
+                                      label: locale === 'en' ? 'Open chat' : 'Открыть чат',
+                                      icon: <MessageSquare size={13} />,
+                                      onClick: () => onSelectDm(chat.id),
+                                    },
+                                    {
+                                      id: 'new-peer-dm',
+                                      label: `${t('newChatWith')} ${display}`,
+                                      icon: <Plus size={13} color="var(--gold-hover)" />,
+                                      onClick: () => onOpenNewChat(contact.id),
+                                    },
+                                    {
+                                      id: 'del-dm',
+                                      label: locale === 'en' ? 'Delete chat' : 'Удалить чат',
+                                      icon: <Trash2 size={13} />,
+                                      danger: true,
+                                      dividerBefore: true,
+                                      onClick: () => onDeleteDmChat(chat),
+                                    },
+                                  ],
+                                });
+                              }}
                               title={`${display} · ${privacyMeta[chat.chatType].title}`}
                             >
                               <span className="dm-subrow-icon">
@@ -806,7 +917,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                   whiteSpace: 'nowrap',
                 }}
               >
-                {activeVoiceChannel?.name ?? t('voiceHallDefault')}
+                {activeVoiceLabel ?? activeVoiceChannel?.name ?? t('voiceHallDefault')}
               </span>
             </div>
             <div className="voice-bar-sub" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -1014,6 +1125,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           <Settings size={15} />
         </button>
       </div>
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </aside>
   );
 };

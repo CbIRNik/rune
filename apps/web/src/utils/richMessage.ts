@@ -1,0 +1,107 @@
+import { MessageAttachment, VoiceNote } from '../types/rune';
+
+/**
+ * Invisible sentinel prefix embedded inside the E2EE encrypted message body.
+ * Plain text messages without rich metadata are left untouched as raw UTF-8 strings.
+ */
+const RICH_PREFIX = '\u2063RUNE_RICH\u2063';
+
+export interface RichMessagePayload {
+  text?: string;
+  replyTo?: {
+    senderName: string;
+    excerpt: string;
+  };
+  forwardedFrom?: {
+    senderName: string | null;
+    originalTime: string;
+  };
+  voiceNote?: VoiceNote;
+  attachment?: MessageAttachment;
+}
+
+export interface DecodedRichMessage {
+  text: string;
+  replyTo?: {
+    senderName: string;
+    excerpt: string;
+  };
+  forwardedFrom?: {
+    senderName: string | null;
+    originalTime: string;
+  };
+  voiceNote?: VoiceNote;
+  attachment?: MessageAttachment;
+}
+
+export function encodeRichMessage(payload: RichMessagePayload): string {
+  const text = payload.text ?? '';
+  const hasMeta = Boolean(
+    payload.replyTo ||
+      payload.forwardedFrom ||
+      payload.voiceNote ||
+      payload.attachment,
+  );
+  if (!hasMeta) {
+    return text;
+  }
+  const compact: Record<string, unknown> = { t: text };
+  if (payload.replyTo) compact.r = payload.replyTo;
+  if (payload.forwardedFrom) compact.f = payload.forwardedFrom;
+  if (payload.voiceNote) compact.v = payload.voiceNote;
+  if (payload.attachment) compact.a = payload.attachment;
+  return `${RICH_PREFIX}${JSON.stringify(compact)}`;
+}
+
+export function decodeRichMessage(rawBody: string): DecodedRichMessage {
+  if (!rawBody || !rawBody.startsWith(RICH_PREFIX)) {
+    return { text: rawBody };
+  }
+  try {
+    const parsed = JSON.parse(rawBody.slice(RICH_PREFIX.length)) as {
+      t?: unknown;
+      r?: { senderName?: unknown; excerpt?: unknown };
+      f?: { senderName?: unknown; originalTime?: unknown };
+      v?: VoiceNote;
+      a?: MessageAttachment;
+    };
+    const result: DecodedRichMessage = {
+      text: typeof parsed.t === 'string' ? parsed.t : '',
+    };
+    if (
+      parsed.r &&
+      typeof parsed.r.senderName === 'string' &&
+      typeof parsed.r.excerpt === 'string'
+    ) {
+      result.replyTo = {
+        senderName: parsed.r.senderName,
+        excerpt: parsed.r.excerpt,
+      };
+    }
+    if (parsed.f && typeof parsed.f.originalTime === 'string') {
+      result.forwardedFrom = {
+        senderName: typeof parsed.f.senderName === 'string' ? parsed.f.senderName : null,
+        originalTime: parsed.f.originalTime,
+      };
+    }
+    if (parsed.v && typeof parsed.v.durationSec === 'number' && Array.isArray(parsed.v.bars)) {
+      result.voiceNote = parsed.v;
+    }
+    if (parsed.a && typeof parsed.a.filename === 'string') {
+      result.attachment = parsed.a;
+    }
+    return result;
+  } catch {
+    return { text: rawBody };
+  }
+}
+
+export function previewFromRichBody(
+  rawBody: string,
+  voiceLabel: string,
+): string {
+  const decoded = decodeRichMessage(rawBody);
+  if (decoded.voiceNote) return voiceLabel;
+  if (decoded.attachment) return decoded.attachment.filename;
+  return decoded.text;
+}

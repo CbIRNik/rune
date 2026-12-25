@@ -858,6 +858,76 @@ impl DaemonStorage {
         Ok(())
     }
 
+    /// Permanently removes all local messages, secret messages, outbox items, and receipts for a chat scope.
+    pub async fn delete_messages_for_scope(
+        &self,
+        profile_id: Uuid,
+        scope_id: &str,
+    ) -> Result<(), DaemonError> {
+        let pid = profile_id.as_bytes().as_slice();
+        let mut tx = self.begin_immediate().await?;
+        sqlx::query("DELETE FROM messages WHERE profile_id = ?1 AND scope_id = ?2")
+            .bind(pid)
+            .bind(scope_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM secret_messages WHERE profile_id = ?1 AND scope_id = ?2")
+            .bind(pid)
+            .bind(scope_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM outbox WHERE profile_id = ?1 AND scope_id = ?2")
+            .bind(pid)
+            .bind(scope_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM receipts WHERE profile_id = ?1 AND scope_id = ?2")
+            .bind(pid)
+            .bind(scope_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_receipts_for_scope(
+        &self,
+        profile_id: Uuid,
+        scope_id: &str,
+    ) -> Result<Vec<StoredReceipt>, DaemonError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT scope_id, msg_id, by_pubkey, status, updated_at
+            FROM receipts
+            WHERE profile_id = ?1 AND scope_id = ?2
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(scope_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let status = match r.try_get::<i64, _>("status")? {
+                0 => ReceiptStatus::Delivered,
+                1 => ReceiptStatus::Read,
+                other => {
+                    return Err(DaemonError::InvalidState(format!(
+                        "invalid receipt status: {other}"
+                    )));
+                }
+            };
+            out.push(StoredReceipt {
+                scope_id: r.try_get("scope_id")?,
+                msg_id: MessageId(bytes_to_uuid(&r.try_get::<Vec<u8>, _>("msg_id")?)?),
+                by_pubkey: RuneId(bytes_to_pk(&r.try_get::<Vec<u8>, _>("by_pubkey")?)?),
+                status,
+                updated_at: r.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
     pub async fn list_receipts_for_message(
         &self,
         profile_id: Uuid,

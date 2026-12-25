@@ -2750,14 +2750,98 @@
 .msg-ttl-pill {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 1px 6px;
+  gap: 4px;
+  padding: 2px 7px;
   border-radius: 9999px;
-  border: 1px solid rgba(160, 132, 71, 0.35);
-  background: rgba(160, 132, 71, 0.09);
+  border: 1px solid rgba(184, 155, 90, 0.55);
+  background: rgba(160, 132, 71, 0.14);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 10.5px;
+  font-weight: 500;
   color: var(--gold-hover);
+  letter-spacing: 0.02em;
+}
+
+/* Self-destructing (TTL) message frame */
+.msg-row.ttl-message {
+  border: 1px dashed rgba(184, 155, 90, 0.48);
+  border-radius: 12px;
+  background: rgba(160, 132, 71, 0.04);
+  margin-top: 4px;
+  margin-bottom: 4px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.msg-row.ttl-message:hover {
+  border-color: rgba(184, 155, 90, 0.72);
+  background: rgba(160, 132, 71, 0.065);
+}
+
+/* Right-click Context Menu (Obsidian Minimalism) */
+.rune-context-menu {
+  position: fixed;
+  z-index: 120;
+  min-width: 196px;
+  max-width: 260px;
+  padding: 5px;
+  border-radius: 12px;
+  background: #060607;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.96);
+  animation: popoverIn 0.12s var(--ease-out) both;
+}
+
+.rune-context-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--text-strong);
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rune-context-item:hover:not(.disabled) {
+  background: var(--bg-hover);
+}
+
+.rune-context-item.danger {
+  color: #e2847c;
+}
+
+.rune-context-item.danger:hover:not(.disabled) {
+  background: rgba(184, 72, 62, 0.14);
+  color: #f09b94;
+}
+
+.rune-context-item.disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.rune-context-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.rune-context-item.danger .rune-context-icon {
+  color: #e2847c;
+}
+
+.rune-context-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .msg-receipt {

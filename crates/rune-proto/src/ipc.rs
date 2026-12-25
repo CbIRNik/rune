@@ -73,6 +73,10 @@ pub struct HydratedMessage {
     pub created_at: i64,
     pub edited_at: Option<i64>,
     pub is_deleted: bool,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub receipt_status: Option<ReceiptStatus>,
 }
 
 /// Guild member + assigned roles in JSON-safe snapshot form.
@@ -181,6 +185,16 @@ pub enum ClientCommand {
         chat_id: ChatId,
         peer: RuneId,
         new_level: PrivacyLevel,
+    },
+    /// Deletes a DM sub-chat (or clears default DM history with `peer`) locally.
+    DeleteDmChat {
+        peer: RuneId,
+        #[serde(default)]
+        chat_id: Option<ChatId>,
+    },
+    /// Leaves a guild locally and wipes its local cached messages & MLS state.
+    LeaveGuild {
+        guild_id: GuildId,
     },
     /// Creates a lightweight Group DM in 1 click (owner has full access; members get assigned perms).
     CreateGroup {
@@ -457,6 +471,32 @@ pub enum ClientCommand {
     CheckNodeInfo {
         node: NodeEndpoint,
     },
+    /// Connects a node from `rune://node/...`, `http(s)://host:port`, or `host:port` and immediately probes `/v1/info`.
+    ConnectNodeUrl {
+        address: String,
+    },
+    /// Polls a connected node's strictly RAM-only ephemeral relay for sealed P2P packets (`Shadow`/`Secret`/`SuperSecret`, receipts, endpoint announcements).
+    PollEphemeralRelay {
+        node: NodeEndpoint,
+    },
+    /// Encrypts and uploads a file blob to a storage node (or hosts it pure P2P when `p2p_only == true`).
+    UploadFileBlob {
+        #[serde(default)]
+        node: Option<NodeEndpoint>,
+        #[serde(default)]
+        guild_id: Option<GuildId>,
+        filename: String,
+        mime_type: String,
+        data_b64: String,
+        #[serde(default)]
+        p2p_only: bool,
+    },
+    /// Downloads and decrypts an `ExternalBlobRef` from a storage node or directly over P2P.
+    DownloadFileBlob {
+        blob_ref_json: String,
+        #[serde(default)]
+        peer_owner: Option<RuneId>,
+    },
     /// Updates encrypted vault replication settings (`Disabled` / `Manual` / `Auto` / `AutoAndManual`).
     UpdateVaultConfig {
         config: VaultConfig,
@@ -533,6 +573,13 @@ pub enum DaemonEvent {
         chat_level: PrivacyLevel,
         title: Option<String>,
     },
+    DmChatDeleted {
+        peer: RuneId,
+        chat_id: Option<ChatId>,
+    },
+    GuildLeft {
+        guild_id: GuildId,
+    },
     GroupCreated {
         group_id: GroupId,
         name: String,
@@ -587,6 +634,10 @@ pub enum DaemonEvent {
         privacy_level: PrivacyLevel,
         body: String,
         created_at: i64,
+        #[serde(default)]
+        expires_at: Option<i64>,
+        #[serde(default)]
+        receipt_status: Option<ReceiptStatus>,
     },
     MessageEdited {
         scope_id: String,
@@ -626,6 +677,17 @@ pub enum DaemonEvent {
         current_guilds: u32,
         max_guilds: u32,
         rune_link: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    FileBlobUploaded {
+        blob_ref_json: String,
+        size_bytes: u64,
+    },
+    FileBlobDownloaded {
+        filename: Option<String>,
+        mime_type: String,
+        data_b64: String,
     },
     UpdateSettings {
         mode: String,

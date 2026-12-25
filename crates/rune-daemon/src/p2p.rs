@@ -27,6 +27,7 @@ use crate::error::DaemonError;
 pub const RUNE_PEER_ALPN: &[u8] = b"/rune/peer/1";
 
 const MAX_PEER_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB max single P2P frame
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PEER_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_AUTH_MAX_SKEW_SECS: i64 = 300;
 const MAX_DAEMON_CONNS_TOTAL: usize = 64;
@@ -78,6 +79,10 @@ pub enum PeerChatControlKind {
     ProfileCard(Box<UserProfileCard>),
     /// Signed single-device `VoiceState` update.
     VoiceStateUpdate(Box<VoiceState>),
+    /// Automatic P2P `iroh::EndpointAddr` exchange between friends for direct QUIC punching.
+    PeerEndpointAnnounce {
+        endpoint_addr_json: String,
+    },
 }
 
 /// Direct device-to-device P2P wire request (never hits storage nodes).
@@ -342,6 +347,7 @@ pub struct DaemonP2p {
     endpoint: Endpoint,
     hosted_blobs: Arc<RwLock<HostedBlobStore>>,
     release_seeder: Arc<RwLock<Option<PeerReleaseSeeder>>>,
+    replay_cache: Arc<Mutex<HashMap<Hash32, i64>>>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -384,12 +390,13 @@ impl DaemonP2p {
         let ep_clone = endpoint.clone();
         let blobs_clone = Arc::clone(&hosted_blobs);
         let seeder_clone = Arc::clone(&release_seeder);
+        let replay_clone = Arc::clone(&replay_cache);
         let accept_task = tokio::spawn(async move {
             while let Some(incoming) = ep_clone.accept().await {
                 let tx_i = tx.clone();
                 let blobs_i = Arc::clone(&blobs_clone);
                 let seeder_i = Arc::clone(&seeder_clone);
-                let replay_i = Arc::clone(&replay_cache);
+                let replay_i = Arc::clone(&replay_clone);
                 let tracker_i = tracker.clone();
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else {
@@ -458,6 +465,7 @@ impl DaemonP2p {
                 endpoint,
                 hosted_blobs,
                 release_seeder,
+                replay_cache,
                 accept_task,
             },
             rx,
@@ -497,11 +505,13 @@ impl DaemonP2p {
         peer_addr: EndpointAddr,
         req: &PeerWireRequest,
     ) -> Result<PeerWireResponse, DaemonError> {
-        let conn = self
-            .endpoint
-            .connect(peer_addr, RUNE_PEER_ALPN)
-            .await
-            .map_err(|_| DaemonError::PeerOffline)?;
+        let conn = tokio::time::timeout(
+            PEER_CONNECT_TIMEOUT,
+            self.endpoint.connect(peer_addr, RUNE_PEER_ALPN),
+        )
+        .await
+        .map_err(|_| DaemonError::PeerOffline)?
+        .map_err(|_| DaemonError::PeerOffline)?;
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -520,6 +530,128 @@ impl DaemonP2p {
             .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
         conn.close(0u32.into(), b"done");
         Ok(resp)
+    }
+
+    /// Cryptographically verifies a `PeerWireRequest` delivered through a node's RAM-only
+    /// ephemeral relay using the exact same Ed25519 signature, clock-skew, and replay rules.
+    pub async fn verify_relayed_request(
+        &self,
+        my_rune_id: RuneId,
+        expected_sender: RuneId,
+        raw_bytes: &[u8],
+    ) -> Result<IncomingP2pEvent, DaemonError> {
+        let req: PeerWireRequest = postcard::from_bytes(raw_bytes)
+            .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
+        let now = unix_now();
+        match req {
+            PeerWireRequest::DirectMessage {
+                msg_id,
+                sender_rune_id,
+                sender_device_id,
+                recipient_rune_id,
+                privacy_level,
+                packet,
+                timestamp,
+                signature,
+            } => {
+                if sender_rune_id != expected_sender
+                    || recipient_rune_id != my_rune_id
+                    || matches!(privacy_level, PrivacyLevel::Common)
+                {
+                    return Err(DaemonError::InvalidState(
+                        "invalid relayed DM sender/recipient/privacy".into(),
+                    ));
+                }
+                if (now - timestamp).abs() > PEER_AUTH_MAX_SKEW_SECS {
+                    return Err(DaemonError::InvalidState("relayed DM timestamp skew".into()));
+                }
+                let canonical = canonical_peer_dm_bytes(
+                    &msg_id,
+                    &sender_rune_id,
+                    &recipient_rune_id,
+                    privacy_level,
+                    &packet,
+                    timestamp,
+                )?;
+                verify_ed25519(&sender_rune_id.0, &canonical, &signature)?;
+                let mut rk = Vec::with_capacity(20);
+                rk.extend_from_slice(b"dm:");
+                rk.extend_from_slice(msg_id.0.as_bytes());
+                if !record_replay_key(&self.replay_cache, Hash32::blake3(&rk), timestamp, now).await
+                {
+                    return Err(DaemonError::InvalidState("replayed DM".into()));
+                }
+                Ok(IncomingP2pEvent::DirectMessage {
+                    msg_id,
+                    sender_rune_id,
+                    sender_device_id,
+                    privacy_level,
+                    packet,
+                    timestamp,
+                })
+            }
+            PeerWireRequest::BurnSuperSecret {
+                sender_rune_id,
+                recipient_rune_id,
+                timestamp,
+                signature,
+            } => {
+                if sender_rune_id != expected_sender || recipient_rune_id != my_rune_id {
+                    return Err(DaemonError::InvalidState("relayed burn mismatch".into()));
+                }
+                if (now - timestamp).abs() > PEER_AUTH_MAX_SKEW_SECS {
+                    return Err(DaemonError::InvalidState("relayed burn timestamp skew".into()));
+                }
+                let canonical =
+                    canonical_peer_burn_bytes(&sender_rune_id, &recipient_rune_id, timestamp);
+                verify_ed25519(&sender_rune_id.0, &canonical, &signature)?;
+                let mut rk = Vec::with_capacity(70);
+                rk.extend_from_slice(b"burn:");
+                rk.extend_from_slice(signature.as_bytes());
+                if !record_replay_key(&self.replay_cache, Hash32::blake3(&rk), timestamp, now).await
+                {
+                    return Err(DaemonError::InvalidState("replayed burn".into()));
+                }
+                Ok(IncomingP2pEvent::BurnSuperSecret { sender_rune_id })
+            }
+            PeerWireRequest::ChatControl {
+                sender_rune_id,
+                recipient_rune_id,
+                control,
+                timestamp,
+                signature,
+            } => {
+                if sender_rune_id != expected_sender || recipient_rune_id != my_rune_id {
+                    return Err(DaemonError::InvalidState("relayed control mismatch".into()));
+                }
+                if (now - timestamp).abs() > PEER_AUTH_MAX_SKEW_SECS {
+                    return Err(DaemonError::InvalidState(
+                        "relayed control timestamp skew".into(),
+                    ));
+                }
+                let canonical = canonical_peer_chat_ctrl_bytes(
+                    &sender_rune_id,
+                    &recipient_rune_id,
+                    &control,
+                    timestamp,
+                )?;
+                verify_ed25519(&sender_rune_id.0, &canonical, &signature)?;
+                let mut rk = Vec::with_capacity(70);
+                rk.extend_from_slice(b"ctrl:");
+                rk.extend_from_slice(signature.as_bytes());
+                if !record_replay_key(&self.replay_cache, Hash32::blake3(&rk), timestamp, now).await
+                {
+                    return Err(DaemonError::InvalidState("replayed control".into()));
+                }
+                Ok(IncomingP2pEvent::ChatControl {
+                    sender_rune_id,
+                    control,
+                })
+            }
+            _ => Err(DaemonError::InvalidState(
+                "unsupported PeerWireRequest variant over ephemeral relay".into(),
+            )),
+        }
     }
 
     pub async fn shutdown(self) {

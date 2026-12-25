@@ -33,14 +33,7 @@ use rune_daemon::{
     },
     storage::DaemonStorage,
 };
-use rune_node::{
-    api::build_router as build_node_router,
-    cli as node_cli,
-    config::{ByteSize, NodeConfig},
-    keys::NodeKeyPair,
-    service::NodeService,
-    storage::NodeStorage,
-};
+use rune_node::cli as node_cli;
 use rune_proto::{IPC_PROTOCOL_VERSION, NodeEndpoint};
 use rune_updater::{
     apply::{ApplyUpdateArgs, run_apply_update_helper},
@@ -121,7 +114,8 @@ enum DesktopUserEvent {
 struct DesktopBootstrapPayload {
     base_url: String,
     token: String,
-    embedded_node: NodeEndpoint,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    embedded_node: Option<NodeEndpoint>,
     app_version: String,
 }
 
@@ -362,48 +356,17 @@ async fn start_services(
     String,
 > {
     let daemon_dir = data_root.join("daemon");
-    let local_node_dir = data_root.join("local-node");
     std::fs::create_dir_all(&daemon_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&local_node_dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&data_root, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::set_permissions(&daemon_dir, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::set_permissions(&local_node_dir, std::fs::Permissions::from_mode(0o700));
     }
 
     let mut tasks = Vec::new();
 
-    // 1. Start embedded local `rune-node` strictly on loopback (`127.0.0.1:0`)
-    //    so fresh installations can create guilds, channels, vaults, and E2EE history immediately.
-    let mut node_cfg = NodeConfig::public_preset(local_node_dir.clone(), None);
-    node_cfg.storage.max_stored_blob_bytes = ByteSize(100 * 1024 * 1024);
-    node_cfg.limits.max_disk_bytes = ByteSize(2 * 1024 * 1024 * 1024);
-    let node_kp = NodeKeyPair::load_or_generate(&node_cfg.key_path()).map_err(|e| e.to_string())?;
-    let node_id = node_kp.node_id();
-    let node_storage = NodeStorage::open(&node_cfg.db_path(), &node_cfg.blobs_dir())
-        .await
-        .map_err(|e| e.to_string())?;
-    let node_svc = NodeService::new(node_cfg, node_kp, node_storage);
-    let node_router = build_node_router(node_svc);
-
-    let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("failed to bind embedded local node: {e}"))?;
-    let node_addr = node_listener.local_addr().map_err(|e| e.to_string())?;
-    tasks.push(tokio::spawn(async move {
-        let _ = axum::serve(node_listener, node_router).await;
-    }));
-
-    let embedded_node = NodeEndpoint {
-        node_id,
-        relay_url: None,
-        api_url: Some(format!("http://{node_addr}")),
-        direct_addrs: vec![],
-    };
-
-    // 2. Start loopback static asset server serving production `apps/web/dist`.
+    // 1. Start loopback static asset server serving production `apps/web/dist`.
     let web_state = Arc::new(web_root);
     let static_router = Router::new()
         .route("/", get(serve_static_asset))
@@ -462,7 +425,6 @@ async fn start_services(
         ipc_version = IPC_PROTOCOL_VERSION,
         ui_url = %ui_origin,
         daemon_addr = %ipc_addr,
-        local_node = %node_addr,
         data_dir = %data_root.display(),
         "Rune desktop embedded services started"
     );
@@ -470,7 +432,7 @@ async fn start_services(
     let bootstrap = DesktopBootstrapPayload {
         base_url: format!("http://{ipc_addr}"),
         token: token.to_string(),
-        embedded_node,
+        embedded_node: None,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     };
 

@@ -231,6 +231,33 @@ impl ReleaseCache {
             .unwrap_or(false)
     }
 
+    /// Removes cached artifact `.bin` files whose BLAKE3 digests are not in `keep_blake3`
+    /// so `mirror_releases = true` nodes keep bounded disk usage across upgrades.
+    pub fn prune_unreferenced_artifacts(&self, keep_blake3: &[String]) -> usize {
+        let keep: std::collections::HashSet<String> = keep_blake3
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
+        let mut removed = 0usize;
+        if let Ok(entries) = fs::read_dir(self.root.join("artifacts")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !keep.contains(&stem) && fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     /// Reads a bounded chunk `(total_size, bytes)` of a cached release artifact for P2P/HTTP seeding.
     pub fn read_chunk(
         &self,

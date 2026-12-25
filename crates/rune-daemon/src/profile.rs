@@ -104,6 +104,7 @@ pub struct DecryptedLocalMessage {
     pub created_at: i64,
     pub edited_at: Option<i64>,
     pub is_deleted: bool,
+    pub expires_at: Option<i64>,
 }
 
 /// Result returned when creating a brand-new account.
@@ -912,6 +913,7 @@ impl ProfileManager {
                 created_at: r.created_at,
                 edited_at: r.edited_at,
                 is_deleted: r.is_deleted,
+                expires_at: r.expires_at,
             }));
         }
         if let Some(r) = self
@@ -930,6 +932,7 @@ impl ProfileManager {
                 created_at: r.created_at,
                 edited_at: r.edited_at,
                 is_deleted: r.is_deleted,
+                expires_at: r.expires_at,
             }));
         }
         Ok(None)
@@ -1138,6 +1141,7 @@ impl ProfileManager {
                 created_at: r.created_at,
                 edited_at: r.edited_at,
                 is_deleted: r.is_deleted,
+                expires_at: r.expires_at,
             });
         }
         Ok(out)
@@ -1185,6 +1189,7 @@ impl ProfileManager {
                 created_at: r.created_at,
                 edited_at: r.edited_at,
                 is_deleted: r.is_deleted,
+                expires_at: r.expires_at,
             });
         }
         Ok(out)

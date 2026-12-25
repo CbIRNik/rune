@@ -211,6 +211,8 @@ fn ipc_commands_and_events_serialize_for_web_ui() {
         privacy_level: PrivacyLevel::SuperSecret,
         body: "ephemeral".into(),
         created_at: 123456,
+        expires_at: None,
+        receipt_status: None,
     };
     let ev_json = serde_json::to_string(&ev).unwrap();
     assert!(ev_json.contains("\"type\":\"message_received\""));

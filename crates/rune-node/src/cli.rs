@@ -92,6 +92,33 @@ pub enum Command {
         #[arg(long, default_value = "./node.toml")]
         config: PathBuf,
     },
+
+    /// One-command self-update (hybrid GitHub + P2P mirror, Ed25519 + BLAKE3/SHA-256 verified).
+    Update {
+        /// Path to `node.toml` (auto-detects `/etc/rune-node/node.toml` or `./node.toml` if omitted).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// Only check if a signed newer version is available without replacing the binary.
+        #[arg(long)]
+        check_only: bool,
+
+        /// Optional custom HTTPS URL for `latest.json`.
+        #[arg(long)]
+        manifest_url: Option<String>,
+
+        /// Optional peer `rune-node` URL or `rune://node/...` link for P2P fallback.
+        #[arg(long = "peer-node")]
+        peer_nodes: Vec<String>,
+
+        /// Systemd service name to restart after updating (auto-detects `rune-node.service` if active).
+        #[arg(long)]
+        restart_service: Option<String>,
+
+        /// Do not restart systemd service after swapping the binary.
+        #[arg(long)]
+        no_restart: bool,
+    },
 }
 
 /// Output returned by `init_node` so callers (CLI and tests) can inspect generated artifacts.
@@ -262,6 +289,11 @@ pub async fn run_cli(cli: Cli) -> Result<(), NodeError> {
                 .into_iter()
                 .collect();
 
+            let auto_update_enabled = cfg.node.auto_update;
+            let auto_update_interval = cfg.node.auto_update_interval_secs.max(300);
+            let cfg_for_updater = cfg.clone();
+            let config_path_for_updater = config.clone();
+
             let service = crate::service::NodeService::new(cfg, kp, storage);
             let p2p_server = crate::p2p::NodeP2pServer::bind(
                 service.clone(),
@@ -280,23 +312,206 @@ pub async fn run_cli(cli: Cli) -> Result<(), NodeError> {
                 journal_mode = %jm,
                 synchronous = sync,
                 foreign_keys = fk,
+                auto_update = auto_update_enabled,
+                mirror_releases = cfg_for_updater.node.mirror_releases,
                 "starting rune-node HTTP/WS + iroh QUIC server"
             );
             println!("rune-node HTTP/WS: http://{listen_addr}");
             println!("rune-node iroh ID: {}", p2p_addr.id);
             println!("rune-node link:    {link}");
 
+            let (update_restart_tx, mut update_restart_rx) = tokio::sync::oneshot::channel::<()>();
+            let auto_update_task = if auto_update_enabled || cfg_for_updater.node.mirror_releases {
+                Some(tokio::spawn(async move {
+                    let mut restart_tx = Some(update_restart_tx);
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(auto_update_interval));
+                    // Wait 60s after boot before the first background check
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    loop {
+                        interval.tick().await;
+                        let can_self_swap = auto_update_enabled
+                            && std::env::current_exe()
+                                .map(|p| crate::updater::is_target_binary_writable(&p))
+                                .unwrap_or(false);
+                        let Ok(opts) = crate::updater::NodeUpdateOptions::from_config(
+                            Some(config_path_for_updater.clone()),
+                            Some(&cfg_for_updater),
+                            None,
+                            vec![],
+                            !can_self_swap,
+                            None,
+                        ) else {
+                            continue;
+                        };
+                        match crate::updater::run_node_update(opts).await {
+                            Ok(crate::updater::NodeUpdateOutcome::Updated {
+                                previous_version,
+                                new_version,
+                                source,
+                                ..
+                            }) => {
+                                tracing::info!(
+                                    from = %previous_version,
+                                    to = %new_version,
+                                    source = %source,
+                                    "rune-node auto-updated; exiting for supervisor restart"
+                                );
+                                if let Some(tx) = restart_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                break;
+                            }
+                            Ok(crate::updater::NodeUpdateOutcome::UpdateAvailable {
+                                latest_version,
+                                source,
+                                ..
+                            }) => {
+                                tracing::info!(
+                                    latest = %latest_version,
+                                    source = %source,
+                                    "signed rune-node update available (run `sudo rune-node update` or enable rune-node-update.timer)"
+                                );
+                            }
+                            Ok(crate::updater::NodeUpdateOutcome::UpToDate {
+                                latest_version,
+                                mirror_synced,
+                                ..
+                            }) => {
+                                tracing::debug!(
+                                    version = %latest_version,
+                                    mirror_synced,
+                                    "rune-node up to date"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::debug!(error = %e, "background update check skipped");
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
             let p2p_task = tokio::spawn(p2p_server.run_accept_loop());
             let app = crate::api::build_router(service);
             let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
+            let restart_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let restart_flag = std::sync::Arc::clone(&restart_requested);
             axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = &mut update_restart_rx => {
+                            restart_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
                 })
                 .await?;
 
+            if let Some(h) = auto_update_task {
+                h.abort();
+            }
             p2p_endpoint.close().await;
             let _ = p2p_task.await;
+            if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                // Non-zero exit so systemd `Restart=on-failure` or Docker restarts straight into the new binary.
+                std::process::exit(75);
+            }
+            Ok(())
+        }
+        Command::Update {
+            config,
+            check_only,
+            manifest_url,
+            peer_nodes,
+            restart_service,
+            no_restart,
+        } => {
+            let resolved_config = config.or_else(|| {
+                let etc = PathBuf::from("/etc/rune-node/node.toml");
+                if etc.is_file() {
+                    Some(etc)
+                } else {
+                    let local = PathBuf::from("./node.toml");
+                    local.is_file().then_some(local)
+                }
+            });
+            let cfg_opt = match &resolved_config {
+                Some(p) => Some(NodeConfig::load_toml(p)?),
+                None => None,
+            };
+            let effective_restart = if no_restart || check_only {
+                None
+            } else if let Some(svc) = restart_service {
+                Some(svc)
+            } else if crate::updater::is_systemd_service_active("rune-node.service") {
+                Some("rune-node.service".to_string())
+            } else {
+                None
+            };
+
+            let opts = crate::updater::NodeUpdateOptions::from_config(
+                resolved_config,
+                cfg_opt.as_ref(),
+                manifest_url,
+                peer_nodes,
+                check_only,
+                effective_restart,
+            )?;
+
+            match crate::updater::run_node_update(opts).await? {
+                crate::updater::NodeUpdateOutcome::UpToDate {
+                    current_version,
+                    latest_version,
+                    source,
+                    mirror_synced,
+                } => {
+                    println!(
+                        "rune-node is up to date (v{current_version}, latest v{latest_version} via {source}, mirror_synced={mirror_synced})."
+                    );
+                }
+                crate::updater::NodeUpdateOutcome::UpdateAvailable {
+                    current_version,
+                    latest_version,
+                    source,
+                    artifact_key,
+                    size_bytes,
+                    changelog,
+                } => {
+                    println!(
+                        "Verified update available: v{current_version} -> v{latest_version} ({artifact_key}, {size_bytes} bytes via {source})"
+                    );
+                    if !changelog.is_empty() {
+                        println!("Changelog: {changelog}");
+                    }
+                    println!("Run `sudo rune-node update` to install.");
+                }
+                crate::updater::NodeUpdateOutcome::Updated {
+                    previous_version,
+                    new_version,
+                    source,
+                    binary_path,
+                    db_backup_path,
+                    service_restarted,
+                    mirror_synced,
+                } => {
+                    println!(
+                        "Updated rune-node: v{previous_version} -> v{new_version} (via {source}, Ed25519 + BLAKE3 + SHA-256 verified)"
+                    );
+                    println!("  Binary:  {}", binary_path.display());
+                    if let Some(bak) = db_backup_path {
+                        println!("  Backup:  {}", bak.display());
+                    }
+                    if let Some(svc) = service_restarted {
+                        println!("  Service: restarted {svc}");
+                    }
+                    if mirror_synced > 0 {
+                        println!("  Mirror:  synced {mirror_synced} verified release artifacts");
+                    }
+                }
+            }
             Ok(())
         }
     }
