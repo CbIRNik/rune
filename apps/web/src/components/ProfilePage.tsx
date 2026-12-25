@@ -2,10 +2,11 @@ import React, { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
+  Plus,
   QrCode,
+  Radio,
   Shield,
   Smartphone,
-  Sparkles,
   Trash2,
   User,
   X,
@@ -19,6 +20,8 @@ interface ProfilePageProps {
   profile: LocalProfile;
   onClose: () => void;
   onUpdateProfile: (patch: Partial<LocalProfile>) => void;
+  onPublishProfileCard: () => void;
+  onAddDevice: (label: string, runeId: string) => void;
   onRevokeDevice: (deviceId: string) => void;
   onNotify: (msg: string) => void;
 }
@@ -34,12 +37,14 @@ type ProfileSection = 'card' | 'rune_qr' | 'devices';
 
 /**
  * Full-screen Discord-style Profile Page with left navigation, ESC close button,
- * live interactive Carved-Rune Profile Card editor, Personal Rune QR, and Device Runes.
+ * ProfileCard showing real paired Device Runes, Crystal Personal Rune QR, and Device Manager.
  */
 export const ProfilePage: React.FC<ProfilePageProps> = ({
   profile,
   onClose,
   onUpdateProfile,
+  onPublishProfileCard,
+  onAddDevice,
   onRevokeDevice,
   onNotify,
 }) => {
@@ -48,8 +53,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [forgedSlot, setForgedSlot] = useState<number | null>(null);
   const [copiedKey, setCopiedKey] = useState<'personal' | 'device' | null>(null);
   const [showPairQr, setShowPairQr] = useState(false);
+  const [newDeviceLabel, setNewDeviceLabel] = useState('');
 
-  // ESC closes the full-screen profile page just like Discord
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -58,10 +63,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const handleEquipRune = (runeId: string | null) => {
-    const nextSlots = [...profile.runeSlots];
-    nextSlots[selectedSlot] = runeId;
-    onUpdateProfile({ runeSlots: nextSlots });
+  const selectedDevice = profile.devices[selectedSlot] ?? null;
+
+  const handleAssignDeviceRune = (runeId: string) => {
+    if (!selectedDevice) return;
+    const nextDevices = profile.devices.map((d, idx) =>
+      idx === selectedSlot ? { ...d, runeId } : d,
+    );
+    onUpdateProfile({ devices: nextDevices });
     setForgedSlot(selectedSlot);
     window.setTimeout(() => setForgedSlot(null), 520);
   };
@@ -77,10 +86,26 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     window.setTimeout(() => setCopiedKey(null), 1600);
   };
 
+  const handlePairDemoDevice = () => {
+    if (profile.devices.length >= 5) {
+      onNotify('Все 5 слотов устройств заняты — отзовите неиспользуемое устройство');
+      return;
+    }
+    const usedRunes = new Set(profile.devices.map((d) => d.runeId));
+    const nextRune = CARVED_RUNES.find((r) => !usedRunes.has(r.id)) ?? CARVED_RUNES[0];
+    const label = newDeviceLabel.trim() || `Новое устройство #${profile.devices.length + 1}`;
+    onAddDevice(label, nextRune.id);
+    setNewDeviceLabel('');
+    setShowPairQr(false);
+    setSelectedSlot(profile.devices.length);
+    setForgedSlot(profile.devices.length);
+    window.setTimeout(() => setForgedSlot(null), 550);
+  };
+
   return (
     <div className="profile-page-overlay" role="dialog" aria-modal="true" aria-label="Профиль">
       <div className="profile-page-layout">
-        {/* Left Discord-style Navigation Sidebar */}
+        {/* Left Navigation Sidebar */}
         <nav className="profile-page-nav">
           <div className="nav-section-title" style={{ paddingLeft: 10, marginBottom: 8 }}>
             Мой профиль
@@ -97,7 +122,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             <span className="nav-row-icon">
               <User size={14} />
             </span>
-            <span className="nav-row-label">Профиль и руны</span>
+            <span className="nav-row-label">Профиль</span>
           </button>
 
           <button
@@ -134,7 +159,6 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
         {/* Main Scrollable Content Area */}
         <div className="profile-page-content">
-          {/* Discord-style top-right ESC close button */}
           <div className="profile-close-anchor">
             <button
               type="button"
@@ -149,13 +173,14 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
           {section === 'card' && (
             <div className="profile-section-view" key="card">
-              <h1 className="profile-page-heading">Профиль и карточка рун</h1>
+              <h1 className="profile-page-heading">Профиль</h1>
               <p className="profile-page-lead">
-                Настройте отображение профиля и высеките руны в каменные слоты вашей карточки.
+                Настройте отображение карточки. Слоты рун в карточке отражают реальные
+                привязанные устройства этого аккаунта.
               </p>
 
               <div className="profile-editor-grid">
-                {/* Left Column: Inline Editor + Rune Forge Selector */}
+                {/* Left Column: Inline Editor + Connected Devices Summary */}
                 <div className="profile-editor-col">
                   <div className="editor-field">
                     <label className="nav-section-title" style={{ paddingLeft: 2 }}>
@@ -171,7 +196,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
                   <div className="editor-field">
                     <label className="nav-section-title" style={{ paddingLeft: 2 }}>
-                      Титул
+                      Подпись
                     </label>
                     <input
                       className="field-input"
@@ -219,64 +244,121 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     </div>
                   </div>
 
-                  {/* Interactive Carved Rune Socket Forge */}
+                  {/* Real Paired Devices Panel (linked directly to ProfileCard rune sockets) */}
                   <div className="rune-forge-panel">
                     <div className="rune-forge-head">
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        <Sparkles size={13} color="var(--gold)" />
-                        <span>
-                          {selectedSlot === 0
-                            ? 'Высечь Перворуну (главный слот)'
-                            : `Высечь руну в Слот ${selectedSlot}`}
-                        </span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                        <Smartphone size={13.5} color="var(--gold)" />
+                        <span>Руны привязанных устройств ({profile.devices.length} / 5)</span>
                       </span>
-                      {selectedSlot !== 0 && profile.runeSlots[selectedSlot] && (
-                        <button
-                          type="button"
-                          className="rune-clear-btn"
-                          onClick={() => handleEquipRune(null)}
-                        >
-                          Очистить слот
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="lock-link-btn"
+                        onClick={() => setSection('devices')}
+                      >
+                        <Plus size={12} />
+                        <span>Добавить устройство</span>
+                      </button>
                     </div>
 
-                    <div className="rune-picker-grid">
-                      {CARVED_RUNES.map((rune) => {
-                        const isEquippedInSelected =
-                          profile.runeSlots[selectedSlot] === rune.id;
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {profile.devices.map((dev, idx) => {
+                        const active = idx === selectedSlot;
                         return (
                           <button
                             type="button"
-                            key={rune.id}
-                            className={`rune-pick-tile ${isEquippedInSelected ? 'active' : ''}`}
-                            onClick={() => handleEquipRune(rune.id)}
-                            title={`${rune.name} — ${rune.description}`}
+                            key={dev.id}
+                            className="selectable-row"
+                            style={{
+                              padding: '8px 10px',
+                              borderColor: active ? 'var(--gold-border)' : 'var(--border)',
+                              background: active ? 'var(--gold-soft)' : 'var(--bg-canvas)',
+                            }}
+                            onClick={() => setSelectedSlot(idx)}
                           >
-                            <CarvedRuneGlyph runeId={rune.id} size={22} glowing={isEquippedInSelected} />
-                            <span className="rune-pick-name">{rune.name}</span>
+                            <CarvedRuneGlyph runeId={dev.runeId} size={18} glowing={active} />
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: 500,
+                                  color: 'var(--text-strong)',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {dev.label}
+                              </div>
+                              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                {dev.lastSeen}
+                              </div>
+                            </div>
+                            {dev.activeNow && (
+                              <span style={{ fontSize: 11, color: 'var(--gold-hover)' }}>
+                                Текущее
+                              </span>
+                            )}
                           </button>
                         );
                       })}
                     </div>
+
+                    {selectedDevice && (
+                      <div style={{ marginTop: 11, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
+                        <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 7 }}>
+                          Знак руны для «{selectedDevice.label}»
+                        </div>
+                        <div className="rune-mini-strip">
+                          {CARVED_RUNES.map((rune) => {
+                            const active = selectedDevice.runeId === rune.id;
+                            return (
+                              <button
+                                type="button"
+                                key={rune.id}
+                                className={`rune-mini-btn ${active ? 'active' : ''}`}
+                                onClick={() => handleAssignDeviceRune(rune.id)}
+                                title={rune.name}
+                              >
+                                <CarvedRuneGlyph runeId={rune.id} size={17} glowing={active} />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={onPublishProfileCard}
+                    >
+                      <Radio size={14} />
+                      <span>Обновить карточку для друзей</span>
+                    </button>
                   </div>
                 </div>
 
-                {/* Right Column: Live Carved-Stone Profile Card Preview */}
+                {/* Right Column: Live ProfileCard (NO useless "Предпросмотр карточки" label) */}
                 <div className="profile-preview-col">
-                  <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 10 }}>
-                    Предпросмотр карточки
-                  </div>
                   <ProfileCard
                     displayName={profile.displayName || 'Без имени'}
                     title={profile.title}
                     bio={profile.bio}
                     status={profile.status}
-                    runeSlots={profile.runeSlots}
+                    devices={profile.devices}
                     selectedSlotIndex={selectedSlot}
                     forgedSlotIndex={forgedSlot}
                     interactiveSlots
-                    onSelectSlot={(idx) => setSelectedSlot(idx)}
+                    onSelectSlot={(idx) => {
+                      if (idx < profile.devices.length) {
+                        setSelectedSlot(idx);
+                      } else {
+                        setSection('devices');
+                      }
+                    }}
                   />
                 </div>
               </div>
@@ -285,35 +367,41 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
           {section === 'rune_qr' && (
             <div className="profile-section-view" key="rune_qr">
-              <h1 className="profile-page-heading">Моя личная руна</h1>
+              <h1 className="profile-page-heading">Личная руна</h1>
               <p className="profile-page-lead">
-                Покажите этот рунический QR-код другу или поделитесь приглашением, чтобы добавить
-                друг друга в контакты без логинов и номеров телефона.
+                Ваш кристалл личной руны кодирует криптографическую ссылку для добавления в друзья
+                без почты и номера телефона. Сканируется обычной камерой или встроенным сканером.
               </p>
 
-              <div className="qr-frame" style={{ maxWidth: 420 }}>
-                <RunicQrSvg value={`rune://user/${profile.runeId}`} size={212} />
-                <p
-                  style={{
-                    margin: '16px 0 16px',
-                    fontSize: 13,
-                    color: 'var(--text-muted)',
-                    textAlign: 'center',
-                  }}
-                >
-                  Прямое соединение и сквозное шифрование настраиваются автоматически после
-                  подтверждения контакта.
-                </p>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => handleCopy('personal', `rune://user/${profile.runeId}`)}
-                >
-                  {copiedKey === 'personal' ? <Check size={14} /> : <Copy size={14} />}
-                  <span>
-                    {copiedKey === 'personal' ? 'Скопировано' : 'Поделиться личной руной'}
-                  </span>
-                </button>
+              <div className="crystal-showcase-card">
+                <div className="crystal-pedestal">
+                  <RunicQrSvg
+                    value={`rune://user/${profile.runeId}`}
+                    size={268}
+                    variant="crystal"
+                    emblemRuneId={profile.devices[0]?.runeId}
+                  />
+                </div>
+
+                <div className="crystal-meta-col">
+                  <div className="crystal-identity-badge">{profile.displayName}</div>
+                  <div className="mono-copy-strip" style={{ width: '100%' }}>
+                    <span className="mono-copy-text">{`rune://user/${profile.runeId}`}</span>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ height: 30, padding: '0 13px', fontSize: 12 }}
+                      onClick={() => handleCopy('personal', `rune://user/${profile.runeId}`)}
+                    >
+                      {copiedKey === 'personal' ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copiedKey === 'personal' ? 'Скопировано' : 'Поделиться'}</span>
+                    </button>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                    Внутри кристалла зашита ваша открытая подпись и адреса маршрутизации — после
+                    сканирования прямое шифрованное соединение установится автоматически.
+                  </p>
+                </div>
               </div>
             </div>
           )}
@@ -322,11 +410,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             <div className="profile-section-view" key="devices">
               <h1 className="profile-page-heading">Руны устройств</h1>
               <p className="profile-page-lead">
-                Каждое ваше устройство получает собственную руну доступа. Вы можете добавить новое
-                устройство по QR или мгновенно отозвать старое.
+                Каждое подключённое устройство получает собственную подписанную руну и отображается
+                в слотах вашей карточки профиля. Любое устройство можно мгновенно отозвать.
               </p>
 
-              <div style={{ maxWidth: 540, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ maxWidth: 560, display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {profile.devices.map((dev) => (
                   <div key={dev.id} className="device-row-card">
                     <div className="device-row-left">
@@ -339,6 +427,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         </div>
                         <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
                           {dev.lastSeen}
+                          {dev.fingerprint ? ` · ${dev.fingerprint}` : ''}
                         </div>
                       </div>
                     </div>
@@ -364,7 +453,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         onClick={() => onRevokeDevice(dev.id)}
                       >
                         <Trash2 size={12.5} />
-                        <span>Отозвать</span>
+                        <span>Разбить руну</span>
                       </button>
                     )}
                   </div>
@@ -374,6 +463,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <button
                     type="button"
                     className="btn-primary"
+                    disabled={profile.devices.length >= 5}
                     onClick={() => setShowPairQr((v) => !v)}
                   >
                     <QrCode size={14} />
@@ -385,19 +475,40 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
                 {showPairQr && (
                   <div className="qr-frame" style={{ marginTop: 8, animation: 'viewEnter 0.2s var(--ease-out)' }}>
-                    <RunicQrSvg value={`rune://device/${profile.runeId}/pair`} size={184} />
-                    <p style={{ margin: '12px 0 12px', fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
-                      Код действует 2 минуты. Профиль и чаты синхронизируются автоматически.
+                    <RunicQrSvg
+                      value={`rune://device/${profile.runeId}/pair`}
+                      size={200}
+                      variant="crystal"
+                    />
+                    <p style={{ margin: '12px 0', fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
+                      Одноразовый код действует 2 минуты. На новом устройстве задаётся свой локальный пароль.
                     </p>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ height: 32 }}
-                      onClick={() => handleCopy('device', `rune://device/${profile.runeId}/pair`)}
-                    >
-                      {copiedKey === 'device' ? <Check size={13} /> : <Copy size={13} />}
-                      <span>{copiedKey === 'device' ? 'Скопировано' : 'Скопировать код'}</span>
-                    </button>
+                    <div style={{ display: 'flex', gap: 8, width: '100%' }}>
+                      <input
+                        className="field-input"
+                        style={{ height: 32, fontSize: 12.5 }}
+                        value={newDeviceLabel}
+                        onChange={(e) => setNewDeviceLabel(e.target.value)}
+                        placeholder="Название устройства (например, iPad)"
+                      />
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ height: 32, padding: '0 12px', fontSize: 12, whiteSpace: 'nowrap' }}
+                        onClick={handlePairDemoDevice}
+                      >
+                        <Plus size={13} />
+                        <span>Привязать</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ height: 32, padding: '0 11px', fontSize: 12 }}
+                        onClick={() => handleCopy('device', `rune://device/${profile.runeId}/pair`)}
+                      >
+                        {copiedKey === 'device' ? <Check size={13} /> : <Copy size={13} />}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

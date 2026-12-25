@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   Download,
   KeyRound,
   Plug,
@@ -15,12 +16,14 @@ import {
   DEFAULT_DAEMON_URL,
 } from '../api/daemonClient';
 import {
+  Contact,
   DEFAULT_WIPE_POLICY,
   Guild,
   LocalProfile,
   NodeDescriptor,
   PRIVACY_META,
   PrivacyLevel,
+  UserPrivacySettingsConfig,
   VaultSyncMode,
   WipePolicyConfig,
   WipeTargetConfig,
@@ -31,12 +34,15 @@ interface SettingsModalProps {
   profile: LocalProfile;
   activeGuild: Guild;
   nodes: NodeDescriptor[];
+  blockedContacts: Contact[];
   antiSpyDefault: boolean;
   vaultMode: VaultSyncMode;
   daemonStatus: DaemonConnectionStatus;
   daemonConfig: DaemonConnectionConfig;
   daemonDetail?: string;
   onToggleAntiSpyDefault: () => void;
+  onUpdatePrivacySettings: (patch: Partial<UserPrivacySettingsConfig>) => void;
+  onUnblockContact: (peerId: string) => void;
   onChangeVaultMode: (mode: VaultSyncMode) => void;
   onSyncVaultNow: () => void;
   onExportProfileFile: () => void;
@@ -54,29 +60,39 @@ const LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 'super_secret'];
 
 const VAULT_MODES: Array<{ id: VaultSyncMode; label: string; desc: string }> = [
   { id: 'off', label: 'Выкл', desc: 'Только локально на устройстве' },
-  { id: 'manual', label: 'Ручной', desc: 'Только на выбранные доверенные ноды' },
-  { id: 'auto', label: 'Авто', desc: 'Автоматически на публичные ноды с высоким аптаймом' },
-  { id: 'auto_and_manual', label: 'Авто + Ручной', desc: 'Свои ноды + резерв на публичных узлах' },
+  { id: 'manual', label: 'Ручной', desc: 'Только на выбранные доверенные узлы' },
+  { id: 'auto', label: 'Авто', desc: 'Автоматически на публичные узлы с лучшим аптаймом' },
+  { id: 'auto_and_manual', label: 'Авто + Ручной', desc: 'Свои узлы и резерв на публичных' },
 ];
 
 const WIPE_TARGET_LABELS: Array<{ key: keyof WipeTargetConfig; label: string }> = [
-  { key: 'secret_local', label: 'Secret (локально)' },
-  { key: 'shadow_local', label: 'Shadow (локально)' },
-  { key: 'common_local', label: 'Common (локально)' },
-  { key: 'common_nodes', label: 'Common (ноды)' },
+  { key: 'secret_local', label: 'Секретные (локально)' },
+  { key: 'shadow_local', label: 'Теневые (локально)' },
+  { key: 'common_local', label: 'Обычные (локально)' },
+  { key: 'common_nodes', label: 'Обычные (узлы)' },
   { key: 'revoke_device', label: 'Отозвать устройство' },
+];
+
+const AUTO_LOCK_CHOICES: Array<{ label: string; secs: number | null }> = [
+  { label: 'Выкл', secs: null },
+  { label: '5 мин', secs: 300 },
+  { label: '15 мин', secs: 900 },
+  { label: '1 час', secs: 3600 },
 ];
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   profile,
   activeGuild,
   nodes,
+  blockedContacts,
   antiSpyDefault,
   vaultMode,
   daemonStatus,
   daemonConfig,
   daemonDetail,
   onToggleAntiSpyDefault,
+  onUpdatePrivacySettings,
+  onUnblockContact,
   onChangeVaultMode,
   onSyncVaultNow,
   onExportProfileFile,
@@ -93,24 +109,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
 
-  // Secret PIN form
   const [secretPin, setSecretPin] = useState('');
-
-  // Local password change form
   const [oldPass, setOldPass] = useState('');
   const [newPass, setNewPass] = useState('');
 
-  // Duress & WipePolicy state
   const [wipePolicy, setWipePolicy] = useState<WipePolicyConfig>(
     profile.wipePolicy ?? DEFAULT_WIPE_POLICY,
   );
   const [duressInput, setDuressInput] = useState(profile.duressPassword ?? '');
 
-  // Danger zone delete state
   const [deleteMode, setDeleteMode] = useState<'none' | 'local' | 'everywhere'>('none');
   const [deleteConfirmPass, setDeleteConfirmPass] = useState('');
 
-  // Daemon IPC config state
   const [ipcUrl, setIpcUrl] = useState(daemonConfig.baseUrl || DEFAULT_DAEMON_URL);
   const [ipcToken, setIpcToken] = useState(daemonConfig.token);
   const [ipcBusy, setIpcBusy] = useState(false);
@@ -170,14 +180,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        {/* ==================== TAB 1: PRIVACY & ICONS ==================== */}
+        {/* ==================== TAB 1: PRIVACY & v2 PREFERENCES ==================== */}
         {tab === 'privacy' && (
           <div className="modal-tab-body" key="privacy">
-            <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 10 }}>
-              Уровни приватности чатов и сообщений
+            <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
+              Уровни приватности
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 9, marginBottom: 16 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
               {LEVELS.map((level) => {
                 const meta = PRIVACY_META[level];
                 return (
@@ -186,16 +196,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     style={{
                       display: 'flex',
                       alignItems: 'flex-start',
-                      gap: 12,
-                      padding: '10px 13px',
+                      gap: 10,
+                      padding: '9px 11px',
                       borderRadius: 10,
                       border: '1px solid var(--border)',
                     }}
                   >
                     <span
                       style={{
-                        width: 28,
-                        height: 28,
+                        width: 24,
+                        height: 24,
                         borderRadius: '9999px',
                         border: `1px solid ${meta.colorVar}`,
                         display: 'inline-flex',
@@ -205,14 +215,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         marginTop: 1,
                       }}
                     >
-                      <PrivacyIcon level={level} size={13} />
+                      <PrivacyIcon level={level} size={12} />
                     </span>
                     <div>
-                      <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                      <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
                         {meta.title}
                       </div>
-                      <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                        {meta.fullDesc}
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 1 }}>
+                        {meta.shortDesc}
                       </div>
                     </div>
                   </div>
@@ -222,30 +232,103 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="setting-row">
               <div>
-                <div style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
-                  Антишпион-блюр по умолчанию
+                <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                  Антишпион-блюр и автоскрытие
                 </div>
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  Размывать сообщения в Secret / Super Secret и автоматически скрывать при потере фокуса окна
+                <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                  Размывать текст в Секретных и Эфемерных чатах и скрывать при потере фокуса
                 </div>
               </div>
               <button
                 type="button"
                 className={antiSpyDefault ? 'btn-primary' : 'btn-ghost'}
-                style={{ height: 30, fontSize: 12 }}
+                style={{ height: 28, fontSize: 12 }}
                 onClick={onToggleAntiSpyDefault}
               >
-                {antiSpyDefault ? 'Включено' : 'Выключено'}
+                {antiSpyDefault ? 'Вкл' : 'Выкл'}
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                  Автоблокировка профиля
+                </div>
+                <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                  Блокировать доступ к приложению при простое
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 5 }}>
+                {AUTO_LOCK_CHOICES.map((c) => {
+                  const active = profile.privacySettings.auto_lock_secs === c.secs;
+                  return (
+                    <button
+                      type="button"
+                      key={c.label}
+                      className={active ? 'btn-primary' : 'btn-ghost'}
+                      style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
+                      onClick={() => onUpdatePrivacySettings({ auto_lock_secs: c.secs })}
+                    >
+                      {c.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                  Отправлять статус прочтения
+                </div>
+                <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                  Показывать собеседникам двойную галочку после прочтения сообщений
+                </div>
+              </div>
+              <button
+                type="button"
+                className={profile.privacySettings.send_read_receipts ? 'btn-primary' : 'btn-ghost'}
+                style={{ height: 28, fontSize: 12 }}
+                onClick={() =>
+                  onUpdatePrivacySettings({
+                    send_read_receipts: !profile.privacySettings.send_read_receipts,
+                  })
+                }
+              >
+                {profile.privacySettings.send_read_receipts ? 'Вкл' : 'Выкл'}
+              </button>
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                  Зашифрованные превью ссылок
+                </div>
+                <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                  Собираются и шифруются на стороне отправителя — получатель не раскрывает свой адрес
+                </div>
+              </div>
+              <button
+                type="button"
+                className={profile.privacySettings.auto_link_previews ? 'btn-primary' : 'btn-ghost'}
+                style={{ height: 28, fontSize: 12 }}
+                onClick={() =>
+                  onUpdatePrivacySettings({
+                    auto_link_previews: !profile.privacySettings.auto_link_previews,
+                  })
+                }
+              >
+                {profile.privacySettings.auto_link_previews ? 'Вкл' : 'Выкл'}
               </button>
             </div>
 
             <div className="setting-row">
               <div style={{ flex: 1 }}>
-                <div style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
-                  Локальный пароль Secret-слоя
+                <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                  Локальный пароль секретного слоя
                 </div>
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  Отдельный локальный ключ для открытия Secret-чатов на этом устройстве
+                <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                  Отдельный ключ на устройстве для открытия Секретных чатов
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -255,7 +338,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   style={{ width: 150, height: 30, fontSize: 12 }}
                   value={secretPin}
                   onChange={(e) => setSecretPin(e.target.value)}
-                  placeholder="Новый Secret PIN"
+                  placeholder="Новый пароль"
                 />
                 <button
                   type="button"
@@ -271,21 +354,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
             </div>
+
+            {blockedContacts.length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 6 }}>
+                  Чёрный список ({blockedContacts.length})
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {blockedContacts.map((c) => (
+                    <div
+                      key={c.id}
+                      className="selectable-row"
+                      style={{ justifyContent: 'space-between', padding: '7px 11px' }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--text-strong)' }}>
+                        <Ban size={13} color="var(--priv-super)" />
+                        {c.petname || c.displayName}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+                        onClick={() => onUnblockContact(c.id)}
+                      >
+                        Разблокировать
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {/* ==================== TAB 2: SECURITY, DURESS & DELETE ==================== */}
         {tab === 'security' && (
           <div className="modal-tab-body" key="security">
-            {/* Local Password Change */}
             <div className="security-block">
               <div className="security-block-head">
                 <KeyRound size={14} color="var(--gold-hover)" />
                 <span>Локальный пароль устройства</span>
               </div>
               <p className="security-block-desc">
-                Смена пароля мгновенно перешифровывает только локальную обёртку DEK (без
-                перешифровки истории) и не затрагивает другие ваши устройства.
+                Смена пароля мгновенно перешифровывает локальный ключ хранилища без перешифровки
+                истории и не затрагивает другие ваши устройства.
               </p>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 8 }}>
                 <input
@@ -321,20 +433,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
-            {/* Duress Password & WipePolicy */}
             <div className="security-block" style={{ marginTop: 10 }}>
               <div className="security-block-head">
                 <ShieldAlert size={14} color="var(--priv-super)" />
-                <span>Экстренное стирание (Duress и лимит попыток)</span>
+                <span>Экстренное стирание и тревожный пароль</span>
               </div>
               <p className="security-block-desc">
                 При вводе тревожного пароля или превышении лимита ошибок на экране входа выбранные
-                данные стираются мгновенно (SQLite + VACUUM).
+                данные стираются мгновенно и безвозвратно.
               </p>
 
               <div className="setting-row" style={{ padding: '6px 0 8px' }}>
                 <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  Макс. неверных попыток входа
+                  Максимум неверных попыток входа
                 </span>
                 <div style={{ display: 'flex', gap: 5 }}>
                   {([null, 3, 5, 10] as const).map((cnt) => {
@@ -358,7 +469,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <div className="setting-row" style={{ padding: '8px 0' }}>
                 <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  Тревожный пароль (Duress)
+                  Тревожный пароль
                 </span>
                 <input
                   type="password"
@@ -370,7 +481,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
 
-              <div style={{ marginTop: 10 }}>
+              <div style={{ marginTop: 8 }}>
                 <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 6 }}>
                   Что стирать при срабатывании
                 </div>
@@ -391,11 +502,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
                 <button
                   type="button"
                   className="btn-primary"
-                  style={{ height: 32, fontSize: 12.5 }}
+                  style={{ height: 31, fontSize: 12.5 }}
                   onClick={() => void onSaveWipePolicy(wipePolicy, duressInput.trim() || undefined)}
                 >
                   Сохранить политику защиты
@@ -403,16 +514,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
-            {/* Account Deletion (Local vs Global Tombstone) */}
             <div className="security-block danger-zone" style={{ marginTop: 10 }}>
               <div className="security-block-head" style={{ color: '#cf6b63' }}>
                 <AlertTriangle size={14} />
                 <span>Удаление аккаунта</span>
               </div>
               <p className="security-block-desc">
-                Локальное удаление стирает данные только на этом устройстве. Глобальное удаление
-                публикует подписанный <code>AccountTombstone</code> на все ноды и отзывает все ваши
-                устройства.
+                Локальное удаление стирает данные только на этом устройстве. Полное удаление
+                отправляет подписанный акт уничтожения на все узлы и отзывает все ваши устройства.
               </p>
 
               {deleteMode === 'none' ? (
@@ -440,7 +549,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <div style={{ fontSize: 12.5, color: '#e08b84' }}>
                     {deleteMode === 'everywhere'
-                      ? 'Внимание: будет опубликован необратимый AccountTombstone на все известные ноды!'
+                      ? 'Внимание: будет опубликован необратимый акт удаления на все известные узлы!'
                       : 'Локальный профиль и база этого устройства будут удалены.'}
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
@@ -486,7 +595,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {tab === 'vault' && (
           <div className="modal-tab-body" key="vault">
             <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
-              Режим синхронизации зашифрованного сейфа (Vault)
+              Режим синхронизации зашифрованного сейфа
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 14 }}>
@@ -542,18 +651,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="setting-row">
               <div>
                 <div style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
-                  Тяжёлые файлы (&gt; лимита ноды)
+                  Тяжёлые файлы свыше лимита узла
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  Поведение при отправке файла больше порога max_stored_blob_bytes
+                  Поведение при отправке файла больше разрешённого размера на текущем узле
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 6 }}>
                 {(
                   [
                     ['ask', 'Спрашивать'],
-                    ['p2p', 'Только P2P'],
-                    ['auto', 'Авто-нода'],
+                    ['p2p', 'Напрямую'],
+                    ['auto', 'Авто-узел'],
                   ] as const
                 ).map(([key, label]) => (
                   <button
@@ -578,7 +687,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   Автопереключение релеев и зеркал
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  При падении основной ноды трафик и хранение автоматически переходят на резервную
+                  При падении основного узла трафик и хранение автоматически переходят на резервный
                 </div>
               </div>
               <span style={{ fontSize: 12, color: 'var(--gold-hover)' }}>Активно</span>
@@ -589,7 +698,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {/* ==================== TAB 4: ADVANCED & LIVE DAEMON IPC ==================== */}
         {tab === 'advanced' && (
           <div className="modal-tab-body" key="advanced">
-            {/* Live rune-daemon IPC Bridge */}
             <div className="security-block" style={{ marginBottom: 14 }}>
               <div
                 style={{
@@ -601,7 +709,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 <div className="security-block-head" style={{ marginBottom: 0 }}>
                   <Plug size={14} color="var(--gold-hover)" />
-                  <span>Мост rune-daemon (Local IPC v1)</span>
+                  <span>Подключение к локальному демону</span>
                 </div>
                 <span className={`daemon-badge ${daemonStatus === 'connected' ? 'live' : ''}`}>
                   {daemonStatus === 'connected'
@@ -624,7 +732,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   style={{ height: 32, fontSize: 12 }}
                   value={ipcToken}
                   onChange={(e) => setIpcToken(e.target.value)}
-                  placeholder="Bearer-токен (ipc.token)"
+                  placeholder="Токен из файла ipc.token"
                 />
                 {daemonStatus === 'connected' ? (
                   <button
@@ -645,7 +753,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setIpcBusy(true);
                       void onConnectDaemon({ baseUrl: ipcUrl, token: ipcToken })
                         .catch((err) =>
-                          onNotify(err instanceof Error ? err.message : 'Ошибка IPC'),
+                          onNotify(err instanceof Error ? err.message : 'Ошибка подключения'),
                         )
                         .finally(() => setIpcBusy(false));
                     }}
@@ -658,7 +766,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="setting-row">
               <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                Идентификатор личности (RuneId)
+                Идентификатор личности
               </div>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-strong)' }}>
                 {profile.runeId}
@@ -667,10 +775,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="setting-row">
               <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                Текущая группа OpenMLS
+                Текущая группа шифрования
               </div>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-strong)' }}>
-                {activeGuild.name} · epoch #{activeGuild.mlsEpoch} · {activeGuild.primaryNode}
+                {activeGuild.name} · эпоха #{activeGuild.mlsEpoch} · {activeGuild.primaryNode}
               </span>
             </div>
 
@@ -680,7 +788,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   Строго приватный сетевой режим
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  Отключить DHT и публичные релеи (только прямой P2P и своя нода)
+                  Отключить публичный поиск и чужие релеи (только прямые каналы и свой узел)
                 </div>
               </div>
               <button
@@ -702,7 +810,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div style={{ marginTop: 14 }}>
               <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
-                Известные ноды ({nodes.length})
+                Известные узлы ({nodes.length})
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {nodes.map((node) => (
@@ -733,7 +841,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </span>
                     </div>
                     <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
-                      {node.pingMs} ms · ≤{node.maxBlobMb} МБ · {node.uptime}
+                      {node.pingMs} мс · до {node.maxBlobMb} МБ · {node.uptime}
                     </span>
                   </div>
                 ))}

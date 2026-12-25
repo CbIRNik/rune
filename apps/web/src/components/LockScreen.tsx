@@ -221,7 +221,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                     >
                       <AvatarMark
                         name={profile.displayName}
-                        runeId={profile.runeSlots[0] ?? undefined}
+                        runeId={profile.devices[0]?.runeId}
                         size={26}
                       />
                       <span
@@ -340,10 +340,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           <form onSubmit={handleCreateSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ textAlign: 'center', marginBottom: 4 }}>
               <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-strong)' }}>
-                Новая личность (Перворуна)
+                Новая личность
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                Без почты и телефона — только локальный пароль и криптографическая сид-фраза.
+                Без почты и телефона — только локальный пароль и секретная фраза Перворуны.
               </div>
             </div>
 
@@ -412,7 +412,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
             <div style={{ textAlign: 'center' }}>
               <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--gold-hover)' }}>
-                Ваша Перворуна (Master Seed)
+                Ваша Перворуна
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
                 Запишите эти слова и храните офлайн. Потеря Перворуны необратима — восстановить её
@@ -431,7 +431,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
-                RuneId: {createdSeed.runeId.length > 18 ? `${createdSeed.runeId.slice(0, 16)}…` : createdSeed.runeId}
+                Идентификатор: {createdSeed.runeId.length > 18 ? `${createdSeed.runeId.slice(0, 16)}…` : createdSeed.runeId}
               </span>
               <button
                 type="button"
@@ -612,10 +612,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           <form onSubmit={handleConnectSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ textAlign: 'center', marginBottom: 2 }}>
               <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-strong)' }}>
-                Подключение к rune-daemon
+                Подключение к локальному демону
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                Локальный IPC-мост (127.0.0.1). Токен хранится только в оперативной сессии вкладки.
+                Локальный мост (127.0.0.1). Токен хранится только в оперативной сессии вкладки.
               </div>
             </div>
 
@@ -660,7 +660,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 disabled={busy || !ipcUrl.trim() || !ipcToken.trim()}
               >
                 <Plug size={14} />
-                <span>{busy ? 'Подключение…' : 'Подключить IPC'}</span>
+                <span>{busy ? 'Подключение…' : 'Подключить'}</span>
               </button>
             </div>
           </form>

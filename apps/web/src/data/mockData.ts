@@ -1,11 +1,123 @@
 import {
   ChatMessage,
   Contact,
+  DEFAULT_PRIVACY_SETTINGS,
+  DEFAULT_WIPE_POLICY,
   DirectChat,
+  ExploreGuildItem,
+  GROUP_PERM,
+  GroupChat,
   Guild,
   LocalProfile,
   NodeDescriptor,
+  PairedDevice,
 } from '../types/rune';
+
+const MY_DEVICES: PairedDevice[] = [
+  {
+    id: 'dev-1',
+    label: 'MacBook Pro · Основное',
+    runeId: 'othala',
+    activeNow: true,
+    lastSeen: 'Сейчас в сети',
+    fingerprint: 'ed25519:a4f9…21c8',
+  },
+  {
+    id: 'dev-2',
+    label: 'iPhone · Карманная руна',
+    runeId: 'raidho',
+    activeNow: false,
+    lastSeen: 'Сегодня, 21:40',
+    fingerprint: 'ed25519:7c31…9b04',
+  },
+  {
+    id: 'dev-3',
+    label: 'Рабочий ПК · Linux',
+    runeId: 'algiz',
+    activeNow: false,
+    lastSeen: 'Вчера, 19:15',
+    fingerprint: 'ed25519:5d12…e7a0',
+  },
+];
+
+const TORMUND_DEVICES: PairedDevice[] = [
+  {
+    id: 'dev-t-1',
+    label: 'ThinkPad · Основное',
+    runeId: 'thurisaz',
+    activeNow: true,
+    lastSeen: 'Сейчас в сети',
+    fingerprint: 'ed25519:81bc…4f02',
+  },
+  {
+    id: 'dev-t-2',
+    label: 'Домашний сервер',
+    runeId: 'ingwaz',
+    activeNow: true,
+    lastSeen: 'Сейчас в сети',
+    fingerprint: 'ed25519:3a70…99c1',
+  },
+];
+
+const FREYA_DEVICES: PairedDevice[] = [
+  {
+    id: 'dev-f-1',
+    label: 'MacBook Air',
+    runeId: 'algiz',
+    activeNow: true,
+    lastSeen: 'Сейчас в сети',
+    fingerprint: 'ed25519:c204…88de',
+  },
+  {
+    id: 'dev-f-2',
+    label: 'Pixel · Мобильная руна',
+    runeId: 'sowilo',
+    activeNow: false,
+    lastSeen: 'Сегодня, 22:02',
+    fingerprint: 'ed25519:91fe…0a3b',
+  },
+];
+
+const ASTRID_DEVICES: PairedDevice[] = [
+  {
+    id: 'dev-a-1',
+    label: 'Mac Studio',
+    runeId: 'sowilo',
+    activeNow: true,
+    lastSeen: 'Нет на месте',
+    fingerprint: 'ed25519:4e55…61b9',
+  },
+  {
+    id: 'dev-a-2',
+    label: 'iPad Pro',
+    runeId: 'ansuz',
+    activeNow: false,
+    lastSeen: 'Сегодня, 18:10',
+    fingerprint: 'ed25519:17d9…2f44',
+  },
+];
+
+const SIGURD_DEVICES: PairedDevice[] = [
+  {
+    id: 'dev-s-1',
+    label: 'Рабочая станция',
+    runeId: 'tiwaz',
+    activeNow: true,
+    lastSeen: 'Не беспокоить',
+    fingerprint: 'ed25519:6b82…1d5e',
+  },
+];
+
+const BJORN_DEVICES: PairedDevice[] = [
+  {
+    id: 'dev-b-1',
+    label: 'Ноутбук · Полевой',
+    runeId: 'raidho',
+    activeNow: false,
+    lastSeen: 'Был в сети вчера',
+    fingerprint: 'ed25519:0f43…7c9a',
+  },
+];
 
 export const CURRENT_USER: LocalProfile = {
   id: 'me',
@@ -14,25 +126,10 @@ export const CURRENT_USER: LocalProfile = {
   bio: 'Кую децентрализованную связь без центральных серверов. Свет в зале не гашу.',
   runeId: 'ivan#7k9m',
   status: 'online',
-  devicesCount: 2,
   biometricEnabled: true,
-  runeSlots: ['othala', 'algiz', 'thurisaz', 'ansuz', null],
-  devices: [
-    {
-      id: 'dev-1',
-      label: 'MacBook Pro · Основное',
-      runeId: 'othala',
-      activeNow: true,
-      lastSeen: 'Сейчас в сети',
-    },
-    {
-      id: 'dev-2',
-      label: 'iPhone · Карманная руна',
-      runeId: 'raidho',
-      activeNow: false,
-      lastSeen: 'Сегодня, 21:40',
-    },
-  ],
+  wipePolicy: DEFAULT_WIPE_POLICY,
+  privacySettings: DEFAULT_PRIVACY_SETTINGS,
+  devices: MY_DEVICES,
 };
 
 export const LOCAL_PROFILES: LocalProfile[] = [
@@ -40,13 +137,13 @@ export const LOCAL_PROFILES: LocalProfile[] = [
   {
     id: 'alt-forge',
     displayName: 'Вальд',
-    title: 'Кузнец Протокола',
+    title: 'Кузнец протокола',
     bio: 'Тестовый профиль для отладки узлов.',
     runeId: 'vald#3x8q',
     status: 'online',
-    devicesCount: 1,
     biometricEnabled: false,
-    runeSlots: ['thurisaz', 'ingwaz', 'tiwaz', null, null],
+    wipePolicy: DEFAULT_WIPE_POLICY,
+    privacySettings: DEFAULT_PRIVACY_SETTINGS,
     devices: [
       {
         id: 'dev-alt-1',
@@ -54,27 +151,67 @@ export const LOCAL_PROFILES: LocalProfile[] = [
         runeId: 'thurisaz',
         activeNow: true,
         lastSeen: 'Сейчас в сети',
+        fingerprint: 'ed25519:b701…44fa',
       },
     ],
   },
 ];
 
 export const CONTACTS: Contact[] = [
-  { id: 'tormund', displayName: 'Тормунд', status: 'online' },
-  { id: 'freya', displayName: 'Фрейя', status: 'online' },
-  { id: 'sigurd', displayName: 'Сигурд', status: 'dnd' },
-  { id: 'astrid', displayName: 'Астрид', status: 'idle' },
-  { id: 'bjorn', displayName: 'Бьёрн', status: 'offline' },
+  {
+    id: 'tormund',
+    displayName: 'Тормунд',
+    title: 'Архитектор ядра',
+    bio: 'Слепые узлы, журнал и устойчивость к обрывам.',
+    status: 'online',
+    pinned: true,
+    devices: TORMUND_DEVICES,
+  },
+  {
+    id: 'freya',
+    displayName: 'Фрейя',
+    title: 'Мастер шифров',
+    bio: 'Ротация эпох и нулевое доверие к серверам.',
+    status: 'online',
+    devices: FREYA_DEVICES,
+  },
+  {
+    id: 'sigurd',
+    displayName: 'Сигурд',
+    title: 'Страж зеркал',
+    bio: 'Держу северные релеи и резервные хранилища.',
+    status: 'dnd',
+    devices: SIGURD_DEVICES,
+  },
+  {
+    id: 'astrid',
+    displayName: 'Астрид',
+    title: 'Резчик интерфейса',
+    bio: 'Чёрный обсидиан, резной камень и античное золото.',
+    status: 'idle',
+    devices: ASTRID_DEVICES,
+  },
+  {
+    id: 'bjorn',
+    displayName: 'Бьёрн',
+    title: 'Путник сети',
+    bio: 'Прямые маршруты и локальные сети.',
+    status: 'offline',
+    devices: BJORN_DEVICES,
+  },
 ];
 
 export const INITIAL_GUILDS: Guild[] = [
   {
     id: 'kronverk',
     name: 'Кронверк',
+    pinned: true,
     runeSeed: 'guild-kronverk-01',
     mlsEpoch: 42,
     primaryNode: 'frost.rune.local',
-    joinPolicy: 'Закрытый',
+    backupNodes: ['mirror.nord.net', 'pub-01.rune.network'],
+    autoFailover: true,
+    joinPolicy: 'По заявке',
     historyVisibility: 'Strict',
     isOwner: true,
     unreadTotal: 3,
@@ -82,6 +219,15 @@ export const INITIAL_GUILDS: Guild[] = [
       { id: 'lord', name: 'Хранители' },
       { id: 'smith', name: 'Разработка' },
       { id: 'warden', name: 'Инфраструктура' },
+    ],
+    knockRequests: [
+      {
+        id: 'knock-1',
+        applicantId: 'leif',
+        applicantName: 'Лейф',
+        introText: 'Помогаю тестировать аудиокодек на слабом мобильном канале.',
+        createdAt: '22:10',
+      },
     ],
     members: [
       {
@@ -91,54 +237,54 @@ export const INITIAL_GUILDS: Guild[] = [
         bio: 'Кую децентрализованную связь без центральных серверов. Свет в зале не гашу.',
         roleId: 'lord',
         status: 'online',
-        runeSlots: ['othala', 'algiz', 'thurisaz', 'ansuz', null],
+        devices: MY_DEVICES,
       },
       {
         id: 'tormund',
         displayName: 'Тормунд',
-        title: 'Архитектор Ядра',
-        bio: 'Слепые ноды, SQLite WAL и устойчивость к штормам.',
+        title: 'Архитектор ядра',
+        bio: 'Слепые узлы, журнал и устойчивость к штормам.',
         roleId: 'lord',
         status: 'online',
         speaking: true,
-        runeSlots: ['thurisaz', 'ingwaz', 'tiwaz', 'othala', null],
+        devices: TORMUND_DEVICES,
       },
       {
         id: 'freya',
         displayName: 'Фрейя',
-        title: 'Мастер Шифров',
-        bio: 'OpenMLS, ротация эпох и нулевое доверие к серверам.',
+        title: 'Мастер шифров',
+        bio: 'Ротация эпох и нулевое доверие к серверам.',
         roleId: 'smith',
         status: 'online',
-        runeSlots: ['algiz', 'sowilo', 'ingwaz', null, null],
+        devices: FREYA_DEVICES,
       },
       {
         id: 'astrid',
         displayName: 'Астрид',
-        title: 'Резчик Интерфейса',
+        title: 'Резчик интерфейса',
         bio: 'Чёрный обсидиан, резной камень и античное золото.',
         roleId: 'smith',
         status: 'idle',
-        runeSlots: ['sowilo', 'ansuz', 'othala', null, null],
+        devices: ASTRID_DEVICES,
       },
       {
         id: 'sigurd',
         displayName: 'Сигурд',
-        title: 'Страж Зеркал',
+        title: 'Страж зеркал',
         bio: 'Держу северные релеи и резервные хранилища.',
         roleId: 'warden',
         status: 'dnd',
         muted: true,
-        runeSlots: ['tiwaz', 'raidho', 'algiz', null, null],
+        devices: SIGURD_DEVICES,
       },
       {
         id: 'bjorn',
         displayName: 'Бьёрн',
-        title: 'Путник Сети',
+        title: 'Путник сети',
         bio: 'Прямые маршруты и локальные сети.',
         roleId: 'warden',
         status: 'offline',
-        runeSlots: ['raidho', 'tiwaz', null, null, null],
+        devices: BJORN_DEVICES,
       },
     ],
     channels: [
@@ -201,7 +347,9 @@ export const INITIAL_GUILDS: Guild[] = [
     runeSeed: 'guild-runeforge-02',
     mlsEpoch: 17,
     primaryNode: 'forge.community.rune',
-    joinPolicy: 'По приглашению',
+    backupNodes: ['mirror.nord.net'],
+    autoFailover: true,
+    joinPolicy: 'Закрытая',
     historyVisibility: 'Shared',
     isOwner: true,
     unreadTotal: 1,
@@ -217,25 +365,25 @@ export const INITIAL_GUILDS: Guild[] = [
         bio: 'Кую децентрализованную связь без центральных серверов.',
         roleId: 'master',
         status: 'online',
-        runeSlots: ['othala', 'algiz', 'thurisaz', 'ansuz', null],
+        devices: MY_DEVICES,
       },
       {
         id: 'astrid',
         displayName: 'Астрид',
-        title: 'Резчик Интерфейса',
+        title: 'Резчик интерфейса',
         bio: 'Чёрный обсидиан, резной камень и античное золото.',
         roleId: 'master',
         status: 'idle',
-        runeSlots: ['sowilo', 'ansuz', 'othala', null, null],
+        devices: ASTRID_DEVICES,
       },
       {
         id: 'freya',
         displayName: 'Фрейя',
-        title: 'Мастер Шифров',
-        bio: 'OpenMLS, ротация эпох и нулевое доверие к серверам.',
+        title: 'Мастер шифров',
+        bio: 'Ротация эпох и нулевое доверие к серверам.',
         roleId: 'artisan',
         status: 'online',
-        runeSlots: ['algiz', 'sowilo', 'ingwaz', null, null],
+        devices: FREYA_DEVICES,
       },
     ],
     channels: [
@@ -263,7 +411,10 @@ export const INITIAL_GUILDS: Guild[] = [
     runeSeed: 'guild-northwatch-03',
     mlsEpoch: 118,
     primaryNode: 'pub-01.rune.network',
-    joinPolicy: 'Открытый',
+    backupNodes: ['mirror.nord.net'],
+    autoFailover: false,
+    joinPolicy: 'Открытая',
+    historyVisibility: 'Shared',
     unreadTotal: 0,
     roles: [{ id: 'guide', name: 'Участники' }],
     members: [
@@ -274,16 +425,16 @@ export const INITIAL_GUILDS: Guild[] = [
         bio: 'Кую децентрализованную связь без центральных серверов.',
         roleId: 'guide',
         status: 'online',
-        runeSlots: ['othala', 'algiz', 'thurisaz', 'ansuz', null],
+        devices: MY_DEVICES,
       },
       {
         id: 'sigurd',
         displayName: 'Сигурд',
-        title: 'Страж Зеркал',
+        title: 'Страж зеркал',
         bio: 'Держу северные релеи и резервные хранилища.',
         roleId: 'guide',
         status: 'dnd',
-        runeSlots: ['tiwaz', 'raidho', 'algiz', null, null],
+        devices: SIGURD_DEVICES,
       },
     ],
     channels: [
@@ -299,6 +450,40 @@ export const INITIAL_GUILDS: Guild[] = [
   },
 ];
 
+export const EXPLORE_GUILDS: ExploreGuildItem[] = [
+  {
+    id: 'exp-rust-nord',
+    name: 'Северная кузница Rust',
+    description: 'Открытое сообщество системных разработчиков, обсуждение протоколов и аудио.',
+    tags: ['разработка', 'протокол', 'открытая'],
+    primaryNode: 'pub-01.rune.network',
+    joinPolicy: 'Открытая',
+    memberCount: 248,
+    runeSeed: 'guild-rust-nord-04',
+  },
+  {
+    id: 'exp-selfhost',
+    name: 'Хранители узлов',
+    description: 'Помощь в поднятии домашних и публичных узлов, обмен зеркалами и мониторинг.',
+    tags: ['узлы', 'инфраструктура', 'зеркала'],
+    primaryNode: 'mirror.nord.net',
+    joinPolicy: 'Открытая',
+    memberCount: 134,
+    runeSeed: 'guild-selfhost-05',
+  },
+  {
+    id: 'exp-crypto-guild',
+    name: 'Круг прикладной криптографии',
+    description: 'Разбор атак, аудит реализаций шифрования и закрытые тестовые сессии.',
+    tags: ['шифрование', 'аудит', 'приватность'],
+    primaryNode: 'pub-01.rune.network',
+    joinPolicy: 'По заявке',
+    memberCount: 62,
+    runeSeed: 'guild-crypto-06',
+  },
+];
+
+/** Friend sub-chats: Tormund has TWO sub-chats (Обычный + Теневой) demonstrating v2 sub-lists! */
 export const INITIAL_DM_CHATS: DirectChat[] = [
   {
     id: 'dm-tormund-common',
@@ -306,9 +491,22 @@ export const INITIAL_DM_CHATS: DirectChat[] = [
     peerName: 'Тормунд',
     peerStatus: 'online',
     chatType: 'common',
+    title: 'Основной',
+    pinned: true,
     unreadCount: 1,
     lastMessagePreview: 'Сборка прошла без предупреждений, всё готово к тесту',
     lastActivity: '22:18',
+  },
+  {
+    id: 'dm-tormund-shadow',
+    peerId: 'tormund',
+    peerName: 'Тормунд',
+    peerStatus: 'online',
+    chatType: 'shadow',
+    title: 'Ключи релизов',
+    unreadCount: 0,
+    lastMessagePreview: 'Проверил контрольную сумму пакета напрямую',
+    lastActivity: '21:12',
   },
   {
     id: 'dm-freya-shadow',
@@ -316,6 +514,7 @@ export const INITIAL_DM_CHATS: DirectChat[] = [
     peerName: 'Фрейя',
     peerStatus: 'online',
     chatType: 'shadow',
+    title: 'Прямой канал',
     unreadCount: 0,
     lastMessagePreview: 'Передала тестовые ключи напрямую',
     lastActivity: '21:54',
@@ -326,6 +525,7 @@ export const INITIAL_DM_CHATS: DirectChat[] = [
     peerName: 'Сигурд',
     peerStatus: 'dnd',
     chatType: 'secret',
+    title: 'Секретный',
     unreadCount: 0,
     lastMessagePreview: 'Доступ к резервному хранилищу обновлён',
     lastActivity: '20:31',
@@ -336,10 +536,67 @@ export const INITIAL_DM_CHATS: DirectChat[] = [
     peerName: 'Астрид',
     peerStatus: 'idle',
     chatType: 'super_secret',
+    title: 'Разовая сессия',
     unreadCount: 0,
     lastMessagePreview: 'Временная сессия открыта',
     lastActivity: '22:21',
   },
+];
+
+export const INITIAL_GROUPS: GroupChat[] = [
+  {
+    id: 'grp-council',
+    name: 'Совет релиза',
+    pinned: true,
+    chatType: 'shadow',
+    ownerId: 'me',
+    version: 3,
+    unreadCount: 1,
+    lastMessagePreview: 'Фрейя: Все проверки v2 прошли чисто',
+    lastActivity: '22:26',
+    members: [
+      {
+        id: 'me',
+        displayName: 'Иван',
+        status: 'online',
+        permissions: GROUP_PERM.OWNER_ALL,
+        isOwner: true,
+        devices: MY_DEVICES,
+      },
+      {
+        id: 'tormund',
+        displayName: 'Тормунд',
+        status: 'online',
+        permissions: GROUP_PERM.INVITE | GROUP_PERM.EDIT_META | GROUP_PERM.DOWNGRADE_PRIVACY,
+        isOwner: false,
+        devices: TORMUND_DEVICES,
+      },
+      {
+        id: 'freya',
+        displayName: 'Фрейя',
+        status: 'online',
+        permissions: GROUP_PERM.INVITE | GROUP_PERM.DELETE_ANY,
+        isOwner: false,
+        devices: FREYA_DEVICES,
+      },
+      {
+        id: 'astrid',
+        displayName: 'Астрид',
+        status: 'idle',
+        permissions: GROUP_PERM.EDIT_META,
+        isOwner: false,
+        devices: ASTRID_DEVICES,
+      },
+    ],
+  },
+];
+
+// Realistic 36-bar speech amplitude envelope (syllabic swells + natural breath pause)
+const REALISTIC_VOICE_WAVEFORM = [
+  16, 28, 46, 68, 84, 72, 54, 34, 22, 18,
+  38, 64, 92, 86, 62, 48, 76, 88, 70, 42,
+  24, 16, 20, 44, 74, 90, 78, 56, 66, 82,
+  64, 48, 36, 28, 20, 14,
 ];
 
 export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
@@ -349,7 +606,7 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
       scopeId: 'ch-hall',
       senderId: 'tormund',
       senderName: 'Тормунд',
-      body: 'Хранилище и синхронизация переведены в автоматический режим. Все сообщения шифруются на устройстве до отправки.',
+      body: 'Хранилище и синхронизация переведены в автоматический режим. Все сообщения шифруются на устройстве до отправки, а скрытый текст вроде ||ключа резервной копии|| открывается только по клику.',
       createdAt: '21:42',
       privacyLevel: 'common',
     },
@@ -358,7 +615,7 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
       scopeId: 'ch-hall',
       senderId: 'freya',
       senderName: 'Фрейя',
-      body: 'Обновила ключи группы и приложила архив с тестовыми данными.',
+      body: '@Иван обновила ключи группы и приложила архив с тестовыми данными.',
       createdAt: '21:49',
       edited: true,
       privacyLevel: 'common',
@@ -366,6 +623,12 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
         id: 'att-1',
         filename: 'test-vectors-v1.tar.zst',
         sizeLabel: '4.8 МБ',
+      },
+      linkPreview: {
+        url: 'https://docs.rune.network/spec/v1.1',
+        siteName: 'Документация Rune',
+        title: 'Спецификация протокола и безопасности v1.1',
+        description: 'Сквозное шифрование, 4 уровня приватности, авто-переезд узлов и перенос звонка.',
       },
     },
     {
@@ -398,7 +661,7 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
       voiceNote: {
         id: 'vn-1',
         durationSec: 12,
-        bars: [28, 52, 74, 44, 86, 65, 92, 48, 70, 58, 82, 40, 62, 78, 50, 34, 68, 84, 54, 30],
+        bars: REALISTIC_VOICE_WAVEFORM,
       },
     },
     {
@@ -406,9 +669,10 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
       scopeId: 'ch-hall',
       senderId: 'me',
       senderName: 'Иван',
-      body: 'Сделал полноценную страницу профиля с высеченными в слотах рунами, запись голосовых и аккуратные анимации.',
+      body: 'Обновил клиент под вторую версию протокола: подсписки чатов, группы, поиск, таймер самоуничтожения и пересылка.',
       createdAt: '00:25',
       privacyLevel: 'common',
+      receiptStatus: 'read',
     },
   ],
   'ch-forge': [
@@ -450,7 +714,7 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
       scopeId: 'ch-rf-design',
       senderId: 'astrid',
       senderName: 'Астрид',
-      body: 'Резные руны в каменных слотах карточки профиля выглядят по-настоящему самобытно.',
+      body: 'Кристалл личной руны и каменные слоты привязанных устройств отлично вписываются в общую картину.',
       createdAt: '22:44',
       privacyLevel: 'common',
     },
@@ -484,6 +748,18 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
       body: 'Отправил тебе разовый токен повышенным уровнем прямо в этом чате — он не сохранится на сервере.',
       createdAt: '22:18',
       privacyLevel: 'shadow',
+      receiptStatus: 'read',
+    },
+  ],
+  'dm-tormund-shadow': [
+    {
+      id: 'dm-ts-1',
+      scopeId: 'dm-tormund-shadow',
+      senderId: 'tormund',
+      senderName: 'Тормунд',
+      body: 'Проверил контрольную сумму пакета напрямую — всё сошлось до байта.',
+      createdAt: '21:12',
+      privacyLevel: 'shadow',
     },
   ],
   'dm-freya-shadow': [
@@ -492,7 +768,7 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
       scopeId: 'dm-freya-shadow',
       senderId: 'freya',
       senderName: 'Фрейя',
-      body: 'Передала тестовые ключи напрямую. Этот чат теневой, на ноды ничего не уходит.',
+      body: 'Передала тестовые ключи напрямую. Этот чат теневой, на узлы ничего не уходит.',
       createdAt: '21:54',
       privacyLevel: 'shadow',
     },
@@ -514,9 +790,29 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
       scopeId: 'dm-astrid-super',
       senderId: 'astrid',
       senderName: 'Астрид',
-      body: 'Временная контрольная фраза: `north-iron-wolf-44`. После сверки можно сжечь сессию.',
+      body: 'Временная контрольная фраза: `север-железо-волк-44`. После сверки можно сжечь сессию.',
       createdAt: '22:21',
       privacyLevel: 'super_secret',
+    },
+  ],
+  'grp-council': [
+    {
+      id: 'grp-c-1',
+      scopeId: 'grp-council',
+      senderId: 'tormund',
+      senderName: 'Тормунд',
+      body: 'Запустил групповой теневой чат — права участников и ротация ключей работают в один клик.',
+      createdAt: '22:20',
+      privacyLevel: 'shadow',
+    },
+    {
+      id: 'grp-c-2',
+      scopeId: 'grp-council',
+      senderId: 'freya',
+      senderName: 'Фрейя',
+      body: 'Все проверки второй версии бэкенда прошли чисто, можно подключать интерфейс.',
+      createdAt: '22:26',
+      privacyLevel: 'shadow',
     },
   ],
 };
@@ -524,7 +820,7 @@ export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
 export const NODES: NodeDescriptor[] = [
   {
     id: 'node-home',
-    name: 'Домашняя нода',
+    name: 'Домашний узел',
     address: 'frost.rune.local:7443',
     mode: 'private',
     isHome: true,

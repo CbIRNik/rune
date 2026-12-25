@@ -4,7 +4,7 @@ import { Guild } from '../types/rune';
 import { GuildMark, RuneBrandMark } from './RuneEmblem';
 
 interface GuildRailProps {
-  mode: 'guild' | 'dm';
+  mode: 'guild' | 'dm' | 'group';
   guilds: Guild[];
   activeGuildId: string;
   dmUnreadTotal: number;
@@ -31,13 +31,13 @@ export const GuildRail: React.FC<GuildRailProps> = ({
   return (
     <nav className="guild-rail" aria-label="Серверы">
       <div className="rail-slot">
-        {mode === 'dm' && <span className="rail-bar" />}
-        {mode !== 'dm' && dmUnreadTotal > 0 && <span className="rail-dot" />}
+        {mode !== 'guild' && <span className="rail-bar" />}
+        {mode === 'guild' && dmUnreadTotal > 0 && <span className="rail-dot" />}
         <button
           type="button"
-          className={`rail-circle-btn ${mode === 'dm' ? 'active' : ''}`}
+          className={`rail-circle-btn ${mode !== 'guild' ? 'active' : ''}`}
           onClick={onSelectDmMode}
-          title="Личные сообщения"
+          title="Личные сообщения и группы"
         >
           <RuneBrandMark size={22} />
           {dmUnreadTotal > 0 && (

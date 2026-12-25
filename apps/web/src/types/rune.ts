@@ -8,6 +8,8 @@ export type VaultSyncMode = 'off' | 'manual' | 'auto' | 'auto_and_manual';
 
 export type LargeFileStrategyChoice = 'p2p_only' | 'auto_public_node' | 'manual_node';
 
+export type ReceiptStatus = 'sent' | 'delivered' | 'read';
+
 export const PRIVACY_RANK: Record<PrivacyLevel, number> = {
   common: 0,
   shadow: 1,
@@ -17,9 +19,9 @@ export const PRIVACY_RANK: Record<PrivacyLevel, number> = {
 
 /**
  * Matches `rune_proto::privacy::validate_chat_level_transition`:
- * - Lowering persistent chat privacy (`secret -> shadow -> common`) is ALLOWED.
+ * - Unilateral 1-click lowering (`secret -> shadow -> common`) is ALLOWED.
  * - Raising an existing chat's privacy level is FORBIDDEN.
- * - `super_secret` is strictly immutable (cannot convert to or from it).
+ * - `super_secret` is strictly immutable.
  */
 export function canDowngradeChatLevel(
   current: PrivacyLevel,
@@ -28,6 +30,11 @@ export function canDowngradeChatLevel(
   if (current === target) return false;
   if (current === 'super_secret' || target === 'super_secret') return false;
   return PRIVACY_RANK[target] < PRIVACY_RANK[current];
+}
+
+/** Forwarding from Secret or Super Secret is strictly forbidden by protocol. */
+export function canForwardMessage(level: PrivacyLevel): boolean {
+  return level === 'common' || level === 'shadow';
 }
 
 export interface PrivacyMeta {
@@ -42,8 +49,8 @@ export interface PrivacyMeta {
 export const PRIVACY_META: Record<PrivacyLevel, PrivacyMeta> = {
   common: {
     level: 'common',
-    title: 'Обычный (Common)',
-    shortTitle: 'Common',
+    title: 'Обычный',
+    shortTitle: 'Обычный',
     colorVar: 'var(--priv-common)',
     shortDesc: 'Синхронизация между всеми устройствами',
     fullDesc:
@@ -51,31 +58,38 @@ export const PRIVACY_META: Record<PrivacyLevel, PrivacyMeta> = {
   },
   shadow: {
     level: 'shadow',
-    title: 'Теневой (Shadow)',
-    shortTitle: 'Shadow',
+    title: 'Теневой',
+    shortTitle: 'Теневой',
     colorVar: 'var(--priv-shadow)',
-    shortDesc: 'Прямой P2P, без хранения на серверах',
+    shortDesc: 'Прямой обмен между устройствами, без серверов',
     fullDesc:
-      'Сообщения передаются напрямую между устройствами и никогда не попадают на ноды. Хранятся только локально.',
+      'Сообщения передаются напрямую между устройствами и никогда не попадают на узлы хранения. Хранятся только локально.',
   },
   secret: {
     level: 'secret',
-    title: 'Секретный (Secret)',
-    shortTitle: 'Secret',
+    title: 'Секретный',
+    shortTitle: 'Секретный',
     colorVar: 'var(--priv-secret)',
-    shortDesc: 'Отдельный пароль и скрытие от посторонних глаз',
+    shortDesc: 'Отдельный пароль и защита от посторонних глаз',
     fullDesc:
-      'Прямой P2P, отдельный пароль устройства для доступа и размытие текста до наведения курсора.',
+      'Прямой обмен между устройствами, отдельный локальный пароль для доступа и размытие текста до наведения.',
   },
   super_secret: {
     level: 'super_secret',
-    title: 'Эфемерный (Super Secret)',
-    shortTitle: 'Super Secret',
+    title: 'Эфемерный',
+    shortTitle: 'Эфемерный',
     colorVar: 'var(--priv-super)',
-    shortDesc: 'Только в памяти, без записи на диск',
+    shortDesc: 'Только в оперативной памяти, без записи на диск',
     fullDesc:
       'Существует только в оперативной памяти, отправляется только онлайн и мгновенно стирается при закрытии или сжигании.',
   },
+};
+
+export const STATUS_LABEL: Record<PresenceStatus, string> = {
+  online: 'В сети',
+  idle: 'Нет на месте',
+  dnd: 'Не беспокоить',
+  offline: 'Не в сети',
 };
 
 export interface AudioPresetMeta {
@@ -89,27 +103,41 @@ export const AUDIO_PRESETS: AudioPresetMeta[] = [
   {
     id: 'LowSurvival',
     label: 'Слабый сигнал',
-    bitrate: '12 kbps',
+    bitrate: '12 кбит/с',
     desc: 'Режим выживания при плохом соединении и потерях',
   },
   {
     id: 'Standard',
     label: 'Стандарт',
-    bitrate: '32 kbps',
+    bitrate: '32 кбит/с',
     desc: 'Сбалансированный голос для мобильной сети',
   },
   {
     id: 'High',
     label: 'Высокое',
-    bitrate: '64 kbps',
-    desc: 'Чистый голос с низким джиттером (по умолчанию)',
+    bitrate: '64 кбит/с',
+    desc: 'Чистый голос с минимальной задержкой',
   },
   {
     id: 'UltraMusic',
     label: 'Студийное',
-    bitrate: '128 kbps',
-    desc: 'Стерео Opus для музыки и трансляций',
+    bitrate: '128 кбит/с',
+    desc: 'Стерео для музыки и трансляций',
   },
+];
+
+export interface TtlOption {
+  label: string;
+  shortLabel: string;
+  secs: number | null;
+}
+
+export const TTL_OPTIONS: TtlOption[] = [
+  { label: 'Без таймера', shortLabel: 'Выкл', secs: null },
+  { label: '30 секунд', shortLabel: '30с', secs: 30 },
+  { label: '5 минут', shortLabel: '5м', secs: 300 },
+  { label: '1 час', shortLabel: '1ч', secs: 3600 },
+  { label: '24 часа', shortLabel: '24ч', secs: 86400 },
 ];
 
 export type ChannelKind = 'text' | 'voice';
@@ -131,6 +159,15 @@ export interface GuildRole {
   name: string;
 }
 
+export interface PairedDevice {
+  id: string;
+  label: string;
+  runeId: string;
+  activeNow: boolean;
+  lastSeen: string;
+  fingerprint?: string;
+}
+
 export interface GuildMember {
   id: string;
   displayName: string;
@@ -138,46 +175,65 @@ export interface GuildMember {
   bio: string;
   roleId: string;
   status: PresenceStatus;
-  runeSlots: Array<string | null>;
+  /** Devices paired to this member's identity — rendered in ProfileCard rune sockets */
+  devices: PairedDevice[];
   speaking?: boolean;
   muted?: boolean;
+}
+
+export interface GuildKnockEntry {
+  id: string;
+  applicantId: string;
+  applicantName: string;
+  introText: string;
+  createdAt: string;
 }
 
 export interface Guild {
   id: string;
   name: string;
+  localAlias?: string;
+  pinned?: boolean;
   runeSeed: string;
   mlsEpoch: number;
   primaryNode: string;
-  joinPolicy: 'Закрытый' | 'По приглашению' | 'Открытый';
-  historyVisibility?: 'Strict' | 'Shared';
+  backupNodes: string[];
+  autoFailover: boolean;
+  joinPolicy: 'Закрытая' | 'По заявке' | 'Открытая';
+  historyVisibility: 'Strict' | 'Shared';
   isOwner?: boolean;
   unreadTotal: number;
   channels: GuildChannel[];
   roles: GuildRole[];
   members: GuildMember[];
+  knockRequests?: GuildKnockEntry[];
+}
+
+export interface ExploreGuildItem {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  primaryNode: string;
+  joinPolicy: 'Открытая' | 'По заявке';
+  memberCount: number;
+  runeSeed: string;
 }
 
 export interface Contact {
   id: string;
   displayName: string;
+  petname?: string;
+  bio?: string;
+  title?: string;
   status: PresenceStatus;
   runeId?: string;
+  pinned?: boolean;
+  blocked?: boolean;
+  devices: PairedDevice[];
 }
 
-export type PendingDmAction =
-  | {
-      kind: 'invite';
-      chatLevel: PrivacyLevel;
-      initiator: 'self' | 'peer';
-    }
-  | {
-      kind: 'downgrade';
-      fromLevel: PrivacyLevel;
-      toLevel: PrivacyLevel;
-      initiator: 'self' | 'peer';
-    };
-
+/** Individual DM sub-chat inside a friend's expandable sub-list (`SocialGraph.dm_chats`). */
 export interface DirectChat {
   id: string;
   peerId: string;
@@ -185,10 +241,46 @@ export interface DirectChat {
   peerStatus: PresenceStatus;
   peerRuneId?: string;
   chatType: PrivacyLevel;
+  title?: string;
+  localAlias?: string;
+  pinned?: boolean;
   unreadCount: number;
   lastMessagePreview: string;
   lastActivity: string;
-  pendingAction?: PendingDmAction;
+}
+
+/** Bitmask matching `rune_proto::group::GroupPermissions`. */
+export const GROUP_PERM = {
+  INVITE: 1 << 0,
+  KICK: 1 << 1,
+  EDIT_META: 1 << 2,
+  DELETE_ANY: 1 << 3,
+  DOWNGRADE_PRIVACY: 1 << 4,
+  OWNER_ALL: (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4),
+} as const;
+
+export interface GroupChatMember {
+  id: string;
+  displayName: string;
+  status: PresenceStatus;
+  permissions: number;
+  isOwner: boolean;
+  devices: PairedDevice[];
+}
+
+/** Lightweight Group DM (`GroupConfig` in v2 backend). */
+export interface GroupChat {
+  id: string;
+  name: string;
+  localAlias?: string;
+  pinned?: boolean;
+  chatType: Exclude<PrivacyLevel, 'super_secret'>;
+  ownerId: string;
+  version: number;
+  unreadCount: number;
+  lastMessagePreview: string;
+  lastActivity: string;
+  members: GroupChatMember[];
 }
 
 export interface MessageAttachment {
@@ -206,6 +298,13 @@ export interface VoiceNote {
   bars: number[];
 }
 
+export interface LinkPreviewCard {
+  url: string;
+  title: string;
+  description?: string;
+  siteName?: string;
+}
+
 export interface ChatMessage {
   id: string;
   scopeId: string;
@@ -214,7 +313,16 @@ export interface ChatMessage {
   body: string;
   createdAt: string;
   edited?: boolean;
+  isSystem?: boolean;
   privacyLevel: PrivacyLevel;
+  receiptStatus?: ReceiptStatus;
+  expiresAtMs?: number;
+  ttlLabel?: string;
+  forwardedFrom?: {
+    senderName: string | null;
+    originalTime: string;
+  };
+  linkPreview?: LinkPreviewCard;
   replyTo?: {
     senderName: string;
     excerpt: string;
@@ -235,14 +343,6 @@ export interface NodeDescriptor {
   vaultStored?: boolean;
 }
 
-export interface PairedDevice {
-  id: string;
-  label: string;
-  runeId: string;
-  activeNow: boolean;
-  lastSeen: string;
-}
-
 export interface WipeTargetConfig {
   common_local: boolean;
   common_nodes: boolean;
@@ -257,6 +357,14 @@ export interface WipePolicyConfig {
   on_duress_password: WipeTargetConfig;
 }
 
+export interface UserPrivacySettingsConfig {
+  auto_lock_secs: number | null;
+  secret_auto_lock_secs: number | null;
+  send_read_receipts: boolean;
+  auto_link_previews: boolean;
+  peer_volumes: Record<string, number>;
+}
+
 export interface LocalProfile {
   id: string;
   displayName: string;
@@ -264,14 +372,13 @@ export interface LocalProfile {
   bio: string;
   runeId: string;
   status: PresenceStatus;
-  devicesCount: number;
   biometricEnabled: boolean;
   isHidden?: boolean;
   secretPinConfigured?: boolean;
   duressPassword?: string;
   wipePolicy?: WipePolicyConfig;
-  /** 5 carved rune sockets displayed on the profile card (slot 0 = keystone rune) */
-  runeSlots: Array<string | null>;
+  privacySettings: UserPrivacySettingsConfig;
+  /** Paired devices of this identity (each device is a Device Rune shown in ProfileCard sockets) */
   devices: PairedDevice[];
 }
 
@@ -291,4 +398,12 @@ export const DEFAULT_WIPE_POLICY: WipePolicyConfig = {
     secret_local: true,
     revoke_device: false,
   },
+};
+
+export const DEFAULT_PRIVACY_SETTINGS: UserPrivacySettingsConfig = {
+  auto_lock_secs: null,
+  secret_auto_lock_secs: 300,
+  send_read_receipts: true,
+  auto_link_previews: false,
+  peer_volumes: {},
 };

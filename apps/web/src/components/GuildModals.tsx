@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ArrowRightLeft,
   Check,
   Copy,
   FileArchive,
@@ -7,7 +8,9 @@ import {
   Hash,
   Radio,
   Server,
+  UserCheck,
   UserPlus,
+  UserX,
   Volume2,
   X,
 } from 'lucide-react';
@@ -114,7 +117,7 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
                   <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
                     Голосовой
                   </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>P2P / SFU Opus</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Шифрованный звук</div>
                 </div>
               </button>
             </div>
@@ -156,7 +159,7 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
                     >
                       <PrivacyIcon level={lvl} size={13} />
                       <span style={{ fontSize: 12.5, color: 'var(--text-strong)' }}>
-                        {meta.shortTitle}
+                        {meta.title}
                       </span>
                     </button>
                   );
@@ -180,30 +183,42 @@ export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
 };
 
 /* ==========================================================================
-   2. Guild Invite Modal (Runic QR + Invite Link + Direct Contact Invite)
+   2. Guild Management Modal (Invite Crystal QR + Knock Requests + Node Failover)
    ========================================================================== */
 
 interface GuildInviteModalProps {
   guild: Guild;
   contacts: Contact[];
+  nodes: NodeDescriptor[];
   onClose: () => void;
   onInviteContact: (contact: Contact) => void;
+  onApproveKnock: (knockId: string) => void;
+  onRejectKnock: (knockId: string) => void;
+  onToggleAutoFailover: () => void;
+  onMigrateGuildNode: (newPrimaryAddress: string) => void;
   onNotify: (msg: string) => void;
 }
 
 export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
   guild,
   contacts,
+  nodes,
   onClose,
   onInviteContact,
+  onApproveKnock,
+  onRejectKnock,
+  onToggleAutoFailover,
+  onMigrateGuildNode,
   onNotify,
 }) => {
+  const [tab, setTab] = useState<'invite' | 'knocks' | 'nodes'>('invite');
   const [copied, setCopied] = useState(false);
   const [invitedIds, setInvitedIds] = useState<string[]>([]);
 
   const inviteLink = `rune://guild/${guild.id}@${guild.primaryNode}`;
   const memberIds = new Set(guild.members.map((m) => m.id));
-  const invitableContacts = contacts.filter((c) => !memberIds.has(c.id));
+  const invitableContacts = contacts.filter((c) => !c.blocked && !memberIds.has(c.id));
+  const knocks = guild.knockRequests ?? [];
 
   const handleCopy = () => {
     navigator.clipboard?.writeText(inviteLink).catch(() => {});
@@ -214,12 +229,12 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div>
-            <h2 className="modal-title">Пригласить в «{guild.name}»</h2>
+            <h2 className="modal-title">Гильдия «{guild.name}»</h2>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-              Доступ: {guild.joinPolicy} · {guild.primaryNode}
+              Доступ: {guild.joinPolicy} · Узел: {guild.primaryNode}
             </div>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
@@ -227,67 +242,233 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
           </button>
         </div>
 
-        <div className="qr-frame" style={{ padding: 16 }}>
-          <RunicQrSvg value={inviteLink} size={172} />
-          <div className="mono-copy-strip" style={{ marginTop: 14, width: '100%' }}>
-            <span className="mono-copy-text">{inviteLink}</span>
-            <button
-              type="button"
-              className="btn-primary"
-              style={{ height: 30, padding: '0 12px', fontSize: 12 }}
-              onClick={handleCopy}
-            >
-              {copied ? <Check size={13} /> : <Copy size={13} />}
-              <span>{copied ? 'Скопировано' : 'Копировать'}</span>
-            </button>
-          </div>
+        <div className="modal-tabs">
+          <button
+            type="button"
+            className={`modal-tab ${tab === 'invite' ? 'active' : ''}`}
+            onClick={() => setTab('invite')}
+          >
+            Приглашение
+          </button>
+          <button
+            type="button"
+            className={`modal-tab ${tab === 'knocks' ? 'active' : ''}`}
+            onClick={() => setTab('knocks')}
+          >
+            Заявки{knocks.length > 0 ? ` (${knocks.length})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`modal-tab ${tab === 'nodes' ? 'active' : ''}`}
+            onClick={() => setTab('nodes')}
+          >
+            Узлы и переезд
+          </button>
         </div>
 
-        {invitableContacts.length > 0 && (
-          <div style={{ marginTop: 16 }}>
-            <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
-              Пригласить напрямую (MLS Welcome)
+        {tab === 'invite' && (
+          <div className="modal-tab-body" key="invite">
+            <div className="qr-frame" style={{ padding: 16 }}>
+              <RunicQrSvg value={inviteLink} size={186} variant="crystal" />
+              <div className="mono-copy-strip" style={{ marginTop: 14, width: '100%' }}>
+                <span className="mono-copy-text">{inviteLink}</span>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+                  onClick={handleCopy}
+                >
+                  {copied ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{copied ? 'Скопировано' : 'Копировать'}</span>
+                </button>
+              </div>
             </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {invitableContacts.map((contact) => {
-                const sent = invitedIds.includes(contact.id);
-                return (
-                  <div
-                    key={contact.id}
-                    className="selectable-row"
-                    style={{ justifyContent: 'space-between', padding: '8px 12px' }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <AvatarMark name={contact.displayName} size={28} />
-                      <span style={{ fontSize: 13, color: 'var(--text-strong)' }}>
-                        {contact.displayName}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className={sent ? 'btn-ghost' : 'btn-primary'}
-                      style={{ height: 28, padding: '0 11px', fontSize: 12 }}
-                      disabled={sent}
-                      onClick={() => {
-                        setInvitedIds((prev) => [...prev, contact.id]);
-                        onInviteContact(contact);
+
+            {invitableContacts.length > 0 && (
+              <div style={{ marginTop: 14 }}>
+                <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
+                  Пригласить друзей напрямую
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {invitableContacts.map((contact) => {
+                    const sent = invitedIds.includes(contact.id);
+                    return (
+                      <div
+                        key={contact.id}
+                        className="selectable-row"
+                        style={{ justifyContent: 'space-between', padding: '8px 12px' }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <AvatarMark
+                            name={contact.displayName}
+                            runeId={contact.devices[0]?.runeId}
+                            size={28}
+                          />
+                          <span style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                            {contact.petname || contact.displayName}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className={sent ? 'btn-ghost' : 'btn-primary'}
+                          style={{ height: 28, padding: '0 11px', fontSize: 12 }}
+                          disabled={sent}
+                          onClick={() => {
+                            setInvitedIds((prev) => [...prev, contact.id]);
+                            onInviteContact(contact);
+                          }}
+                        >
+                          {sent ? (
+                            <>
+                              <Check size={12.5} />
+                              <span>Отправлено</span>
+                            </>
+                          ) : (
+                            <>
+                              <UserPlus size={12.5} />
+                              <span>Пригласить</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'knocks' && (
+          <div className="modal-tab-body" key="knocks">
+            {knocks.length === 0 ? (
+              <div style={{ padding: '32px 0', textAlign: 'center', fontSize: 13, color: 'var(--text-muted)' }}>
+                Входящих заявок на вступление сейчас нет
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {knocks.map((k) => (
+                  <div key={k.id} className="security-block">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        marginBottom: 6,
                       }}
                     >
-                      {sent ? (
-                        <>
-                          <Check size={12.5} />
-                          <span>Отправлено</span>
-                        </>
-                      ) : (
-                        <>
-                          <UserPlus size={12.5} />
-                          <span>Пригласить</span>
-                        </>
-                      )}
-                    </button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                        <AvatarMark name={k.applicantName} size={28} />
+                        <div>
+                          <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                            {k.applicantName}
+                          </div>
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            Подана в {k.createdAt}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ height: 30, padding: '0 11px', fontSize: 12 }}
+                          onClick={() => onRejectKnock(k.id)}
+                        >
+                          <UserX size={13} />
+                          <span>Отклонить</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+                          onClick={() => onApproveKnock(k.id)}
+                        >
+                          <UserCheck size={13} />
+                          <span>Принять</span>
+                        </button>
+                      </div>
+                    </div>
+                    <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                      {k.introText}
+                    </p>
                   </div>
-                );
-              })}
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'nodes' && (
+          <div className="modal-tab-body" key="nodes">
+            <div className="setting-row" style={{ paddingTop: 0 }}>
+              <div>
+                <div style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
+                  Автоматический переезд при падении узла
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  Если основной узел недоступен, гильдия переключится на резервное зеркало и
+                  восстановит ленту из локальных кэшей участников
+                </div>
+              </div>
+              <button
+                type="button"
+                className={guild.autoFailover ? 'btn-primary' : 'btn-ghost'}
+                style={{ height: 30, fontSize: 12 }}
+                onClick={onToggleAutoFailover}
+              >
+                {guild.autoFailover ? 'Включено' : 'Выключено'}
+              </button>
+            </div>
+
+            <div style={{ marginTop: 12 }}>
+              <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
+                Перенести гильдию на другой узел вручную
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                {nodes.map((node) => {
+                  const host = node.address.split(':')[0];
+                  const isCurrent = guild.primaryNode === host || guild.primaryNode === node.address;
+                  return (
+                    <div
+                      key={node.id}
+                      className="selectable-row"
+                      style={{
+                        justifyContent: 'space-between',
+                        padding: '9px 12px',
+                        borderColor: isCurrent ? 'var(--gold-border)' : 'var(--border)',
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
+                          {node.name}{' '}
+                          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            {host}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {node.pingMs} мс · до {node.maxBlobMb} МБ · доступность {node.uptime}
+                        </div>
+                      </div>
+
+                      {isCurrent ? (
+                        <span style={{ fontSize: 12, color: 'var(--gold-hover)' }}>Основной</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ height: 28, padding: '0 11px', fontSize: 12 }}
+                          onClick={() => onMigrateGuildNode(host)}
+                        >
+                          <ArrowRightLeft size={12} />
+                          <span>Переехать сюда</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         )}
@@ -297,7 +478,7 @@ export const GuildInviteModal: React.FC<GuildInviteModalProps> = ({
 };
 
 /* ==========================================================================
-   3. Large File Strategy Modal (File size > active node `max_stored_blob_bytes`)
+   3. Large File Strategy Modal
    ========================================================================== */
 
 interface LargeFileModalProps {
@@ -342,13 +523,13 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
           <div style={{ minWidth: 0, flex: 1 }}>
             <div className="file-name">{filename}</div>
             <div className="file-size">
-              {sizeLabel} · лимит текущей ноды {nodeLimitMb} МБ
+              {sizeLabel} · лимит текущего узла {nodeLimitMb} МБ
             </div>
           </div>
         </div>
 
         <p style={{ margin: '12px 0 14px', fontSize: 12.5, color: 'var(--text-muted)' }}>
-          Файл превышает порог хранения текущей ноды. Выберите способ зашифрованной доставки:
+          Файл превышает порог хранения текущего узла. Выберите способ зашифрованной доставки:
         </p>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -366,10 +547,10 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
             </span>
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                Прямо по P2P (без сохранения на ноде)
+                Напрямую между устройствами (без узла)
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
-                0 байт на сервере · прямая передача через iroh-blobs
+                0 байт на сервере · прямая передача с докачкой
               </div>
             </div>
           </button>
@@ -388,10 +569,10 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
             </span>
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                Автовыбор ноды с запасом места
+                Автовыбор узла с запасом места
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
-                В истории сохранится зашифрованная ссылка-указатель на blob
+                В истории сохранится зашифрованная ссылка на файл
               </div>
             </div>
           </button>
@@ -412,12 +593,12 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
             </span>
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                Выбрать доверенную ноду вручную
+                Выбрать доверенный узел вручную
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>
                 {eligibleNodes.length > 0
                   ? `Подходит узлов: ${eligibleNodes.length}`
-                  : 'Нет известных нод с достаточным лимитом'}
+                  : 'Нет известных узлов с достаточным лимитом'}
               </div>
             </div>
           </button>
@@ -446,7 +627,7 @@ export const LargeFileModal: React.FC<LargeFileModalProps> = ({
                     </span>
                   </span>
                   <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', color: 'var(--gold-hover)' }}>
-                    ≤{node.maxBlobMb} МБ
+                    до {node.maxBlobMb} МБ
                   </span>
                 </button>
               );

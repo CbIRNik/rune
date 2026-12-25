@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
-import { PresenceStatus } from '../types/rune';
+import { PairedDevice, PresenceStatus, STATUS_LABEL } from '../types/rune';
 import { CarvedRuneSlot, getRuneById } from './CarvedRunes';
 import { AvatarMark } from './RuneEmblem';
+
+const MAX_DEVICE_SLOTS = 5;
 
 interface ProfileCardProps {
   displayName: string;
   title: string;
   bio: string;
   status: PresenceStatus;
-  runeSlots: Array<string | null>;
+  /** Paired devices of this identity — each device occupies a carved stone rune socket. */
+  devices: PairedDevice[];
   selectedSlotIndex?: number | null;
   forgedSlotIndex?: number | null;
   interactiveSlots?: boolean;
@@ -16,23 +19,16 @@ interface ProfileCardProps {
   footerAction?: React.ReactNode;
 }
 
-const STATUS_LABEL: Record<PresenceStatus, string> = {
-  online: 'В сети',
-  idle: 'Нет на месте',
-  dnd: 'Не беспокоить',
-  offline: 'Не в сети',
-};
-
 /**
- * Game-inspired obsidian Profile Card featuring 5 recessed basalt sockets
- * where chiseled antique-gold runes sit carved into stone slots.
+ * Obsidian Profile Card featuring 5 recessed basalt sockets displaying
+ * the user's paired Device Runes (DeviceCertificates).
  */
 export const ProfileCard: React.FC<ProfileCardProps> = ({
   displayName,
   title,
   bio,
   status,
-  runeSlots,
+  devices,
   selectedSlotIndex = null,
   forgedSlotIndex = null,
   interactiveSlots = false,
@@ -41,14 +37,19 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
 }) => {
   const [hoveredSlot, setHoveredSlot] = useState<number | null>(null);
 
+  const slots: Array<PairedDevice | null> = Array.from(
+    { length: MAX_DEVICE_SLOTS },
+    (_, idx) => devices[idx] ?? null,
+  );
+
   const inspectedIndex = hoveredSlot ?? selectedSlotIndex ?? 0;
-  const inspectedRuneId = runeSlots[inspectedIndex] ?? null;
-  const inspectedRune = inspectedRuneId ? getRuneById(inspectedRuneId) : null;
-  const keystoneRuneId = runeSlots[0] ?? undefined;
+  const inspectedDevice = slots[inspectedIndex] ?? null;
+  const inspectedRune = inspectedDevice ? getRuneById(inspectedDevice.runeId) : null;
+  const primaryRuneId = devices[0]?.runeId;
 
   return (
     <div className="rune-profile-card">
-      {/* Subtle carved obsidian banner with fine geometric diamond lines */}
+      {/* Subtle carved obsidian & glacial-gold banner */}
       <div className="profile-card-banner">
         <svg
           className="profile-card-filigree"
@@ -77,7 +78,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
           <div className="avatar-wrap">
             <AvatarMark
               name={displayName}
-              runeId={keystoneRuneId}
+              runeId={primaryRuneId}
               size={72}
               ringColor="rgba(160, 132, 71, 0.45)"
             />
@@ -101,25 +102,25 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
 
         {bio && <p className="profile-card-bio">{bio}</p>}
 
-        {/* Recessed Obsidian Rune Altar — 5 Carved Basalt Sockets */}
+        {/* Recessed Obsidian Altar — 5 Paired Device Rune Sockets */}
         <div className="rune-altar">
           <div className="rune-altar-head">
-            <span>Слоты рун</span>
+            <span>Руны устройств</span>
             <span className="rune-altar-count">
-              {runeSlots.filter(Boolean).length} / {runeSlots.length}
+              {Math.min(devices.length, MAX_DEVICE_SLOTS)} / {MAX_DEVICE_SLOTS}
             </span>
           </div>
 
           <div className="rune-altar-sockets">
-            {runeSlots.map((slotRuneId, idx) => (
+            {slots.map((dev, idx) => (
               <div
-                key={idx}
+                key={dev ? dev.id : `empty-${idx}`}
                 className="rune-socket-cell"
                 onMouseEnter={() => setHoveredSlot(idx)}
                 onMouseLeave={() => setHoveredSlot(null)}
               >
                 <CarvedRuneSlot
-                  runeId={slotRuneId}
+                  runeId={dev ? dev.runeId : null}
                   size={idx === 0 ? 'lg' : 'md'}
                   selected={selectedSlotIndex === idx}
                   justForged={forgedSlotIndex === idx}
@@ -127,28 +128,31 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
                   onClick={() => onSelectSlot?.(idx)}
                 />
                 <span className="rune-slot-tag">
-                  {idx === 0 ? 'Перворуна' : `Слот ${idx}`}
+                  {idx === 0 ? 'Основное' : dev ? `Устр. ${idx + 1}` : 'Свободно'}
                 </span>
               </div>
             ))}
           </div>
 
-          {/* Live Carved Rune Lore Strip */}
+          {/* Live Paired Device Info Strip */}
           <div className="rune-altar-lore">
-            {inspectedRune ? (
+            {inspectedDevice && inspectedRune ? (
               <>
                 <span className="rune-lore-name">
-                  {inspectedRune.name} — {inspectedRune.title}
+                  {inspectedDevice.label} · {inspectedRune.name}
                 </span>
-                <span className="rune-lore-desc">{inspectedRune.description}</span>
+                <span className="rune-lore-desc">
+                  {inspectedDevice.lastSeen}
+                  {inspectedDevice.fingerprint ? ` · ${inspectedDevice.fingerprint}` : ''}
+                </span>
               </>
             ) : (
               <>
-                <span className="rune-lore-name">Пустой каменный слот</span>
+                <span className="rune-lore-name">Свободный слот устройства</span>
                 <span className="rune-lore-desc">
                   {interactiveSlots
-                    ? 'Нажмите на слот, чтобы высечь в него руну'
-                    : 'Руна ещё не высечена'}
+                    ? 'Подключите новое устройство в разделе «Устройства» — его руна появится здесь'
+                    : 'Устройство не привязано'}
                 </span>
               </>
             )}

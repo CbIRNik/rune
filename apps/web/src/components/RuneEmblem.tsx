@@ -131,15 +131,36 @@ export const AvatarMark: React.FC<AvatarMarkProps> = ({
 interface RunicQrSvgProps {
   value: string;
   size?: number;
+  /** 'crystal' renders the sculpted hexagonal-diamond Personal Rune Crystal (spec §8.2). */
+  variant?: 'crystal' | 'compact';
+  emblemRuneId?: string;
 }
 
 /**
- * Clean antique-gold & warm-bone QR code for Personal Rune / Device Pairing.
+ * Spec §8.2 Runic Crystal QR:
+ * Standard QR structure rendered inside a faceted obsidian-and-gold crystal silhouette,
+ * with diamond/rhombus carved modules, faceted runic-shield finder patterns, and a
+ * procedural glowing Rune crest in the center.
  */
-export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({ value, size = 192 }) => {
+export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({
+  value,
+  size = 248,
+  variant = 'crystal',
+  emblemRuneId,
+}) => {
+  const uid = useId().replace(/:/g, '');
+  const seedHash = useMemo(() => hashSeed(value), [value]);
+  const centerRune = useMemo(
+    () =>
+      emblemRuneId
+        ? CARVED_RUNES.find((r) => r.id === emblemRuneId) ?? CARVED_RUNES[0]
+        : CARVED_RUNES[seedHash % CARVED_RUNES.length],
+    [emblemRuneId, seedHash],
+  );
+
   const grid = useMemo(() => {
     const dim = 21;
-    let state = hashSeed(value);
+    let state = seedHash;
     const cells: boolean[][] = Array.from({ length: dim }, () => Array(dim).fill(false));
 
     const inFinder = (r: number, c: number) =>
@@ -155,82 +176,208 @@ export const RunicQrSvg: React.FC<RunicQrSvgProps> = ({ value, size = 192 }) => 
           continue;
         }
         state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-        cells[r][c] = ((state >>> 24) & 0xff) > 122;
+        cells[r][c] = ((state >>> 24) & 0xff) > 120;
       }
     }
     return { dim, cells };
-  }, [value]);
+  }, [seedHash]);
 
-  const cell = 10;
-  const pad = 14;
-  const total = grid.dim * cell + pad * 2;
+  // Coordinate space for the faceted crystal silhouette (tall vertical runic quartz crystal)
+  const isCrystal = variant === 'crystal';
+  const vbW = isCrystal ? 320 : 244;
+  const vbH = isCrystal ? 376 : 244;
+  const qrCell = isCrystal ? 8.2 : 9.4;
+  const qrSide = grid.dim * qrCell;
+  const qrX = (vbW - qrSide) / 2;
+  const qrY = isCrystal ? (vbH - qrSide) / 2 + 2 : (vbH - qrSide) / 2;
 
-  const renderFinder = (gx: number, gy: number) => {
-    const x = pad + gx * cell;
-    const y = pad + gy * cell;
+  const renderShieldFinder = (gx: number, gy: number) => {
+    const x = qrX + gx * qrCell;
+    const y = qrY + gy * qrCell;
+    const w = 7 * qrCell;
+    const cut = qrCell * 1.15;
+    const innerPad = qrCell * 2.05;
+    const iw = w - innerPad * 2;
+    const ic = qrCell * 0.65;
+
+    // Octagonal beveled runic shield outer ring + carved diamond-bevel inner core
+    const outerPath = `M ${x + cut} ${y} H ${x + w - cut} L ${x + w} ${y + cut} V ${y + w - cut} L ${x + w - cut} ${y + w} H ${x + cut} L ${x} ${y + w - cut} V ${y + cut} Z`;
+    const ix = x + innerPad;
+    const iy = y + innerPad;
+    const innerPath = `M ${ix + ic} ${iy} H ${ix + iw - ic} L ${ix + iw} ${iy + ic} V ${iy + iw - ic} L ${ix + iw - ic} ${iy + iw} H ${ix + ic} L ${ix} ${iy + iw - ic} V ${iy + ic} Z`;
+
     return (
       <g key={`f-${gx}-${gy}`}>
-        <rect
-          x={x + 2}
-          y={y + 2}
-          width={66}
-          height={66}
-          rx={14}
-          fill="none"
-          stroke="#A08447"
-          strokeWidth="5.5"
+        <path
+          d={outerPath}
+          fill="rgba(5, 7, 10, 0.92)"
+          stroke={`url(#goldEdge-${uid})`}
+          strokeWidth={isCrystal ? 3.2 : 3.8}
         />
-        <rect x={x + 21} y={y + 21} width={28} height={28} rx={7} fill="#D8D5CE" />
+        <path d={innerPath} fill="#DEDAD2" opacity="0.94" />
       </g>
     );
   };
 
+  const widthPx = size;
+  const heightPx = Math.round(size * (vbH / vbW));
+
   return (
     <svg
-      width={size}
-      height={size}
-      viewBox={`0 0 ${total} ${total}`}
+      width={widthPx}
+      height={heightPx}
+      viewBox={`0 0 ${vbW} ${vbH}`}
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       role="img"
-      aria-label="Рунический QR-код"
+      aria-label="Кристалл личной руны"
+      style={{ display: 'block', overflow: 'visible' }}
     >
-      <rect width={total} height={total} rx="14" fill="#000000" />
-      {renderFinder(0, 0)}
-      {renderFinder(grid.dim - 7, 0)}
-      {renderFinder(0, grid.dim - 7)}
+      <defs>
+        <linearGradient id={`crystalBody-${uid}`} x1="50%" y1="0%" x2="50%" y2="100%">
+          <stop offset="0%" stopColor="#161b24" />
+          <stop offset="28%" stopColor="#0b0d12" />
+          <stop offset="72%" stopColor="#07080b" />
+          <stop offset="100%" stopColor="#12161f" />
+        </linearGradient>
+        <linearGradient id={`facetTopLeft-${uid}`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="rgba(166, 198, 228, 0.16)" />
+          <stop offset="100%" stopColor="rgba(166, 198, 228, 0)" />
+        </linearGradient>
+        <linearGradient id={`facetTopRight-${uid}`} x1="100%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stopColor="rgba(218, 184, 106, 0.22)" />
+          <stop offset="100%" stopColor="rgba(218, 184, 106, 0)" />
+        </linearGradient>
+        <linearGradient id={`goldEdge-${uid}`} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#E6CB86" />
+          <stop offset="48%" stopColor="#AE8E4A" />
+          <stop offset="100%" stopColor="#6D5627" />
+        </linearGradient>
+        <radialGradient id={`crystalGlow-${uid}`} cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stopColor="rgba(186, 152, 82, 0.26)" />
+          <stop offset="52%" stopColor="rgba(120, 148, 180, 0.08)" />
+          <stop offset="100%" stopColor="rgba(0, 0, 0, 0)" />
+        </radialGradient>
+        <filter id={`softGlow-${uid}`} x="-25%" y="-25%" width="150%" height="150%">
+          <feGaussianBlur stdDeviation="4" result="blur" />
+          <feMerge>
+            <feMergeNode in="blur" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+      </defs>
 
+      {isCrystal ? (
+        <>
+          {/* Ambient glacial + molten gold aura behind the crystal */}
+          <ellipse cx="160" cy="188" rx="146" ry="172" fill={`url(#crystalGlow-${uid})`} />
+
+          {/* Outer sculpted hex-diamond crystal silhouette */}
+          <polygon
+            points="160,10 286,78 302,188 286,298 160,366 34,298 18,188 34,78"
+            fill={`url(#crystalBody-${uid})`}
+            stroke={`url(#goldEdge-${uid})`}
+            strokeWidth="1.6"
+          />
+
+          {/* Upper & lower crystal crown facets */}
+          <polygon
+            points="160,10 34,78 64,96 160,44"
+            fill={`url(#facetTopLeft-${uid})`}
+          />
+          <polygon
+            points="160,10 286,78 256,96 160,44"
+            fill={`url(#facetTopRight-${uid})`}
+          />
+          <polygon
+            points="160,366 34,298 64,280 160,332"
+            fill={`url(#facetTopRight-${uid})`}
+            opacity="0.55"
+          />
+          <polygon
+            points="160,366 286,298 256,280 160,332"
+            fill={`url(#facetTopLeft-${uid})`}
+            opacity="0.7"
+          />
+
+          {/* Internal precision facet ridge lines */}
+          <path
+            d="M160 10V44M160 332V366M34 78L64 96M286 78L256 96M34 298L64 280M286 298L256 280M18 188H46M302 188H274"
+            stroke="rgba(196, 165, 94, 0.34)"
+            strokeWidth="1"
+          />
+
+          {/* Inner beveled chamber holding the Runic QR */}
+          <polygon
+            points="160,44 256,96 274,188 256,280 160,332 64,280 46,188 64,96"
+            fill="rgba(2, 3, 5, 0.88)"
+            stroke="rgba(206, 220, 236, 0.14)"
+            strokeWidth="1.1"
+          />
+
+          {/* Subtle top & bottom apex diamonds */}
+          <polygon
+            points="160,22 167,30 160,38 153,30"
+            fill={`url(#goldEdge-${uid})`}
+            opacity="0.88"
+          />
+          <polygon
+            points="160,338 167,346 160,354 153,346"
+            fill={`url(#goldEdge-${uid})`}
+            opacity="0.78"
+          />
+        </>
+      ) : (
+        <polygon
+          points="20,4 224,4 240,20 240,224 224,240 20,240 4,224 4,20"
+          fill="#030406"
+          stroke={`url(#goldEdge-${uid})`}
+          strokeWidth="1.3"
+        />
+      )}
+
+      {/* Faceted Runic Shield Finder Patterns */}
+      {renderShieldFinder(0, 0)}
+      {renderShieldFinder(grid.dim - 7, 0)}
+      {renderShieldFinder(0, grid.dim - 7)}
+
+      {/* Carved Diamond / Rhombus QR Modules (spec §8.2) */}
       {grid.cells.map((row, r) =>
         row.map((active, c) => {
           if (!active) return null;
-          const x = pad + c * cell + 1.5;
-          const y = pad + r * cell + 1.5;
+          const cx = qrX + (c + 0.5) * qrCell;
+          const cy = qrY + (r + 0.5) * qrCell;
+          const rad = qrCell * 0.44;
+          const isGold = (r * 3 + c * 5) % 7 === 0;
           return (
-            <rect
+            <polygon
               key={`${r}-${c}`}
-              x={x}
-              y={y}
-              width={7}
-              height={7}
-              rx={2}
-              fill={(r + c) % 4 === 0 ? '#A08447' : '#D8D5CE'}
-              opacity={(r + c) % 4 === 0 ? 0.95 : 0.82}
+              points={`${cx},${cy - rad} ${cx + rad},${cy} ${cx},${cy + rad} ${cx - rad},${cy}`}
+              fill={isGold ? '#C4A55E' : '#DEDAD2'}
+              opacity={isGold ? 0.96 : 0.84}
             />
           );
         }),
       )}
 
-      <g transform={`translate(${pad + 7.5 * cell}, ${pad + 7.5 * cell})`}>
-        <circle
-          cx={30}
-          cy={30}
-          r={29}
-          fill="#000000"
-          stroke="rgba(160, 132, 71, 0.42)"
+      {/* Central Octagonal Crest with Procedural Carved Rune */}
+      <g
+        transform={`translate(${qrX + 10.5 * qrCell}, ${qrY + 10.5 * qrCell})`}
+        filter={`url(#softGlow-${uid})`}
+      >
+        <polygon
+          points="0,-24 17,-17 24,0 17,17 0,24 -17,17 -24,0 -17,-17"
+          fill="#040507"
+          stroke={`url(#goldEdge-${uid})`}
           strokeWidth="1.5"
         />
-        <g transform="translate(13, 13)">
-          <RuneBrandMark size={34} />
+        <g transform="translate(-12, -12)">
+          <path
+            d={centerRune.chiselPath}
+            fill={`url(#goldEdge-${uid})`}
+            fillRule="evenodd"
+            clipRule="evenodd"
+          />
         </g>
       </g>
     </svg>

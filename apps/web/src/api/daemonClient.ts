@@ -1,10 +1,10 @@
-import { PrivacyLevel, WipePolicyConfig } from '../types/rune';
+import { PrivacyLevel, UserPrivacySettingsConfig, WipePolicyConfig } from '../types/rune';
 
 /**
- * Typed IPC client for local `rune-daemon` (`crates/rune-daemon/src/ipc.rs`).
+ * Typed IPC client for local `rune-daemon` v2 (`crates/rune-proto/src/ipc.rs`).
  *
  * Security invariants:
- * - Bearer token is kept strictly in `sessionStorage` (cleared on tab close) or memory,
+ * - Bearer token is kept strictly in `sessionStorage` (cleared on tab close),
  *   NEVER persisted in `localStorage` and NEVER sent in URL query strings.
  * - HTTP calls use `Authorization: Bearer <token>`.
  * - WebSocket calls use `Sec-WebSocket-Protocol: ['rune-ipc.v1', 'rune-bearer.<token>']`
@@ -20,6 +20,7 @@ export type WirePrivacyLevel = 'Common' | 'Shadow' | 'Secret' | 'SuperSecret';
 export type WireChannelKind = 'Text' | 'Voice';
 export type WireJoinPolicy = 'Private' | 'Knock' | 'Public';
 export type WireHistoryVisibility = 'Strict' | 'Shared';
+export type WireReceiptStatus = 'Delivered' | 'Read';
 
 export function toWirePrivacy(level: PrivacyLevel): WirePrivacyLevel {
   switch (level) {
@@ -63,6 +64,73 @@ export type LargeFileStrategyWire =
   | 'AutoPublicNode'
   | { ManualNode: NodeEndpointWire };
 
+export type SidebarItemRefWire =
+  | { kind: 'friend'; rune_id: string }
+  | { kind: 'dm_chat'; chat_id: string }
+  | { kind: 'group'; group_id: string }
+  | { kind: 'guild'; guild_id: string };
+
+export interface VoiceMessageMetaWire {
+  duration_ms: number;
+  waveform: number[];
+}
+
+export type MentionTargetWire =
+  | { User: string }
+  | { Role: number }
+  | 'Everyone';
+
+export interface LinkPreviewWire {
+  url: string;
+  title: string | null;
+  description: string | null;
+  site_name: string | null;
+  image: null;
+}
+
+export interface SearchHitWire {
+  msg_id: string;
+  scope_id: string;
+  channel_id: string;
+  privacy_level: WirePrivacyLevel;
+  sender: string;
+  body: string;
+  created_at: number;
+}
+
+export interface ExploreGuildEntryWire {
+  guild_id: string;
+  primary_node: NodeEndpointWire;
+  meta: {
+    name: string;
+    description: string;
+    tags: string[];
+  };
+  join_policy: WireJoinPolicy;
+  member_count: number;
+  updated_at: number;
+}
+
+export interface KnockRequestWire {
+  guild_id: string;
+  applicant: string;
+  intro_text: string;
+  created_at: number;
+  signature: string;
+}
+
+export interface VoiceStateWire {
+  room_id: string;
+  rune_id: string;
+  device_id: string;
+  session_seq: number;
+  active: boolean;
+  muted: boolean;
+  deafened: boolean;
+  screen_sharing: boolean;
+  timestamp: number;
+}
+
 export interface LocalProfileSummaryWire {
   profile_id: string;
   rune_id: string;
@@ -100,38 +168,104 @@ export type ClientCommand =
     }
   | { type: 'generate_contact_rune'; routing_hints: NodeEndpointWire[] }
   | { type: 'import_rune_link'; link: string }
-  | { type: 'create_dm_chat'; peer: string; chat_level: WirePrivacyLevel }
-  | { type: 'accept_dm_chat'; peer: string; chat_level: WirePrivacyLevel }
-  | { type: 'propose_chat_downgrade'; peer: string; new_level: WirePrivacyLevel }
-  | { type: 'accept_chat_downgrade'; peer: string; new_level: WirePrivacyLevel }
+  | { type: 'create_dm_chat'; peer: string; chat_level: WirePrivacyLevel; title: string | null }
+  | { type: 'downgrade_dm_chat'; chat_id: string; peer: string; new_level: WirePrivacyLevel }
+  | {
+      type: 'create_group';
+      name: string;
+      members: string[];
+      chat_level: WirePrivacyLevel;
+      primary_node: NodeEndpointWire | null;
+    }
+  | { type: 'update_group_meta'; group_id: string; name: string }
+  | { type: 'set_group_member_perms'; group_id: string; member: string; permissions: number }
+  | { type: 'invite_group_member'; group_id: string; member: string }
+  | { type: 'kick_group_member'; group_id: string; member: string }
+  | { type: 'leave_group'; group_id: string }
+  | { type: 'downgrade_group_privacy'; group_id: string; new_level: WirePrivacyLevel }
+  | { type: 'send_group_message'; group_id: string; body: string; ttl_secs: number | null }
   | {
       type: 'create_guild';
       name: string;
       primary_node: NodeEndpointWire;
+      backup_nodes: NodeEndpointWire[];
+      auto_failover: boolean;
       join_policy: WireJoinPolicy;
       history_visibility: WireHistoryVisibility;
     }
+  | { type: 'migrate_guild_node'; guild_id: string; new_primary_node: NodeEndpointWire }
+  | {
+      type: 'submit_knock';
+      guild_id: string;
+      primary_node: NodeEndpointWire;
+      intro_text: string;
+    }
+  | { type: 'approve_knock'; guild_id: string; applicant: string; role_id: number }
+  | { type: 'reject_knock'; guild_id: string; applicant: string }
+  | { type: 'explore_guilds'; query: string | null; tag: string | null }
+  | {
+      type: 'update_profile';
+      display_name: string;
+      bio: string;
+      publish_to_nodes: NodeEndpointWire[];
+    }
+  | { type: 'block_user'; user: string }
+  | { type: 'unblock_user'; user: string }
+  | { type: 'remove_friend'; peer: string }
+  | { type: 'pin_item'; item: SidebarItemRefWire; pinned: boolean }
+  | { type: 'reorder_item'; item: SidebarItemRefWire; sort_order: number }
+  | { type: 'rename_local'; item: SidebarItemRefWire; alias: string | null }
+  | { type: 'update_privacy_settings'; settings: UserPrivacySettingsConfig }
+  | { type: 'set_peer_volume'; peer: string; volume_percent: number }
+  | { type: 'search_messages'; query: string; include_secret: boolean; limit: number }
+  | { type: 'mark_read'; scope_id: string; peer: string | null; msg_id: string }
+  | {
+      type: 'forward_message';
+      source_scope_id: string;
+      source_channel_id: string;
+      source_msg_id: string;
+      target_peer: string | null;
+      target_chat_id: string | null;
+      target_guild_id: string | null;
+      target_channel_id: string | null;
+      hide_original_sender: boolean;
+    }
+  | { type: 'join_voice'; room_id: string; muted: boolean; deafened: boolean }
+  | {
+      type: 'update_voice_state';
+      room_id: string;
+      muted: boolean;
+      deafened: boolean;
+      screen_sharing: boolean;
+    }
+  | { type: 'leave_voice'; room_id: string }
   | { type: 'invite_member'; guild_id: string; member: string; role_id: number }
   | { type: 'create_channel'; guild_id: string; name: string; kind: WireChannelKind }
   | { type: 'ban_member'; guild_id: string; member: string }
   | { type: 'assign_role'; guild_id: string; member: string; role_id: number }
   | { type: 'sync_vault' }
-  | { type: 'drain_p2p_inbox' }
-  | { type: 'drain_p2p_outbox'; peer: string }
   | {
       type: 'send_guild_message';
       guild_id: string;
       channel_id: string;
       body: string;
       reply_to: string | null;
+      mentions: MentionTargetWire[];
+      voice_meta: VoiceMessageMetaWire | null;
+      link_preview: LinkPreviewWire | null;
+      ttl_secs: number | null;
     }
   | {
       type: 'send_direct_message';
       peer: string;
+      chat_id: string | null;
       privacy_level: WirePrivacyLevel;
       body: string;
       reply_to: string | null;
       large_file_strategy: LargeFileStrategyWire | null;
+      voice_meta: VoiceMessageMetaWire | null;
+      link_preview: LinkPreviewWire | null;
+      ttl_secs: number | null;
     }
   | {
       type: 'edit_message';
@@ -167,20 +301,46 @@ export type DaemonEvent =
   | { type: 'guild_created'; guild_id: string; default_channel_id: string }
   | { type: 'guild_joined'; guild_id: string; default_channel_id: string }
   | {
-      type: 'guild_welcome_received';
-      sender: string;
-      guild_id: string;
-      primary_node: NodeEndpointWire;
-      welcome_bytes: number[];
-    }
-  | { type: 'dm_chat_invite_received'; peer: string; chat_level: WirePrivacyLevel }
-  | {
-      type: 'chat_downgrade_proposed';
+      type: 'dm_chat_created';
+      chat_id: string;
       peer: string;
-      from_level: WirePrivacyLevel;
-      to_level: WirePrivacyLevel;
+      chat_level: WirePrivacyLevel;
+      title: string | null;
     }
-  | { type: 'chat_privacy_changed'; peer: string; new_level: WirePrivacyLevel }
+  | {
+      type: 'group_created';
+      group_id: string;
+      name: string;
+      chat_level: WirePrivacyLevel;
+    }
+  | {
+      type: 'group_updated';
+      group_id: string;
+      version: number;
+      chat_level: WirePrivacyLevel;
+    }
+  | {
+      type: 'chat_privacy_changed';
+      chat_id: string | null;
+      peer: string;
+      new_level: WirePrivacyLevel;
+    }
+  | {
+      type: 'receipt_updated';
+      scope_id: string;
+      msg_id: string;
+      by: string;
+      status: WireReceiptStatus;
+      at: number;
+    }
+  | { type: 'search_results'; hits: SearchHitWire[] }
+  | { type: 'explore_results'; guilds: ExploreGuildEntryWire[] }
+  | { type: 'knock_received'; request: KnockRequestWire }
+  | {
+      type: 'voice_state_updated';
+      state: VoiceStateWire;
+      transferred_from_other_device: boolean;
+    }
   | { type: 'command_ok'; command: string }
   | {
       type: 'message_received';
@@ -231,7 +391,10 @@ export function loadSessionDaemonConfig(): DaemonConnectionConfig {
     if (!raw) return { baseUrl: DEFAULT_DAEMON_URL, token: '' };
     const parsed = JSON.parse(raw) as Partial<DaemonConnectionConfig>;
     return {
-      baseUrl: typeof parsed.baseUrl === 'string' && parsed.baseUrl ? parsed.baseUrl : DEFAULT_DAEMON_URL,
+      baseUrl:
+        typeof parsed.baseUrl === 'string' && parsed.baseUrl
+          ? parsed.baseUrl
+          : DEFAULT_DAEMON_URL,
       token: typeof parsed.token === 'string' ? parsed.token : '',
     };
   } catch {
@@ -243,7 +406,7 @@ export function saveSessionDaemonConfig(config: DaemonConnectionConfig): void {
   try {
     window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(config));
   } catch {
-    // Ignore storage quota errors in restricted browsing contexts.
+    // Ignore restricted contexts.
   }
 }
 
@@ -320,7 +483,7 @@ export class RuneDaemonClient {
     const cfg = configOverride ?? this.config;
     const base = normalizeBaseUrl(cfg.baseUrl);
     if (!cfg.token.trim()) {
-      throw new Error('Укажите Bearer-токен локального демона');
+      throw new Error('Укажите токен локального демона');
     }
     const resp = await fetch(`${base}/v1/health`, {
       method: 'GET',
@@ -329,10 +492,10 @@ export class RuneDaemonClient {
       },
     });
     if (resp.status === 401 || resp.status === 403) {
-      throw new Error('Неверный Bearer-токен или запрещённый Origin');
+      throw new Error('Неверный токен или запрещённый источник запроса');
     }
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} от rune-daemon`);
+      throw new Error(`Ошибка ответа демона (${resp.status})`);
     }
     return (await resp.json()) as IpcHealthResponse;
   }
@@ -349,7 +512,7 @@ export class RuneDaemonClient {
       const health = await this.checkHealth(this.config);
       if (health.ipc_version !== IPC_PROTOCOL_VERSION) {
         throw new Error(
-          `Несовместимая версия IPC: демон v${health.ipc_version}, клиент v${IPC_PROTOCOL_VERSION}`,
+          `Несовместимая версия протокола: демон v${health.ipc_version}, клиент v${IPC_PROTOCOL_VERSION}`,
         );
       }
       saveSessionDaemonConfig(this.config);
@@ -357,7 +520,7 @@ export class RuneDaemonClient {
       this.setStatus('connected', `v${health.daemon_version}`);
       return health;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Не удалось подключиться к rune-daemon';
+      const msg = err instanceof Error ? err.message : 'Не удалось подключиться к демону';
       this.setStatus('error', msg);
       throw err;
     }
@@ -402,7 +565,7 @@ export class RuneDaemonClient {
 
     socket.onerror = () => {
       if (this.ws === socket) {
-        this.setStatus('error', 'Соединение WebSocket с rune-daemon прервано');
+        this.setStatus('error', 'Соединение с демоном прервано');
       }
     };
 
@@ -428,7 +591,7 @@ export class RuneDaemonClient {
     });
 
     if (resp.status === 401 || resp.status === 403) {
-      throw new Error('Ошибка авторизации IPC (401/403)');
+      throw new Error('Ошибка авторизации локального моста (401/403)');
     }
 
     const events = (await resp.json()) as DaemonEvent[];
