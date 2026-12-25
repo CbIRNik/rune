@@ -1847,6 +1847,7 @@ export const App: React.FC = () => {
               bio={inspectedMember.bio}
               status={inspectedMember.status}
               devices={inspectedMember.devices}
+              crystalSeed={`member:${inspectedMember.id}:${inspectedMember.displayName}`}
               footerAction={
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <button

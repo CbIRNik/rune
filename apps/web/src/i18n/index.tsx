@@ -604,6 +604,22 @@ const RU_DICT = {
   toastStreamStopped: 'Демонстрация экрана остановлена',
   toastStreamQualityUpdated: 'Качество стрима обновлено',
   toastStreamEndedByOs: 'Захват экрана остановлен системой',
+
+  // 3D Personal Crystal Relic (`rune-gen`)
+  crystalView3d: '3D Кристалл',
+  crystalViewQr: 'QR-код',
+  crystalDragHint: 'Тяните мышкой — вращать · Колёсико — зум',
+  crystalOpticsTitle: 'Оптика кристалла',
+  crystalXrayLabel: 'Рентген граней',
+  crystalBrightLabel: 'Яркость камня',
+  crystalRingGlowLabel: 'Свечение колец',
+  crystalFireLabel: 'Огонь дисперсии',
+  crystalMorphLabel: 'Морфинг / Мёбиус',
+  crystalSpinToggle: 'Вращение',
+  crystalResetKey: 'По ключу',
+  crystalFutharkLabel: '64 руны ключа (256 бит · 5 колец)',
+  crystalRaysSuffix: 'лучей',
+  crystalPersonalRelicTag: 'Личная 3D-руна',
 } as const;
 
 export type TranslationKey = keyof typeof RU_DICT;
@@ -1188,6 +1204,22 @@ const EN_DICT: Record<TranslationKey, string> = {
   toastStreamStopped: 'Screen share stopped',
   toastStreamQualityUpdated: 'Stream quality updated',
   toastStreamEndedByOs: 'Screen capture ended by browser/OS',
+
+  // 3D Personal Crystal Relic (`rune-gen`)
+  crystalView3d: '3D Crystal',
+  crystalViewQr: 'QR Code',
+  crystalDragHint: 'Drag to orbit · Scroll to zoom',
+  crystalOpticsTitle: 'Crystal optics',
+  crystalXrayLabel: 'Facet X-Ray',
+  crystalBrightLabel: 'Stone brightness',
+  crystalRingGlowLabel: 'Ring glow',
+  crystalFireLabel: 'Dispersion fire',
+  crystalMorphLabel: 'Möbius morph',
+  crystalSpinToggle: 'Auto-spin',
+  crystalResetKey: 'Key defaults',
+  crystalFutharkLabel: '64 key runes (256-bit · 5 rings)',
+  crystalRaysSuffix: 'rays',
+  crystalPersonalRelicTag: 'Personal 3D Rune',
 };
 
 const PRIVACY_META_EN: Record<PrivacyLevel, PrivacyMeta> = {

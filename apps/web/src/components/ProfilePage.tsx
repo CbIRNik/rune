@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
@@ -7,14 +7,17 @@ import {
   Radio,
   Shield,
   Smartphone,
+  Sparkles,
   Trash2,
   User,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { generateGem } from '../runeGen';
 import { LocalProfile, PresenceStatus } from '../types/rune';
 import { CARVED_RUNES, CarvedRuneGlyph } from './CarvedRunes';
 import { ProfileCard } from './ProfileCard';
+import { RuneCrystal3D } from './RuneCrystal3D';
 import { RunicQrSvg } from './RuneEmblem';
 
 interface ProfilePageProps {
@@ -45,6 +48,9 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [copiedKey, setCopiedKey] = useState<'personal' | 'device' | null>(null);
   const [showPairQr, setShowPairQr] = useState(false);
   const [newDeviceLabel, setNewDeviceLabel] = useState('');
+  const [relicView, setRelicView] = useState<'3d' | 'qr'>('3d');
+
+  const personalGem = useMemo(() => generateGem(profile.runeId), [profile.runeId]);
 
   const statuses: Array<{ key: PresenceStatus; label: string }> = [
     { key: 'online', label: statusLabel.online },
@@ -341,6 +347,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     bio={profile.bio}
                     status={profile.status}
                     devices={profile.devices}
+                    crystalSeed={profile.runeId}
                     selectedSlotIndex={selectedSlot}
                     forgedSlotIndex={forgedSlot}
                     interactiveSlots
@@ -362,18 +369,59 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               <h1 className="profile-page-heading">{t('navPersonalRune')}</h1>
               <p className="profile-page-lead">{t('personalRuneLead')}</p>
 
-              <div className="crystal-showcase-card">
-                <div className="crystal-pedestal">
-                  <RunicQrSvg
-                    value={`rune://user/${profile.runeId}`}
-                    size={268}
-                    variant="crystal"
-                    emblemRuneId={profile.devices[0]?.runeId}
-                  />
+              <div className="crystal-showcase-card crystal-showcase-3d">
+                <div className="crystal-pedestal crystal-3d-pedestal">
+                  {relicView === '3d' ? (
+                    <div className="crystal-3d-viewport">
+                      <RuneCrystal3D
+                        seed={profile.runeId}
+                        gem={personalGem}
+                        cameraDistance={9.2}
+                        interactive
+                        ariaLabel={`${t('crystalPersonalRelicTag')} — ${profile.displayName}`}
+                      />
+                    </div>
+                  ) : (
+                    <div className="crystal-qr-viewport">
+                      <RunicQrSvg
+                        value={`rune://user/${profile.runeId}`}
+                        size={236}
+                        variant="crystal"
+                        emblemRuneId={profile.devices[0]?.runeId}
+                      />
+                    </div>
+                  )}
+
+                  <div className="crystal-stage-footer">
+                    <div className="lang-segmented">
+                      <button
+                        type="button"
+                        className={`lang-pill-btn ${relicView === '3d' ? 'active' : ''}`}
+                        style={{ padding: '0 10px' }}
+                        onClick={() => setRelicView('3d')}
+                      >
+                        <Sparkles size={10.5} style={{ marginRight: 4, verticalAlign: '-1px' }} />
+                        {t('crystalView3d')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`lang-pill-btn ${relicView === 'qr' ? 'active' : ''}`}
+                        style={{ padding: '0 10px' }}
+                        onClick={() => setRelicView('qr')}
+                      >
+                        <QrCode size={10.5} style={{ marginRight: 4, verticalAlign: '-1px' }} />
+                        {t('crystalViewQr')}
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="crystal-meta-col">
                   <div className="crystal-identity-badge">{profile.displayName}</div>
+                  <div className="crystal-subtle-meta">
+                    {personalGem.cut} · {personalGem.palette.kind} · {personalGem.floatingShards.length}{' '}
+                    {t('crystalRaysSuffix')}
+                  </div>
                   <div className="mono-copy-strip" style={{ width: '100%' }}>
                     <span className="mono-copy-text">{`rune://user/${profile.runeId}`}</span>
                     <button
@@ -386,7 +434,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       <span>{copiedKey === 'personal' ? t('copied') : t('shareBtn')}</span>
                     </button>
                   </div>
-                  <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                  <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.55 }}>
                     {t('crystalDesc')}
                   </p>
                 </div>

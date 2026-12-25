@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useI18n } from '../i18n';
 import { PairedDevice, PresenceStatus } from '../types/rune';
 import { CarvedRuneSlot } from './CarvedRunes';
+import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark } from './RuneEmblem';
 
 const MAX_DEVICE_SLOTS = 5;
@@ -12,6 +13,8 @@ interface ProfileCardProps {
   bio: string;
   status: PresenceStatus;
   devices: PairedDevice[];
+  /** Deterministic account seed / RuneId for the interactive 3D personal crystal. */
+  crystalSeed?: string;
   selectedSlotIndex?: number | null;
   forgedSlotIndex?: number | null;
   interactiveSlots?: boolean;
@@ -25,6 +28,7 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
   bio,
   status,
   devices,
+  crystalSeed,
   selectedSlotIndex = null,
   forgedSlotIndex = null,
   interactiveSlots = false,
@@ -42,44 +46,31 @@ export const ProfileCard: React.FC<ProfileCardProps> = ({
   const inspectedIndex = hoveredSlot ?? selectedSlotIndex ?? 0;
   const inspectedDevice = slots[inspectedIndex] ?? null;
   const primaryRuneId = devices[0]?.runeId;
+  const seed = crystalSeed ?? displayName;
 
   return (
     <div className="rune-profile-card">
-      <div className="profile-card-banner">
-        <svg
-          className="profile-card-filigree"
-          viewBox="0 0 380 96"
-          fill="none"
-          preserveAspectRatio="none"
-          aria-hidden="true"
-        >
-          <path
-            d="M0 78H126L146 58H234L254 78H380"
-            stroke="rgba(160, 132, 71, 0.22)"
-            strokeWidth="1"
+      <div className="profile-card-banner with-3d-rune">
+        <div className="profile-banner-crystal">
+          <RuneCrystal3D
+            seed={seed}
+            cameraDistance={8.8}
+            interactive
+            ariaLabel={`${t('crystalPersonalRelicTag')} — ${displayName}`}
           />
-          <path
-            d="M190 14L204 28L190 42L176 28L190 14Z"
-            stroke="rgba(160, 132, 71, 0.18)"
-            strokeWidth="1"
-          />
-          <path
-            d="M190 20L198 28L190 36L182 28L190 20Z"
-            fill="rgba(160, 132, 71, 0.12)"
-          />
-        </svg>
+        </div>
 
         <div className="profile-card-avatar-anchor">
           <div className="avatar-wrap">
             <AvatarMark
               name={displayName}
               runeId={primaryRuneId}
-              size={72}
+              size={64}
               ringColor="rgba(160, 132, 71, 0.45)"
             />
             <span
               className={`status-dot ${status}`}
-              style={{ width: 14, height: 14, borderWidth: 3 }}
+              style={{ width: 13, height: 13, borderWidth: 2.5 }}
             />
           </div>
         </div>
