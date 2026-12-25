@@ -230,13 +230,13 @@ function renderIconPng(size) {
   return encodeRgbaPng(size, size, rgba);
 }
 
-console.log('Rendering multi-resolution supersampled Rune macOS icon (.icns)...');
+console.log('Rendering multi-resolution supersampled Rune icons (.icns, .png, .ico)...');
 const pngBySize = new Map();
-for (const px of [16, 32, 64, 128, 256, 512, 1024]) {
+for (const px of [16, 32, 48, 64, 128, 256, 512, 1024]) {
   pngBySize.set(px, renderIconPng(px));
 }
 
-// Apple ICNS OSType chunks (standard PNG-encoded icons supported on macOS 10.7..15+)
+// 1. macOS ICNS (OSType PNG chunks)
 const ICNS_ENTRIES = [
   ['icp4', 16],   // 16x16
   ['ic11', 32],   // 16x16@2x
@@ -269,3 +269,41 @@ fs.writeFileSync(icnsOut, Buffer.concat([fileHeader, body]));
 fs.rmSync(path.join(__dirname, 'Rune-1024.png'), { force: true });
 fs.rmSync(path.join(__dirname, 'Rune.iconset'), { recursive: true, force: true });
 console.log(`Generated ${icnsOut} (${(8 + body.length)} bytes)`);
+
+// 2. Linux PNG (512x512)
+const linuxDir = path.resolve(__dirname, '../linux');
+fs.mkdirSync(linuxDir, { recursive: true });
+const linuxPngOut = path.join(linuxDir, 'rune.png');
+fs.writeFileSync(linuxPngOut, pngBySize.get(512));
+console.log(`Generated ${linuxPngOut}`);
+
+// 3. Windows multi-size PNG-in-ICO (16, 32, 48, 64, 128, 256)
+const winDir = path.resolve(__dirname, '../windows');
+fs.mkdirSync(winDir, { recursive: true });
+const icoSizes = [16, 32, 48, 64, 128, 256];
+const icoHeader = Buffer.alloc(6);
+icoHeader.writeUInt16LE(0, 0);               // reserved
+icoHeader.writeUInt16LE(1, 2);               // type = ICO
+icoHeader.writeUInt16LE(icoSizes.length, 4); // count
+
+let offset = 6 + icoSizes.length * 16;
+const dirEntries = [];
+const icoImages = [];
+for (const px of icoSizes) {
+  const img = pngBySize.get(px);
+  const entry = Buffer.alloc(16);
+  entry[0] = px >= 256 ? 0 : px;
+  entry[1] = px >= 256 ? 0 : px;
+  entry[2] = 0; // palette
+  entry[3] = 0; // reserved
+  entry.writeUInt16LE(1, 4);  // color planes
+  entry.writeUInt16LE(32, 6); // bpp
+  entry.writeUInt32LE(img.length, 8);
+  entry.writeUInt32LE(offset, 12);
+  dirEntries.push(entry);
+  icoImages.push(img);
+  offset += img.length;
+}
+const winIcoOut = path.join(winDir, 'rune.ico');
+fs.writeFileSync(winIcoOut, Buffer.concat([icoHeader, ...dirEntries, ...icoImages]));
+console.log(`Generated ${winIcoOut}`);

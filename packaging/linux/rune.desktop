@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Rune
+GenericName=Decentralized E2EE Messenger
+Comment=Peer-to-peer end-to-end encrypted guilds, chats, and voice
+Exec=/usr/bin/rune %u
+Icon=rune
+Terminal=false
+Type=Application
+Categories=Network;InstantMessaging;Chat;
+MimeType=x-scheme-handler/rune;
+StartupWMClass=rune

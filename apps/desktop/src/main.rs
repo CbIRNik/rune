@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 //! Rune Desktop — single multi-call binary (`ARCHITECTURE.md §11.1`):
 //! - `rune` (default): Native macOS/Linux/Windows desktop GUI hosting the production web UI
 //!   over an embedded loopback `rune-daemon` + embedded local `rune-node`.
@@ -18,6 +23,7 @@ use axum::{
     routing::get,
 };
 use clap::Parser;
+#[cfg(target_os = "macos")]
 use muda::{Menu, PredefinedMenuItem, Submenu};
 use rune_core::lock::KdfParams;
 use rune_daemon::{
@@ -94,14 +100,32 @@ fn default_app_data_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     #[cfg(target_os = "macos")]
-    if let Some(h) = home {
+    if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
         return h.join("Library").join("Application Support").join("Rune");
     }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(h) = home {
-        return h.join(".local").join("share").join("rune");
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            return appdata.join("Rune");
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            return local.join("Rune");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            return profile.join(".rune");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
+            && !xdg.as_os_str().is_empty()
+        {
+            return xdg.join("rune");
+        }
+        if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
+            return h.join(".local").join("share").join("rune");
+        }
     }
     PathBuf::from("./rune-data")
 }
@@ -119,13 +143,17 @@ fn resolve_web_dist_dir() -> Result<PathBuf, String> {
     {
         // macOS app bundle: Rune.app/Contents/MacOS/rune -> ../Resources/web
         candidates.push(exe_dir.join("../Resources/web"));
-        // Side-by-side distribution folder
+        // Linux FHS / .deb install: /usr/bin/rune -> ../share/rune/web
+        candidates.push(exe_dir.join("../share/rune/web"));
+        // Side-by-side distribution folder (Windows zip / Linux tarball)
         candidates.push(exe_dir.join("web"));
         // Cargo target/release or target/debug -> workspace/apps/web/dist
         if let Some(ws) = exe_dir.parent().and_then(Path::parent) {
             candidates.push(ws.join("apps/web/dist"));
         }
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    candidates.push(PathBuf::from("/usr/share/rune/web"));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("apps/web/dist"));
         candidates.push(cwd.join("dist"));
@@ -489,7 +517,7 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)?;
 
-    let webview = WebViewBuilder::new()
+    let webview_builder = WebViewBuilder::new()
         .with_background_color((0, 0, 0, 255))
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
@@ -498,11 +526,29 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
             if url.starts_with("https://") || url.starts_with("http://") {
                 #[cfg(target_os = "macos")]
                 let _ = std::process::Command::new("/usr/bin/open").arg(&url).spawn();
+                #[cfg(target_os = "linux")]
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                #[cfg(target_os = "windows")]
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &url])
+                    .spawn();
             }
             false
         })
-        .with_url(&backend.ui_url)
-        .build(&window)?;
+        .with_url(&backend.ui_url);
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let webview = webview_builder.build(&window)?;
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window
+            .default_vbox()
+            .ok_or("failed to obtain GTK container for webview")?;
+        webview_builder.build_gtk(vbox)?
+    };
 
     let mut backend = Some(backend);
 

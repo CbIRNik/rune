@@ -5,34 +5,41 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PKG_DIR="$ROOT_DIR/packaging/macos"
 DIST_DIR="$ROOT_DIR/dist"
 APP_NAME="Rune"
-VERSION="0.1.0"
-ARCH="$(uname -m)"
+VERSION="${RUNE_VERSION:-0.1.0}"
+ARCH="${RUNE_ARCH:-$(uname -m)}"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 DMG_STAGING="$DIST_DIR/dmg-staging"
-DMG_OUT="$DIST_DIR/${APP_NAME}-${VERSION}-${ARCH}.dmg"
+DMG_OUT="$DIST_DIR/${APP_NAME}-${VERSION}-macos-${ARCH}.dmg"
 
-echo "==> [1/5] Building production web UI (apps/web/dist)..."
-npm --prefix "$ROOT_DIR/apps/web" run build
+if [[ "${SKIP_WEB_BUILD:-0}" != "1" ]]; then
+  echo "==> [1/5] Building production web UI (apps/web/dist)..."
+  npm --prefix "$ROOT_DIR/apps/web" run build
+fi
 
-echo "==> [2/5] Generating macOS app icon (Rune.icns)..."
+echo "==> [2/5] Ensuring macOS app icon (Rune.icns)..."
 if [[ ! -f "$PKG_DIR/Rune.icns" ]]; then
   node "$PKG_DIR/generate-icon.mjs"
 fi
 
-echo "==> [3/5] Compiling release binary (rune-desktop)..."
-if cargo build --release --offline -p rune-desktop --manifest-path "$ROOT_DIR/Cargo.toml" 2>/dev/null; then
-  true
-else
-  cargo build --release -p rune-desktop --manifest-path "$ROOT_DIR/Cargo.toml"
+BIN_PATH="${RUNE_BIN_PATH:-$ROOT_DIR/target/release/rune}"
+if [[ "${SKIP_CARGO_BUILD:-0}" != "1" ]]; then
+  echo "==> [3/5] Compiling release binary (rune-desktop)..."
+  if [[ -n "${CARGO_TARGET:-}" ]]; then
+    cargo build --release --target "$CARGO_TARGET" -p rune-desktop --manifest-path "$ROOT_DIR/Cargo.toml"
+    BIN_PATH="$ROOT_DIR/target/${CARGO_TARGET}/release/rune"
+  elif cargo build --release --offline -p rune-desktop --manifest-path "$ROOT_DIR/Cargo.toml" 2>/dev/null; then
+    true
+  else
+    cargo build --release -p rune-desktop --manifest-path "$ROOT_DIR/Cargo.toml"
+  fi
 fi
 
-BIN_PATH="$ROOT_DIR/target/release/rune"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "ERROR: release binary not found at $BIN_PATH" >&2
   exit 1
 fi
 
-echo "==> [4/5] Assembling ${APP_NAME}.app bundle..."
+echo "==> [4/5] Assembling ${APP_NAME}.app bundle (${ARCH})..."
 rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_OUT"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/web"
 
@@ -43,7 +50,6 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/rune"
 strip -x "$APP_BUNDLE/Contents/MacOS/rune" 2>/dev/null || true
 cp -R "$ROOT_DIR/apps/web/dist/"* "$APP_BUNDLE/Contents/Resources/web/"
 
-# Ad-hoc sign so macOS Gatekeeper / Apple Silicon allows launching cleanly
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
@@ -61,6 +67,9 @@ hdiutil create \
 
 rm -rf "$DMG_STAGING"
 hdiutil verify "$DMG_OUT"
+if [[ "${KEEP_APP:-0}" != "1" ]]; then
+  rm -rf "$APP_BUNDLE"
+fi
 
 echo ""
 echo "✅ Ready: $DMG_OUT"
