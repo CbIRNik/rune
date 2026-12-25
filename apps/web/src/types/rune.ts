@@ -4,6 +4,91 @@ export type PresenceStatus = 'online' | 'idle' | 'dnd' | 'offline';
 
 export type AudioQualityPreset = 'LowSurvival' | 'Standard' | 'High' | 'UltraMusic';
 
+export type StreamQualityPreset = 'Low' | 'Medium' | 'High' | 'CrispText';
+export type StreamResolution = '480p' | '720p' | '1080p' | '1440p' | 'source';
+export type StreamFps = 15 | 30 | 60;
+export type StreamContentHint = 'motion' | 'text';
+export type CaptureSurfaceHint = 'any' | 'monitor' | 'window' | 'browser';
+
+export interface StreamPresetMeta {
+  id: StreamQualityPreset;
+  label: string;
+  spec: string;
+  bitrateLabel: string;
+  bitrateKbps: number;
+  resolution: StreamResolution;
+  fps: StreamFps;
+  contentHint: StreamContentHint;
+  desc: string;
+}
+
+export interface ScreenStreamConfig {
+  preset: StreamQualityPreset | 'Custom';
+  resolution: StreamResolution;
+  fps: StreamFps;
+  contentHint: StreamContentHint;
+  surfaceHint: CaptureSurfaceHint;
+  includeSystemAudio: boolean;
+  showCursor: boolean;
+  adaptiveBitrate: boolean;
+  simulcast: boolean;
+  excludeSecretWindows: boolean;
+}
+
+export interface ActiveScreenStream {
+  stream: MediaStream;
+  sourceKind: 'display' | 'preview';
+  sourceLabel: string;
+  surface: string;
+  actualWidth: number;
+  actualHeight: number;
+  actualFps: number;
+  hasAudio: boolean;
+  startedAtMs: number;
+  stopExtra?: () => void;
+}
+
+export const STREAM_RESOLUTION_DIMS: Record<
+  Exclude<StreamResolution, 'source'>,
+  { width: number; height: number }
+> = {
+  '480p': { width: 854, height: 480 },
+  '720p': { width: 1280, height: 720 },
+  '1080p': { width: 1920, height: 1080 },
+  '1440p': { width: 2560, height: 1440 },
+};
+
+export const DEFAULT_SCREEN_STREAM_CONFIG: ScreenStreamConfig = {
+  preset: 'Medium',
+  resolution: '720p',
+  fps: 30,
+  contentHint: 'motion',
+  surfaceHint: 'any',
+  includeSystemAudio: true,
+  showCursor: true,
+  adaptiveBitrate: true,
+  simulcast: true,
+  excludeSecretWindows: true,
+};
+
+export function estimateStreamBitrateKbps(cfg: ScreenStreamConfig): number {
+  if (cfg.preset === 'Low') return 500;
+  if (cfg.preset === 'Medium') return 2000;
+  if (cfg.preset === 'High') return 5000;
+  if (cfg.preset === 'CrispText') return 800;
+
+  const baseByRes: Record<StreamResolution, number> = {
+    '480p': 650,
+    '720p': 2000,
+    '1080p': 3600,
+    '1440p': 5400,
+    source: 4800,
+  };
+  const fpsScale = cfg.fps === 60 ? 1.45 : cfg.fps === 15 ? 0.55 : 1;
+  const contentScale = cfg.contentHint === 'text' ? 0.42 : 1;
+  return Math.round((baseByRes[cfg.resolution] * fpsScale * contentScale) / 50) * 50;
+}
+
 export type VaultSyncMode = 'off' | 'manual' | 'auto' | 'auto_and_manual';
 
 export type LargeFileStrategyChoice = 'p2p_only' | 'auto_public_node' | 'manual_node';

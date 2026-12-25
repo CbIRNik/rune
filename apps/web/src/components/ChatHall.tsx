@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
+  ActiveScreenStream,
   canDowngradeChatLevel,
   canForwardMessage,
   ChatMessage,
@@ -40,10 +41,13 @@ import {
   GuildChannel,
   PRIVACY_RANK,
   PrivacyLevel,
+  ScreenStreamConfig,
+  StreamQualityPreset,
   VoiceNote,
 } from '../types/rune';
 import { PrivacyIcon } from './PrivacyIcon';
 import { AvatarMark, RuneBrandMark } from './RuneEmblem';
+import { ScreenStreamStage } from './ScreenStreamStage';
 
 export type ActiveChatMode = 'guild' | 'dm' | 'group';
 
@@ -61,6 +65,12 @@ interface ChatHallProps {
   nodeLimitMb: number;
   mentionCandidates: string[];
   canDowngradeActiveGroup: boolean;
+  activeScreenStream: ActiveScreenStream | null;
+  streamConfig: ScreenStreamConfig;
+  activeVoiceChannelName: string;
+  onSelectStreamPresetLive: (preset: StreamQualityPreset) => void;
+  onOpenStreamSettings: () => void;
+  onStopScreenStream: () => void;
   onUnlockSecretLayer: (password: string) => void;
   onLockSecretLayer: () => void;
   onToggleAntiSpyBlur: () => void;
@@ -336,6 +346,12 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   nodeLimitMb,
   mentionCandidates,
   canDowngradeActiveGroup,
+  activeScreenStream,
+  streamConfig,
+  activeVoiceChannelName,
+  onSelectStreamPresetLive,
+  onOpenStreamSettings,
+  onStopScreenStream,
   onUnlockSecretLayer,
   onLockSecretLayer,
   onToggleAntiSpyBlur,
@@ -734,6 +750,17 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           )}
         </div>
       </header>
+
+      {activeScreenStream && (
+        <ScreenStreamStage
+          activeStream={activeScreenStream}
+          config={streamConfig}
+          channelName={activeVoiceChannelName}
+          onSelectPresetLive={onSelectStreamPresetLive}
+          onOpenStreamSettings={onOpenStreamSettings}
+          onStopStream={onStopScreenStream}
+        />
+      )}
 
       {isSecretLocked ? (
         <div className="secret-gate">

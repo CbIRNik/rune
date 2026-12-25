@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageSquare, Shield, UserMinus, X } from 'lucide-react';
 import {
   clearSessionDaemonConfig,
@@ -23,6 +23,7 @@ import {
 } from './data/mockData';
 import { Locale, useI18n } from './i18n';
 import {
+  ActiveScreenStream,
   AudioQualityPreset,
   canDowngradeChatLevel,
   canForwardMessage,
@@ -43,11 +44,22 @@ import {
   NodeDescriptor,
   PairedDevice,
   PrivacyLevel,
+  ScreenStreamConfig,
+  StreamQualityPreset,
   UserPrivacySettingsConfig,
   VaultSyncMode,
   VoiceNote,
   WipePolicyConfig,
 } from './types/rune';
+import {
+  applyStreamQualityConstraints,
+  loadScreenStreamConfig,
+  saveScreenStreamConfig,
+  ScreenCaptureError,
+  startDisplayCapture,
+  startPreviewCanvasCapture,
+  stopActiveScreenStream,
+} from './media/screenCapture';
 import { AddServerModal } from './components/AddServerModal';
 import { ChannelSidebar } from './components/ChannelSidebar';
 import { ActiveChatMode, ChatHall } from './components/ChatHall';
@@ -68,6 +80,7 @@ import { LockScreen } from './components/LockScreen';
 import { NewChatModal } from './components/NewChatModal';
 import { ProfileCard } from './components/ProfileCard';
 import { ProfilePage } from './components/ProfilePage';
+import { ScreenShareModal } from './components/ScreenShareModal';
 import { SettingsModal } from './components/SettingsModal';
 
 function formatNowTime(): string {
@@ -97,7 +110,7 @@ function generatePreviewMnemonic(count: 12 | 24, locale: Locale): string {
 }
 
 export const App: React.FC = () => {
-  const { locale, t, privacyMeta } = useI18n();
+  const { locale, t, privacyMeta, streamPresets } = useI18n();
 
   const [locked, setLocked] = useState(false);
   const [profiles, setProfiles] = useState<LocalProfile[]>(LOCAL_PROFILES);
@@ -132,9 +145,18 @@ export const App: React.FC = () => {
   const [joinedVoiceChannelId, setJoinedVoiceChannelId] = useState<string | null>('vc-throne');
   const [micMuted, setMicMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
-  const [screenSharing, setScreenSharing] = useState(false);
   const [micWasMutedBeforeDeafen, setMicWasMutedBeforeDeafen] = useState(false);
   const [audioPreset, setAudioPreset] = useState<AudioQualityPreset>('High');
+
+  const [streamConfig, setStreamConfig] = useState<ScreenStreamConfig>(() =>
+    loadScreenStreamConfig(),
+  );
+  const [activeScreenStream, setActiveScreenStream] = useState<ActiveScreenStream | null>(null);
+  const activeScreenStreamRef = useRef<ActiveScreenStream | null>(null);
+  const [showScreenShareModal, setShowScreenShareModal] = useState(false);
+  const [isStartingStream, setIsStartingStream] = useState(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const screenSharing = Boolean(activeScreenStream);
 
   const [secretUnlocked, setSecretUnlocked] = useState(false);
   const [antiSpyBlur, setAntiSpyBlur] = useState(true);
@@ -185,6 +207,7 @@ export const App: React.FC = () => {
         setCreateChannelKind(null);
         setInspectedMember(null);
         setPendingLargeFile(null);
+        setShowScreenShareModal(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -207,6 +230,132 @@ export const App: React.FC = () => {
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    activeScreenStreamRef.current = activeScreenStream;
+  }, [activeScreenStream]);
+
+  useEffect(() => {
+    return () => {
+      stopActiveScreenStream(activeScreenStreamRef.current);
+    };
+  }, []);
+
+  const syncDaemonVoiceState = useCallback(
+    (nextMuted: boolean, nextDeafened: boolean, nextScreenSharing: boolean) => {
+      if (!daemonClient.isConnected() || !joinedVoiceChannelId) return;
+      void daemonClient.sendCommand({
+        type: 'update_voice_state',
+        room_id: `voice:${joinedVoiceChannelId}`,
+        muted: nextMuted,
+        deafened: nextDeafened,
+        screen_sharing: nextScreenSharing,
+      });
+    },
+    [joinedVoiceChannelId],
+  );
+
+  const stopScreenShare = useCallback(
+    (endedBySystem = false) => {
+      const current = activeScreenStreamRef.current;
+      if (current) {
+        stopActiveScreenStream(current);
+        activeScreenStreamRef.current = null;
+      }
+      setActiveScreenStream(null);
+      setStreamError(null);
+      syncDaemonVoiceState(micMuted, deafened, false);
+      if (current) {
+        notify(endedBySystem ? t('toastStreamEndedByOs') : t('toastStreamStopped'));
+      }
+    },
+    [deafened, micMuted, notify, syncDaemonVoiceState, t],
+  );
+
+  const handleStartRealScreenCapture = useCallback(
+    async (nextCfg: ScreenStreamConfig) => {
+      setStreamConfig(nextCfg);
+      saveScreenStreamConfig(nextCfg);
+      setStreamError(null);
+      setIsStartingStream(true);
+      try {
+        const nextStream = await startDisplayCapture(
+          nextCfg,
+          t('streamSourceDisplayDefault'),
+          () => {
+            stopScreenShare(true);
+          },
+        );
+        if (activeScreenStreamRef.current) {
+          stopActiveScreenStream(activeScreenStreamRef.current);
+        }
+        activeScreenStreamRef.current = nextStream;
+        setActiveScreenStream(nextStream);
+        setShowScreenShareModal(false);
+        syncDaemonVoiceState(micMuted, deafened, true);
+        notify(t('toastStreamStarted'));
+      } catch (err) {
+        if (err instanceof ScreenCaptureError) {
+          if (err.code === 'denied') setStreamError(t('streamErrDenied'));
+          else if (err.code === 'unsupported') setStreamError(t('streamErrUnsupported'));
+          else setStreamError(t('streamErrFailed'));
+        } else {
+          setStreamError(t('streamErrFailed'));
+        }
+      } finally {
+        setIsStartingStream(false);
+      }
+    },
+    [deafened, micMuted, notify, stopScreenShare, syncDaemonVoiceState, t],
+  );
+
+  const handleStartPreviewScreenCapture = useCallback(
+    (nextCfg: ScreenStreamConfig) => {
+      setStreamConfig(nextCfg);
+      saveScreenStreamConfig(nextCfg);
+      setStreamError(null);
+      if (activeScreenStreamRef.current) {
+        stopActiveScreenStream(activeScreenStreamRef.current);
+      }
+      const nextStream = startPreviewCanvasCapture(nextCfg, t('streamSourcePreviewLabel'));
+      activeScreenStreamRef.current = nextStream;
+      setActiveScreenStream(nextStream);
+      syncDaemonVoiceState(micMuted, deafened, true);
+      notify(t('toastStreamPreviewStarted'));
+    },
+    [deafened, micMuted, notify, syncDaemonVoiceState, t],
+  );
+
+  const handleApplyStreamConfig = useCallback(
+    async (nextCfg: ScreenStreamConfig) => {
+      setStreamConfig(nextCfg);
+      saveScreenStreamConfig(nextCfg);
+      const current = activeScreenStreamRef.current;
+      if (current) {
+        const updated = await applyStreamQualityConstraints(current, nextCfg);
+        activeScreenStreamRef.current = updated;
+        setActiveScreenStream(updated);
+      }
+      notify(t('toastStreamQualityUpdated'));
+    },
+    [notify, t],
+  );
+
+  const handleSelectStreamPreset = useCallback(
+    (presetId: StreamQualityPreset) => {
+      const meta = streamPresets.find((p) => p.id === presetId);
+      if (!meta) return;
+      const nextCfg: ScreenStreamConfig = {
+        ...streamConfig,
+        preset: presetId,
+        resolution: meta.resolution,
+        fps: meta.fps,
+        contentHint: meta.contentHint,
+      };
+      void handleApplyStreamConfig(nextCfg);
+    },
+    [handleApplyStreamConfig, streamConfig, streamPresets],
+  );
 
   useEffect(() => {
     const offStatus = daemonClient.onStatusChange((status, detail) => {
@@ -427,14 +576,25 @@ export const App: React.FC = () => {
     notify(t('toastPreviewMode'));
   };
 
+  const activeVoiceChannelName = useMemo(() => {
+    if (!joinedVoiceChannelId) return t('voiceHallDefault');
+    for (const g of guilds) {
+      const found = g.channels.find((c) => c.id === joinedVoiceChannelId);
+      if (found) return found.name;
+    }
+    return t('voiceHallDefault');
+  }, [guilds, joinedVoiceChannelId, t]);
+
   const handleToggleDeafen = () => {
     if (!deafened) {
       setMicWasMutedBeforeDeafen(micMuted);
       setDeafened(true);
       setMicMuted(true);
+      syncDaemonVoiceState(true, true, screenSharing);
     } else {
       setDeafened(false);
       setMicMuted(micWasMutedBeforeDeafen);
+      syncDaemonVoiceState(micWasMutedBeforeDeafen, false, screenSharing);
     }
   };
 
@@ -442,8 +602,11 @@ export const App: React.FC = () => {
     if (deafened) {
       setDeafened(false);
       setMicMuted(false);
+      syncDaemonVoiceState(false, false, screenSharing);
     } else {
-      setMicMuted((m) => !m);
+      const next = !micMuted;
+      setMicMuted(next);
+      syncDaemonVoiceState(next, deafened, screenSharing);
     }
   };
 
@@ -1441,6 +1604,7 @@ export const App: React.FC = () => {
         }}
         onOpenAddServer={() => setShowAddServer(true)}
         onLockApp={() => {
+          stopScreenShare(false);
           if (daemonClient.isConnected()) {
             void daemonClient.sendCommand({ type: 'lock_profile' });
           }
@@ -1464,26 +1628,33 @@ export const App: React.FC = () => {
         deafened={deafened}
         screenSharing={screenSharing}
         audioPreset={audioPreset}
+        streamConfig={streamConfig}
         peerVolumes={currentUser.privacySettings.peer_volumes}
         onChangeAudioPreset={(preset) => {
           setAudioPreset(preset);
           notify(t('toastAudioPresetUpdated'));
         }}
+        onChangeStreamPreset={handleSelectStreamPreset}
         onSetPeerVolume={handleSetPeerVolume}
-        onToggleScreenShare={() => {
-          setScreenSharing((v) => !v);
-          notify(!screenSharing ? t('toastScreenShareOn') : t('toastScreenShareOff'));
+        onOpenScreenShareModal={() => {
+          setStreamError(null);
+          setShowScreenShareModal(true);
         }}
         onTransferVoiceToThisDevice={() => notify(t('toastVoiceTransferred'))}
         onSelectChannel={(chId) =>
           setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }))
         }
-        onToggleVoiceChannel={(chId) =>
-          setJoinedVoiceChannelId((curr) => (curr === chId ? null : chId))
-        }
+        onToggleVoiceChannel={(chId) => {
+          if (joinedVoiceChannelId === chId) {
+            stopScreenShare(false);
+            setJoinedVoiceChannelId(null);
+          } else {
+            setJoinedVoiceChannelId(chId);
+          }
+        }}
         onLeaveVoice={() => {
+          stopScreenShare(false);
           setJoinedVoiceChannelId(null);
-          setScreenSharing(false);
         }}
         onToggleMic={handleToggleMic}
         onToggleDeafen={handleToggleDeafen}
@@ -1555,6 +1726,15 @@ export const App: React.FC = () => {
         nodeLimitMb={homeNodeLimitMb}
         mentionCandidates={mentionCandidates}
         canDowngradeActiveGroup={canDowngradeActiveGroup}
+        activeScreenStream={activeScreenStream}
+        streamConfig={streamConfig}
+        activeVoiceChannelName={activeVoiceChannelName}
+        onSelectStreamPresetLive={handleSelectStreamPreset}
+        onOpenStreamSettings={() => {
+          setStreamError(null);
+          setShowScreenShareModal(true);
+        }}
+        onStopScreenStream={() => stopScreenShare(false)}
         onUnlockSecretLayer={(pwd) => {
           if (daemonClient.isConnected()) {
             void daemonClient.sendCommand({
@@ -1817,6 +1997,23 @@ export const App: React.FC = () => {
           nodes={NODES}
           onClose={() => setPendingLargeFile(null)}
           onConfirm={handleConfirmLargeFile}
+        />
+      )}
+
+      {showScreenShareModal && (
+        <ScreenShareModal
+          config={streamConfig}
+          isLive={screenSharing}
+          isStarting={isStartingStream}
+          errorMessage={streamError}
+          onClose={() => {
+            setShowScreenShareModal(false);
+            setStreamError(null);
+          }}
+          onStartRealCapture={handleStartRealScreenCapture}
+          onStartPreviewCapture={handleStartPreviewScreenCapture}
+          onApplyLiveConfig={handleApplyStreamConfig}
+          onStopStream={() => stopScreenShare(false)}
         />
       )}
 

@@ -19,6 +19,7 @@ import {
   Search,
   Settings,
   Signal,
+  SlidersHorizontal,
   Smartphone,
   UserMinus,
   UserPlus,
@@ -34,6 +35,8 @@ import {
   GroupChat,
   Guild,
   LocalProfile,
+  ScreenStreamConfig,
+  StreamQualityPreset,
 } from '../types/rune';
 import { ActiveChatMode } from './ChatHall';
 import { PrivacyIcon } from './PrivacyIcon';
@@ -54,10 +57,12 @@ interface ChannelSidebarProps {
   deafened: boolean;
   screenSharing: boolean;
   audioPreset: AudioQualityPreset;
+  streamConfig: ScreenStreamConfig;
   peerVolumes: Record<string, number>;
   onChangeAudioPreset: (preset: AudioQualityPreset) => void;
+  onChangeStreamPreset: (preset: StreamQualityPreset) => void;
   onSetPeerVolume: (peerId: string, volume: number) => void;
-  onToggleScreenShare: () => void;
+  onOpenScreenShareModal: () => void;
   onTransferVoiceToThisDevice: () => void;
   onSelectChannel: (channelId: string) => void;
   onToggleVoiceChannel: (channelId: string) => void;
@@ -94,10 +99,12 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   deafened,
   screenSharing,
   audioPreset,
+  streamConfig,
   peerVolumes,
   onChangeAudioPreset,
+  onChangeStreamPreset,
   onSetPeerVolume,
-  onToggleScreenShare,
+  onOpenScreenShareModal,
   onTransferVoiceToThisDevice,
   onSelectChannel,
   onToggleVoiceChannel,
@@ -118,7 +125,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onOpenProfile,
   onOpenSettings,
 }) => {
-  const { t, privacyMeta, audioPresets } = useI18n();
+  const { t, privacyMeta, audioPresets, streamPresets } = useI18n();
   const [query, setQuery] = useState('');
   const [showQosPopover, setShowQosPopover] = useState(false);
   const [volumePeerId, setVolumePeerId] = useState<string | null>(null);
@@ -823,16 +830,59 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                   );
                 })}
               </div>
+
+              <div className="popup-divider" />
+              <div className="qos-stream-head">
+                <span
+                  className="nav-section-title"
+                  style={{ padding: 0, whiteSpace: 'nowrap' }}
+                >
+                  {t('streamQualityShort')}
+                </span>
+                <button
+                  type="button"
+                  className="qos-stream-cfg-link"
+                  onClick={() => {
+                    setShowQosPopover(false);
+                    onOpenScreenShareModal();
+                  }}
+                >
+                  <SlidersHorizontal size={11} />
+                  <span>{t('streamConfigureShort')}</span>
+                </button>
+              </div>
+              <div className="qos-stream-chips">
+                {streamPresets.map((preset) => {
+                  const selected = streamConfig.preset === preset.id;
+                  const shortTag =
+                    preset.id === 'CrispText'
+                      ? 'IDE 1440p'
+                      : `${preset.resolution} · ${preset.fps}`;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`qos-stream-chip ${selected ? 'active' : ''}`}
+                      onClick={() => {
+                        onChangeStreamPreset(preset.id);
+                      }}
+                      title={`${preset.label} (${preset.spec}, ${preset.bitrateLabel})`}
+                    >
+                      {shortTag}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
           <div style={{ display: 'flex', gap: 1, flexShrink: 0 }}>
             <button
               type="button"
-              className={`icon-btn ${screenSharing ? 'active' : ''}`}
+              className={`icon-btn ${screenSharing ? 'active stream-live-icon' : ''}`}
               style={{ width: 27, height: 27 }}
-              onClick={onToggleScreenShare}
-              title={screenSharing ? t('screenShareStop') : t('screenShareStart')}
+              onClick={onOpenScreenShareModal}
+              title={screenSharing ? t('streamSettingsBtn') : t('screenShareStart')}
             >
               <MonitorUp size={13.5} />
             </button>

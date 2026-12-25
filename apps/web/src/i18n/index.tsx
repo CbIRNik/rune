@@ -4,6 +4,7 @@ import {
   PresenceStatus,
   PrivacyLevel,
   PrivacyMeta,
+  StreamPresetMeta,
   TtlOption,
 } from '../types/rune';
 
@@ -543,6 +544,66 @@ const RU_DICT = {
   sysDowngradedChat: 'Уровень чата понижен:',
   sysDowngradedTail: 'Старые сообщения сохранили исходную защиту.',
   sysDowngradedGroup: 'Уровень группы понижен:',
+
+  // Screen capture & stream quality
+  streamModalTitle: 'Захват экрана и качество стрима',
+  streamModalSubtitle: 'Сквозное шифрование SFrame поверх QUIC · Адаптивный битрейт',
+  streamSourceHeading: 'Источник захвата',
+  streamSurfaceAny: 'Любой источник',
+  streamSurfaceMonitor: 'Весь экран',
+  streamSurfaceWindow: 'Окно',
+  streamSurfaceBrowser: 'Вкладка',
+  streamPresetsHeading: 'Пресет качества',
+  streamCustomBadge: 'Свои настройки',
+  streamResHeading: 'Разрешение',
+  streamResSource: 'Исходное',
+  streamFpsHeading: 'Частота кадров',
+  streamOptHeading: 'Оптимизация потока',
+  streamOptMotion: 'Плавность (видео и игры)',
+  streamOptText: 'Чёткость текста (IDE и код)',
+  streamAudioToggle: 'Захват системного звука',
+  streamAudioDesc: 'Передавать аудио вкладки или системы в Opus',
+  streamCursorToggle: 'Показывать курсор мыши',
+  streamCursorDesc: 'Включать указатель курсора в захваченный кадр',
+  streamAdaptiveToggle: 'Адаптивное качество при потерях',
+  streamAdaptiveDesc: 'Снижать битрейт и FPS при плохом сигнале, сохраняя голос',
+  streamSimulcastToggle: 'Simulcast для SFU-комнат',
+  streamSimulcastDesc: 'Слои 1080p + 480p в SFrame — каждый зритель получает свой слой',
+  streamSecretGuardTitle: 'Защита секретных чатов активна',
+  streamSecretGuardDesc: 'Окна Секретного и Эфемерного уровней исключаются из захвата в нативном клиенте.',
+  streamStartBtn: 'Выбрать экран и начать',
+  streamRestartSourceBtn: 'Сменить источник',
+  streamApplyLiveBtn: 'Применить к стриму',
+  streamDemoBtn: 'Тестовый поток (превью)',
+  streamStopBtn: 'Остановить стрим',
+  streamStopShort: 'Стоп',
+  streamLiveBadge: 'В ЭФИРЕ',
+  streamPreviewBadge: 'ПРЕВЬЮ',
+  streamStageTitle: 'Демонстрация экрана',
+  streamQualityBtn: 'Качество стрима',
+  streamQualityHeading: 'Качество стрима (SFrame)',
+  streamQualityShort: 'Стрим · SFrame',
+  streamConfigureShort: 'Настроить',
+  streamSettingsBtn: 'Настройки захвата',
+  streamExpandBtn: 'Увеличить превью',
+  streamCollapseBtn: 'Обычный размер',
+  streamMinimizeBtn: 'Свернуть в мини-окно',
+  streamRestoreBtn: 'Развернуть стрим',
+  streamMutePreview: 'Без звука превью',
+  streamAudioOn: 'Со звуком',
+  streamAudioOff: 'Без звука',
+  streamKbpsUnit: 'кбит/с',
+  streamMbpsUnit: 'Мбит/с',
+  streamErrDenied: 'Доступ к захвату экрана отклонён или отменён. Повторите выбор или запустите тестовый поток.',
+  streamErrUnsupported: 'Браузер не поддерживает getDisplayMedia в этом контексте. Доступен тестовый поток для проверки качества.',
+  streamErrFailed: 'Не удалось запустить захват экрана.',
+  streamSourceDisplayDefault: 'Захваченный экран',
+  streamSourcePreviewLabel: 'Тестовый поток · Rune Studio',
+  toastStreamStarted: 'Демонстрация экрана запущена',
+  toastStreamPreviewStarted: 'Запущен тестовый поток захвата экрана',
+  toastStreamStopped: 'Демонстрация экрана остановлена',
+  toastStreamQualityUpdated: 'Качество стрима обновлено',
+  toastStreamEndedByOs: 'Захват экрана остановлен системой',
 } as const;
 
 export type TranslationKey = keyof typeof RU_DICT;
@@ -1067,6 +1128,66 @@ const EN_DICT: Record<TranslationKey, string> = {
   sysDowngradedChat: 'Chat privacy lowered:',
   sysDowngradedTail: 'Older messages keep their original protection.',
   sysDowngradedGroup: 'Group privacy lowered:',
+
+  // Screen capture & stream quality
+  streamModalTitle: 'Screen capture & stream quality',
+  streamModalSubtitle: 'End-to-end SFrame encryption over QUIC · Adaptive bitrate',
+  streamSourceHeading: 'Capture source preference',
+  streamSurfaceAny: 'Any source',
+  streamSurfaceMonitor: 'Entire screen',
+  streamSurfaceWindow: 'Window',
+  streamSurfaceBrowser: 'Browser tab',
+  streamPresetsHeading: 'Quality preset',
+  streamCustomBadge: 'Custom',
+  streamResHeading: 'Resolution',
+  streamResSource: 'Source',
+  streamFpsHeading: 'Frame rate',
+  streamOptHeading: 'Stream optimization',
+  streamOptMotion: 'Smooth motion (video & games)',
+  streamOptText: 'Crisp text (IDE & docs)',
+  streamAudioToggle: 'Capture system audio',
+  streamAudioDesc: 'Include tab or desktop audio encoded with Opus',
+  streamCursorToggle: 'Capture mouse cursor',
+  streamCursorDesc: 'Show pointer inside the captured frame',
+  streamAdaptiveToggle: 'Adaptive bitrate on packet loss',
+  streamAdaptiveDesc: 'Step down bitrate & FPS on weak links while keeping voice alive',
+  streamSimulcastToggle: 'Simulcast for SFU rooms',
+  streamSimulcastDesc: 'Send 1080p + 480p SFrame layers so each viewer gets optimal quality',
+  streamSecretGuardTitle: 'Secret window capture guard active',
+  streamSecretGuardDesc: 'Secret and Super Secret windows are excluded from OS capture in the native client.',
+  streamStartBtn: 'Pick screen & go live',
+  streamRestartSourceBtn: 'Change source',
+  streamApplyLiveBtn: 'Apply to live stream',
+  streamDemoBtn: 'Test stream (preview)',
+  streamStopBtn: 'Stop stream',
+  streamStopShort: 'Stop',
+  streamLiveBadge: 'LIVE',
+  streamPreviewBadge: 'PREVIEW',
+  streamStageTitle: 'Screen share',
+  streamQualityBtn: 'Stream quality',
+  streamQualityHeading: 'Stream quality (SFrame)',
+  streamQualityShort: 'Stream · SFrame',
+  streamConfigureShort: 'Configure',
+  streamSettingsBtn: 'Capture settings',
+  streamExpandBtn: 'Theater view',
+  streamCollapseBtn: 'Standard view',
+  streamMinimizeBtn: 'Minimize preview',
+  streamRestoreBtn: 'Restore preview',
+  streamMutePreview: 'Preview muted',
+  streamAudioOn: 'With audio',
+  streamAudioOff: 'No audio',
+  streamKbpsUnit: 'kbps',
+  streamMbpsUnit: 'Mbps',
+  streamErrDenied: 'Screen capture permission was dismissed or denied. Try again or launch a test stream.',
+  streamErrUnsupported: 'This browser context does not expose getDisplayMedia. You can launch a test stream to verify quality settings.',
+  streamErrFailed: 'Failed to start screen capture.',
+  streamSourceDisplayDefault: 'Captured screen',
+  streamSourcePreviewLabel: 'Test stream · Rune Studio',
+  toastStreamStarted: 'Screen share is live',
+  toastStreamPreviewStarted: 'Preview screen stream started',
+  toastStreamStopped: 'Screen share stopped',
+  toastStreamQualityUpdated: 'Stream quality updated',
+  toastStreamEndedByOs: 'Screen capture ended by browser/OS',
 };
 
 const PRIVACY_META_EN: Record<PrivacyLevel, PrivacyMeta> = {
@@ -1215,6 +1336,100 @@ const AUDIO_PRESETS_EN: AudioPresetMeta[] = [
   },
 ];
 
+const STREAM_PRESETS_RU: StreamPresetMeta[] = [
+  {
+    id: 'Low',
+    label: 'Экономный',
+    spec: '480p · 30 fps',
+    bitrateLabel: '~500 кбит/с',
+    bitrateKbps: 500,
+    resolution: '480p',
+    fps: 30,
+    contentHint: 'motion',
+    desc: 'Для слабого сигнала и экономии трафика',
+  },
+  {
+    id: 'Medium',
+    label: 'Стандарт',
+    spec: '720p · 30 fps',
+    bitrateLabel: '~2.0 Мбит/с',
+    bitrateKbps: 2000,
+    resolution: '720p',
+    fps: 30,
+    contentHint: 'motion',
+    desc: 'Сбалансированный стрим для P2P и SFU',
+  },
+  {
+    id: 'High',
+    label: 'Высокое',
+    spec: '1080p · 60 fps',
+    bitrateLabel: '~5.0 Мбит/с',
+    bitrateKbps: 5000,
+    resolution: '1080p',
+    fps: 60,
+    contentHint: 'motion',
+    desc: 'Максимальная плавность для видео и игр',
+  },
+  {
+    id: 'CrispText',
+    label: 'Чёткий текст / IDE',
+    spec: '1440p · 15 fps',
+    bitrateLabel: '~800 кбит/с',
+    bitrateKbps: 800,
+    resolution: '1440p',
+    fps: 15,
+    contentHint: 'text',
+    desc: 'Идеальный текст в коде и документах на узком канале',
+  },
+];
+
+const STREAM_PRESETS_EN: StreamPresetMeta[] = [
+  {
+    id: 'Low',
+    label: 'Low',
+    spec: '480p · 30 fps',
+    bitrateLabel: '~500 kbps',
+    bitrateKbps: 500,
+    resolution: '480p',
+    fps: 30,
+    contentHint: 'motion',
+    desc: 'Built for weak links and low bandwidth',
+  },
+  {
+    id: 'Medium',
+    label: 'Medium',
+    spec: '720p · 30 fps',
+    bitrateLabel: '~2.0 Mbps',
+    bitrateKbps: 2000,
+    resolution: '720p',
+    fps: 30,
+    contentHint: 'motion',
+    desc: 'Balanced quality for P2P and SFU rooms',
+  },
+  {
+    id: 'High',
+    label: 'High',
+    spec: '1080p · 60 fps',
+    bitrateLabel: '~5.0 Mbps',
+    bitrateKbps: 5000,
+    resolution: '1080p',
+    fps: 60,
+    contentHint: 'motion',
+    desc: 'Smooth 60 fps for video and gameplay',
+  },
+  {
+    id: 'CrispText',
+    label: 'Crisp Text / Code',
+    spec: '1440p · 15 fps',
+    bitrateLabel: '~800 kbps',
+    bitrateKbps: 800,
+    resolution: '1440p',
+    fps: 15,
+    contentHint: 'text',
+    desc: 'Razor-sharp IDE & document text over limited bandwidth',
+  },
+];
+
 const TTL_OPTIONS_RU: TtlOption[] = [
   { label: 'Без таймера', shortLabel: 'Выкл', secs: null },
   { label: '30 секунд', shortLabel: '30с', secs: 30 },
@@ -1260,10 +1475,12 @@ export interface I18nContextValue {
   privacyMeta: Record<PrivacyLevel, PrivacyMeta>;
   statusLabel: Record<PresenceStatus, string>;
   audioPresets: AudioPresetMeta[];
+  streamPresets: StreamPresetMeta[];
   ttlOptions: TtlOption[];
   runeName: (runeId: string) => string;
   policyLabel: (policy: 'Закрытая' | 'По заявке' | 'Открытая') => string;
   formatBytes: (bytes: number) => string;
+  formatBitrate: (kbps: number) => string;
   formatRemainingTtl: (expiresAtMs: number, nowMs: number) => string;
 }
 
@@ -1294,6 +1511,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
       privacyMeta: locale === 'en' ? PRIVACY_META_EN : PRIVACY_META_RU,
       statusLabel: locale === 'en' ? STATUS_LABEL_EN : STATUS_LABEL_RU,
       audioPresets: locale === 'en' ? AUDIO_PRESETS_EN : AUDIO_PRESETS_RU,
+      streamPresets: locale === 'en' ? STREAM_PRESETS_EN : STREAM_PRESETS_RU,
       ttlOptions: locale === 'en' ? TTL_OPTIONS_EN : TTL_OPTIONS_RU,
       runeName: (runeId: string) =>
         (locale === 'en' ? RUNE_NAMES_EN[runeId] : RUNE_NAMES_RU[runeId]) ?? runeId,
@@ -1311,6 +1529,12 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return `${(bytes / (1024 * 1024)).toFixed(1)} ${dict.mbUnit}`;
         }
         return `${Math.max(1, Math.round(bytes / 1024))} ${dict.kbUnit}`;
+      },
+      formatBitrate: (kbps: number) => {
+        if (kbps >= 1000) {
+          return `${(kbps / 1000).toFixed(1)} ${dict.streamMbpsUnit}`;
+        }
+        return `${Math.round(kbps)} ${dict.streamKbpsUnit}`;
       },
       formatRemainingTtl: (expiresAtMs: number, nowMs: number) => {
         const rem = Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
