@@ -530,6 +530,9 @@ pub fn build_and_sign_manifest_for_dir(
 /// Maps well-known Rune release asset filenames to canonical manifest artifact keys.
 pub fn infer_artifact_key(filename: &str) -> Option<&'static str> {
     let lower = filename.to_ascii_lowercase();
+    if lower.starts_with("rune-node-") {
+        return None;
+    }
     if lower.ends_with("-macos-universal.dmg") {
         Some("macos-universal-dmg")
     } else if lower.ends_with("-macos-arm64.dmg") || lower.ends_with("-macos-aarch64.dmg") {

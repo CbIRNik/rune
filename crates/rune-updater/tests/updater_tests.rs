@@ -206,6 +206,10 @@ fn database_backup_and_artifact_key_inference() {
         Some("linux-x86_64-tar")
     );
     assert_eq!(
+        infer_artifact_key("rune-node-0.1.2-linux-x86_64.tar.gz"),
+        None
+    );
+    assert_eq!(
         infer_artifact_key("Rune-0.1.2-windows-x86_64.zip"),
         Some("windows-x86_64-zip")
     );
