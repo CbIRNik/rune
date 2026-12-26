@@ -5,12 +5,12 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val runeVersionName = System.getenv("RUNE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.13"
+val runeVersionName = System.getenv("RUNE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.14"
 val runeVersionCode = System.getenv("RUNE_VERSION_CODE")?.toIntOrNull() ?: run {
     val parts = runeVersionName.split(".")
     val major = parts.getOrNull(0)?.toIntOrNull() ?: 0
     val minor = parts.getOrNull(1)?.toIntOrNull() ?: 1
-    val patch = parts.getOrNull(2)?.toIntOrNull() ?: 13
+    val patch = parts.getOrNull(2)?.toIntOrNull() ?: 14
     major * 10000 + minor * 100 + patch
 }
 

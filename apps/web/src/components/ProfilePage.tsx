@@ -204,13 +204,18 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [relicView, setRelicView] = useState<'3d' | 'qr'>('3d');
   const [cropAvatarFile, setCropAvatarFile] = useState<File | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    contentScrollRef.current?.scrollTo({ top: 0 });
+  }, [section]);
 
   // Settings state (unified inside Profile)
   const [customManifestInput, setCustomManifestInput] = useState(
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.13';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.14';
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
   const [nodeLinkInput, setNodeLinkInput] = useState('');
@@ -448,7 +453,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           </div>
         </nav>
 
-        <div className="profile-page-content">
+        <div className="profile-page-content" ref={contentScrollRef}>
           <div className="profile-close-anchor">
             <button
               type="button"
@@ -823,7 +828,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       <button
                         type="button"
                         className="btn-ghost"
-                        style={{ height: 30, padding: '0 11px', fontSize: 12 }}
+                        style={{ height: 30, padding: '0 11px', fontSize: 12, whiteSpace: 'nowrap', flexShrink: 0 }}
                         onClick={() => onRevokeDevice(dev.id)}
                       >
                         <Trash2 size={12.5} />
@@ -855,31 +860,33 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     <p style={{ margin: '12px 0', fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
                       {t('pairingHint')}
                     </p>
-                    <div style={{ display: 'flex', gap: 8, width: '100%' }}>
+                    <div className="device-pair-row">
                       <input
                         className="field-input"
-                        style={{ height: 32, fontSize: 12.5 }}
+                        style={{ height: 32, fontSize: 12.5, flex: 1, minWidth: 0 }}
                         value={newDeviceLabel}
                         onChange={(e) => setNewDeviceLabel(e.target.value)}
                         placeholder={t('newDevicePlaceholder')}
                       />
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        style={{ height: 32, padding: '0 12px', fontSize: 12, whiteSpace: 'nowrap' }}
-                        onClick={handlePairDemoDevice}
-                      >
-                        <Plus size={13} />
-                        <span>{t('pairBtn')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ height: 32, padding: '0 11px', fontSize: 12 }}
-                        onClick={() => handleCopy('device', `rune://device/${profile.runeId}/pair`)}
-                      >
-                        {copiedKey === 'device' ? <Check size={13} /> : <Copy size={13} />}
-                      </button>
+                      <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ height: 32, padding: '0 12px', fontSize: 12, whiteSpace: 'nowrap' }}
+                          onClick={handlePairDemoDevice}
+                        >
+                          <Plus size={13} />
+                          <span>{t('pairBtn')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ height: 32, padding: '0 11px', fontSize: 12 }}
+                          onClick={() => handleCopy('device', `rune://device/${profile.runeId}/pair`)}
+                        >
+                          {copiedKey === 'device' ? <Check size={13} /> : <Copy size={13} />}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -1123,7 +1130,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           {section === 'privacy' && (
             <div className="profile-section-view" key="privacy" style={{ maxWidth: 680 }}>
               <h1 className="profile-page-heading">{t('tabPrivacy')}</h1>
-              <p className="profile-page-lead">{t('languageDesc')}</p>
+              <p className="profile-page-lead">
+                {locale === 'en'
+                  ? 'Language, auto-lock, read receipts, and optional multi-tier chat privacy modes.'
+                  : 'Язык интерфейса, автоблокировка, уведомления о прочтении и режимы приватности чатов.'}
+              </p>
 
               <div className="setting-row" style={{ paddingTop: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -1205,7 +1216,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     {t('privacyLevelsHeading')}
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
+                  <div className="profile-2col-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
                     {LEVELS.map((level) => {
                       const meta = privacyMeta[level];
                       return (
@@ -1752,13 +1763,17 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
           {section === 'vault' && (
             <div className="profile-section-view" key="vault" style={{ maxWidth: 680 }}>
               <h1 className="profile-page-heading">{t('tabVault')}</h1>
-              <p className="profile-page-lead">{t('heavyFilesDesc')}</p>
+              <p className="profile-page-lead">
+                {locale === 'en'
+                  ? 'Encrypted backup of contacts, guilds, and nodes plus heavy file transfer policy.'
+                  : 'Зашифрованное резервирование контактов, гильдий и нод, а также политика отправки крупных файлов.'}
+              </p>
 
               <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
                 {t('vaultModeHeading')}
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 14 }}>
+              <div className="profile-2col-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 14 }}>
                 {vaultModes.map((m) => {
                   const active = vaultMode === m.id;
                   return (
@@ -1786,11 +1801,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 })}
               </div>
 
-              <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn-primary"
-                  style={{ height: 32, fontSize: 12.5 }}
+                  style={{ height: 32, fontSize: 12.5, whiteSpace: 'nowrap' }}
                   disabled={vaultMode === 'off'}
                   onClick={onSyncVaultNow}
                 >
@@ -1800,7 +1815,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 <button
                   type="button"
                   className="btn-ghost"
-                  style={{ height: 32, fontSize: 12.5 }}
+                  style={{ height: 32, fontSize: 12.5, whiteSpace: 'nowrap' }}
                   onClick={onExportProfileFile}
                 >
                   <Download size={13} />
@@ -2399,7 +2414,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </span>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 8 }}>
+                <div className="daemon-bridge-grid">
                   <input
                     className="field-input"
                     style={{ height: 32, fontSize: 12 }}

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Eye,
   EyeOff,
   HeadphoneOff,
@@ -464,7 +465,16 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
       {/* Top Bar */}
       <header className="voice-full-topbar">
         <div className="voice-full-topbar-left">
-          <Volume2 size={16} color="var(--text-secondary)" />
+          <button
+            type="button"
+            className="icon-btn mobile-back-btn"
+            onClick={onShowChat}
+            aria-label={locale === 'en' ? 'Back to chat' : 'Назад в чат'}
+            title={locale === 'en' ? 'Show chat' : 'Показать чат'}
+          >
+            <ArrowLeft size={16} />
+          </button>
+          <Volume2 size={16} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
           <span className="voice-full-room-title">
             {outgoingCall ? outgoingCall.targetName : roomLabel}
           </span>

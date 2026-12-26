@@ -83,7 +83,13 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className={`modal-card ${tab === 'explore' ? 'wide' : ''}`} onClick={(e) => e.stopPropagation()}>
+      <div
+        className={`modal-card ${tab === 'explore' ? 'wide' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('guildModalTitle')}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-head">
           <h2 className="modal-title">{t('guildModalTitle')}</h2>
           <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
@@ -140,7 +146,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 8 }}>
                 {t('joinPolicyLabel')}
               </div>
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 {POLICIES.map((p) => (
                   <button
                     type="button"
@@ -267,7 +273,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
               autoFocus
             />
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <div className="modal-footer-wrap">
               <button
                 type="button"
                 className="btn-ghost"
@@ -285,7 +291,7 @@ export const AddServerModal: React.FC<AddServerModalProps> = ({
                 <span>{t('scanCodeBtn')}</span>
               </button>
 
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div className="modal-footer-right-group">
                 <button type="button" className="btn-ghost" onClick={onClose}>
                   {t('cancel')}
                 </button>

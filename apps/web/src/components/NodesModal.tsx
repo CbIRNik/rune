@@ -69,24 +69,31 @@ export const NodesModal: React.FC<NodesModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-            <Server size={16} color="var(--gold-hover)" />
-            <h2 className="modal-title">
+      <div
+        className="modal-card wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label={locale === 'en' ? 'Connected Nodes' : 'Подключённые ноды'}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head nodes-modal-head">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+            <Server size={16} color="var(--gold-hover)" style={{ flexShrink: 0 }} />
+            <h2 className="modal-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {locale === 'en' ? 'Connected Nodes' : 'Подключённые ноды'}
             </h2>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             <button
               type="button"
-              className="btn-ghost"
+              className="btn-ghost nodes-sync-btn"
               style={{ height: 29, padding: '0 10px', fontSize: 12 }}
               disabled={syncing}
               onClick={() => void handleSync()}
+              title={locale === 'en' ? 'Sync' : 'Синхронизация'}
             >
               <RefreshCw size={12.5} className={syncing ? 'spin' : undefined} />
-              <span>{locale === 'en' ? 'Sync' : 'Синхронизация'}</span>
+              <span className="nodes-sync-label">{locale === 'en' ? 'Sync' : 'Синхронизация'}</span>
             </button>
             <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
               <X size={16} />
@@ -102,7 +109,7 @@ export const NodesModal: React.FC<NodesModalProps> = ({
 
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          style={{ display: 'flex', gap: 8, marginBottom: 12 }}
+          className="nodes-connect-form"
         >
           <input
             className="field-input"

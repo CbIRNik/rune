@@ -781,8 +781,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               }}
               placeholder={
                 locale === 'en'
-                  ? 'Set local password for this device'
-                  : 'Придумайте пароль для этого устройства'
+                  ? 'Device password'
+                  : 'Пароль устройства'
               }
             />
 
@@ -827,8 +827,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                         onChange={(e) => setRecoverName(e.target.value)}
                         placeholder={
                           locale === 'en'
-                            ? 'Display name (optional — auto-synced)'
-                            : 'Имя (необязательно — подтянется само)'
+                            ? 'Display name (optional)'
+                            : 'Имя (необязательно)'
                         }
                       />
                       <input
@@ -837,8 +837,8 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                         onChange={(e) => setRecoverVault(e.target.value)}
                         placeholder={
                           locale === 'en'
-                            ? 'Custom node URL (optional, e.g. http://ip:8445)'
-                            : 'Своя нода (необязательно, например http://ip:8445)'
+                            ? 'Custom node URL (optional)'
+                            : 'Своя нода (опционально)'
                         }
                       />
                     </>

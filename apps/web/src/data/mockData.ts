@@ -326,6 +326,15 @@ export const INITIAL_GUILDS: Guild[] = [
         unreadCount: 1,
       },
       {
+        id: 'ch-forum-ideas',
+        name: 'форум-идей',
+        kind: 'forum',
+        category: 'Форумы',
+        topic: 'Обсуждение фич и релизов по веткам',
+        privacyType: 'common',
+        unreadCount: 0,
+      },
+      {
         id: 'vc-throne',
         name: 'Голосовой зал',
         kind: 'voice',
@@ -600,6 +609,34 @@ const REALISTIC_VOICE_WAVEFORM = [
 ];
 
 export const INITIAL_MESSAGES: Record<string, ChatMessage[]> = {
+  'ch-forum-ideas': [
+    {
+      id: 'm-forum-1',
+      scopeId: 'ch-forum-ideas',
+      senderId: 'astrid',
+      senderName: 'Астрид',
+      body: 'Предлагаю собрать в этой ветке все замечания по мобильной версии и Android APK перед релизом.',
+      createdAt: '21:15',
+      privacyLevel: 'common',
+      forumPost: {
+        threadId: 'th-mobile-ux',
+        title: 'Мобильный UX и Android APK',
+        isThreadRoot: true,
+      },
+    },
+    {
+      id: 'm-forum-2',
+      scopeId: 'ch-forum-ideas',
+      senderId: 'tormund',
+      senderName: 'Тормунд',
+      body: 'Проверил на 360×800 — всё плавно, голосовая комната и стримы переключаются без обрезаний.',
+      createdAt: '21:30',
+      privacyLevel: 'common',
+      forumPost: {
+        threadId: 'th-mobile-ux',
+      },
+    },
+  ],
   'ch-hall': [
     {
       id: 'm-hall-1',

@@ -96,6 +96,11 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
   const [savingOverview, setSavingOverview] = useState(false);
   const [cropAvatarFile, setCropAvatarFile] = useState<File | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    contentScrollRef.current?.scrollTo({ top: 0 });
+  }, [section]);
   const [statusDrafts, setStatusDrafts] = useState<Record<string, string>>({});
   const [customPermDrafts, setCustomPermDrafts] = useState<Record<string, number>>({});
   const [expandedCustomMemberId, setExpandedCustomMemberId] = useState<string | null>(null);
@@ -319,9 +324,14 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
 
       <div className="profile-page-layout">
         <div className="profile-mobile-header">
-          <span className="profile-mobile-header-title">
-            {guild.name} · {locale === 'en' ? 'Settings' : 'Настройки'}
-          </span>
+          <div style={{ minWidth: 0, paddingRight: 8 }}>
+            <div className="profile-mobile-header-title" style={{ paddingRight: 0 }}>
+              {guild.name}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)' }}>
+              v{guild.mlsEpoch} · {policyLabel(guild.joinPolicy)}
+            </div>
+          </div>
           <button
             type="button"
             className="icon-btn"
@@ -332,7 +342,10 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
           </button>
         </div>
         <nav className="profile-page-nav">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '0 8px 14px' }}>
+          <div
+            className="guild-nav-identity-block"
+            style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '0 8px 14px' }}
+          >
             <div
               className="rail-circle-btn active"
               style={{ width: 34, height: 34, pointerEvents: 'none', flexShrink: 0 }}
@@ -395,7 +408,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
             )}
         </nav>
 
-        <div className="profile-page-content">
+        <div className="profile-page-content" ref={contentScrollRef}>
           <div className="profile-close-anchor">
             <button
               type="button"
@@ -1002,28 +1015,28 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
 
                         {/* Personal Guild Status (available for any member, separate from role/perms) */}
                         {guild.isOwner && (
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: !isSelf ? 10 : 0 }}>
+                          <div className="guild-member-status-row" style={{ marginBottom: !isSelf ? 10 : 0 }}>
                             <input
                               className="field-input"
-                              style={{ height: 30, fontSize: 12, flex: 1 }}
+                              style={{ height: 30, fontSize: 12, flex: 1, minWidth: 0 }}
                               value={statusVal}
                               onChange={(e) =>
                                 setStatusDrafts((prev) => ({ ...prev, [member.id]: e.target.value }))
                               }
                               placeholder={
                                 locale === 'en'
-                                  ? 'Personal guild status (e.g. Architect, Raid Lead)…'
-                                  : 'Личный статус в гильдии (например, Архитектор, Тимлид)…'
+                                  ? 'Guild status (e.g. Architect)…'
+                                  : 'Личный статус (напр. Архитектор)…'
                               }
                             />
                             <button
                               type="button"
                               className="btn-ghost"
-                              style={{ height: 30, padding: '0 11px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+                              style={{ height: 30, padding: '0 11px', fontSize: 11.5, whiteSpace: 'nowrap', flexShrink: 0 }}
                               onClick={() => void onSaveMemberStatus(member.id, statusVal)}
                             >
                               <Check size={12} />
-                              <span>{locale === 'en' ? 'Status' : 'Сохранить статус'}</span>
+                              <span>{locale === 'en' ? 'Save' : 'Сохранить'}</span>
                             </button>
                           </div>
                         )}

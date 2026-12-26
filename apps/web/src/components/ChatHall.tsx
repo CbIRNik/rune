@@ -957,6 +957,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [liveEqBars, setLiveEqBars] = useState<number[]>([]);
   const [msgContextMenu, setMsgContextMenu] = useState<ContextMenuState | null>(null);
+  const [touchActiveMsgId, setTouchActiveMsgId] = useState<string | null>(null);
   const capturedWaveformRef = useRef<number[]>([]);
   const voiceRecorderRef = useRef<RuneVoiceRecorder | null>(null);
   const isStartingRecordRef = useRef(false);
@@ -2409,8 +2410,13 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 return (
                   <article
                     key={msg.id}
-                    className={`msg-row ${isFresh ? 'fresh' : ''} ${isEditing ? 'editing' : ''} ${hasTtl ? 'ttl-message' : ''} ${isWhisper ? 'whisper-message' : ''}`}
+                    className={`msg-row ${isFresh ? 'fresh' : ''} ${isEditing ? 'editing' : ''} ${hasTtl ? 'ttl-message' : ''} ${isWhisper ? 'whisper-message' : ''} ${touchActiveMsgId === msg.id ? 'touch-active' : ''}`}
                     onContextMenu={openMsgContextMenu}
+                    onClick={() => {
+                      if (window.innerWidth <= 860) {
+                        setTouchActiveMsgId((cur) => (cur === msg.id ? null : msg.id));
+                      }
+                    }}
                   >
                     <AvatarMark
                       name={msg.senderName}

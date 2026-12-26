@@ -96,7 +96,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h2 className="modal-title">{t('newDmModalTitle')}</h2>
           <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>

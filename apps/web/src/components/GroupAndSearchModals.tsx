@@ -84,7 +84,7 @@ export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h2 className="modal-title">{t('createGroupModalTitle')}</h2>
           <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
@@ -280,7 +280,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card wide" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card wide" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head" style={{ marginBottom: 12 }}>
           <h2 className="modal-title">{t('searchModalTitle')}</h2>
           <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
@@ -423,7 +423,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h2 className="modal-title">{t('forwardModalTitle')}</h2>
           <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>

@@ -4500,13 +4500,12 @@ export const App: React.FC = () => {
   };
 
   const handleOpenFlatFriendDm = (contact: Contact) => {
+    const matchesContact = (c: DirectChat) =>
+      c.peerId === contact.id ||
+      Boolean(contact.runeId && c.peerRuneId && c.peerRuneId === contact.runeId);
     const existing =
-      dmChats.find(
-        (c) =>
-          (c.peerId === contact.id || c.peerRuneId === contact.runeId) &&
-          c.chatType === 'common',
-      ) ??
-      dmChats.find((c) => c.peerId === contact.id || c.peerRuneId === contact.runeId);
+      dmChats.find((c) => matchesContact(c) && c.chatType === 'common') ??
+      dmChats.find(matchesContact);
     if (existing) {
       setMode('dm');
       setActiveDmId(existing.id);
@@ -5431,6 +5430,10 @@ export const App: React.FC = () => {
   };
 
   const handleLockApp = () => {
+    if (demoMode && !daemonClient.isConnected()) {
+      setLocked(true);
+      return;
+    }
     resetSessionState();
     if (daemonClient.isConnected()) {
       void daemonClient
@@ -5948,6 +5951,7 @@ export const App: React.FC = () => {
           setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }));
           setVoiceViewMode('chat');
           setMobilePane('chat');
+          if (window.innerWidth <= 860) setShowMembers(false);
         }}
         onToggleVoiceChannel={(chId) => {
           if (activeGuild) {
@@ -6009,6 +6013,7 @@ export const App: React.FC = () => {
           setActiveGroupId(groupId);
           setVoiceViewMode('chat');
           setMobilePane('chat');
+          if (window.innerWidth <= 860) setShowMembers(false);
           setGroups((prev) =>
             prev.map((g) => (g.id === groupId ? { ...g, unreadCount: 0 } : g)),
           );
@@ -6160,7 +6165,9 @@ export const App: React.FC = () => {
           activeDm
             ? () => {
                 const c = contacts.find(
-                  (x) => x.id === activeDm.peerId || x.runeId === activeDm.peerRuneId,
+                  (x) =>
+                    x.id === activeDm.peerId ||
+                    Boolean(activeDm.peerRuneId && x.runeId && x.runeId === activeDm.peerRuneId),
                 );
                 if (c) {
                   setInspectedFriend(c);
@@ -6181,7 +6188,9 @@ export const App: React.FC = () => {
           activeDm
             ? () => {
                 const c = contacts.find(
-                  (x) => x.id === activeDm.peerId || x.runeId === activeDm.peerRuneId,
+                  (x) =>
+                    x.id === activeDm.peerId ||
+                    Boolean(activeDm.peerRuneId && x.runeId && x.runeId === activeDm.peerRuneId),
                 );
                 setAddFriendToGroupTarget(
                   c ?? {
@@ -6309,6 +6318,7 @@ export const App: React.FC = () => {
           selfRuneId={currentUser.runeId}
           onClose={() => setShowMembers(false)}
           onSelectMember={(member) => {
+            if (window.innerWidth <= 860) setShowMembers(false);
             if (member.id === 'me') {
               setProfileOverlaySection('card');
             } else {
@@ -6652,11 +6662,19 @@ export const App: React.FC = () => {
                       const existing = dmChats.filter(
                         (c) =>
                           c.peerId === inspectedFriend.id ||
-                          c.peerRuneId === inspectedFriend.runeId,
+                          Boolean(
+                            inspectedFriend.runeId &&
+                              c.peerRuneId &&
+                              c.peerRuneId === inspectedFriend.runeId,
+                          ),
                       );
                       if (existing.length === 1) {
                         setActiveDmId(existing[0].id);
                         setMode('dm');
+                        setMobilePane('chat');
+                      } else if (!privacyModesEnabled) {
+                        handleOpenFlatFriendDm(inspectedFriend);
+                        setMobilePane('chat');
                       } else {
                         setNewChatPeerId(inspectedFriend.id);
                       }
@@ -6675,7 +6693,11 @@ export const App: React.FC = () => {
                         const existing = dmChats.find(
                           (c) =>
                             c.peerId === inspectedFriend.id ||
-                            c.peerRuneId === inspectedFriend.runeId,
+                            Boolean(
+                              inspectedFriend.runeId &&
+                                c.peerRuneId &&
+                                c.peerRuneId === inspectedFriend.runeId,
+                            ),
                         );
                         const roomKey = existing
                           ? `dm-call:${existing.id}`
