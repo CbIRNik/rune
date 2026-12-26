@@ -22,7 +22,9 @@ object NativeDaemon {
         System.loadLibrary("rune_android")
     }
 
+    @JvmStatic
     private external fun startDaemon(dataDir: String, webDir: String): String
+    @JvmStatic
     private external fun stopDaemon()
 
     fun start(dataDir: String, webDir: String): Result<DaemonBootstrap> {

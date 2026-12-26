@@ -41,7 +41,7 @@ fi
 echo "==> Building Rust librune_android.so (arm64-v8a, API 26+)..."
 rm -rf "$JNILIBS_DIR"
 mkdir -p "$JNILIBS_DIR"
-cargo ndk -t arm64-v8a -p 26 -o "$JNILIBS_DIR" build --release -p rune_android
+cargo ndk -t arm64-v8a --platform 26 -o "$JNILIBS_DIR" build --release -p rune_android
 
 echo "==> Building Android Release APK via Gradle..."
 mkdir -p "$OUT_DIR"

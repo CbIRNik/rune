@@ -364,7 +364,7 @@ class MainActivity : AppCompatActivity() {
         startActivity(installIntent)
     }
 
-    private inner class AndroidJsBridge {
+    inner class AndroidJsBridge {
         @JavascriptInterface
         fun notify(title: String, body: String) {
             runOnUiThread { postSystemNotification(title, body) }

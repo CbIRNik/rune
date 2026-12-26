@@ -12,8 +12,8 @@ use reqwest::Client;
 use rune_proto::{DaemonEvent, NodeEndpoint, RuneId};
 use rune_updater::{
     DownloadProgress, UpdateDeliveryChannel, UpdateSettings, UpdateSourceMode,
-    apply::{ApplyLaunchOutcome, backup_database_before_update, spawn_detached_updater},
-    cache::{ReleaseCache, default_update_cache_dir},
+    apply::backup_database_before_update,
+    cache::ReleaseCache,
     download_artifact_chunked, download_artifact_http,
     error::UpdaterError,
     fetch_manifest_http,
@@ -21,6 +21,11 @@ use rune_updater::{
         DEFAULT_MANIFEST_URL, ReleaseManifest, TrustedReleaseKey, builtin_trusted_keys,
     },
     semver::SemVer,
+};
+#[cfg(not(target_os = "android"))]
+use rune_updater::{
+    apply::{ApplyLaunchOutcome, spawn_detached_updater},
+    cache::default_update_cache_dir,
 };
 use tokio::sync::{broadcast, mpsc};
 
