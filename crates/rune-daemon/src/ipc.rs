@@ -92,6 +92,9 @@ pub struct IpcState {
     allowed_origins: Arc<HashSet<String>>,
     allow_uds_without_host: bool,
     ws_slots: Arc<Semaphore>,
+    /// Lock-free cached `UpdateExecutionContext` so `CheckForUpdates` / `DownloadUpdate` NEVER
+    /// stall even if a slow background node sync briefly holds `Mutex<DaemonEngine>`.
+    update_ctx_cache: Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>,
 }
 
 impl IpcState {
@@ -101,12 +104,17 @@ impl IpcState {
             .into_iter()
             .filter_map(|o| normalize_origin(&o))
             .collect();
+        let initial_ctx = engine
+            .try_lock()
+            .ok()
+            .map(|eng| eng.snapshot_update_context());
         Self {
             engine,
             token: Arc::new(token),
             allowed_origins: Arc::new(allowed_origins),
             allow_uds_without_host: cfg.allow_uds_without_host,
             ws_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_WS)),
+            update_ctx_cache: Arc::new(tokio::sync::RwLock::new(initial_ctx)),
         }
     }
 
@@ -448,7 +456,13 @@ async fn command_handler(
             return attach_cors((StatusCode::BAD_REQUEST, Json(err_events)).into_response(), origin);
         }
     };
-    let events = dispatch_command(&state.engine, cmd, true).await;
+    let events = dispatch_command_with_cache(
+        &state.engine,
+        Some(&state.update_ctx_cache),
+        cmd,
+        true,
+    )
+    .await;
     attach_cors(Json(events).into_response(), origin)
 }
 
@@ -564,7 +578,13 @@ async fn handle_ws_connection(socket: WebSocket, state: IpcState) {
                         }
                         match serde_json::from_str::<ClientCommand>(&txt) {
                             Ok(cmd) => {
-                                let replies = dispatch_command(&state.engine, cmd, false).await;
+                                let replies = dispatch_command_with_cache(
+                                    &state.engine,
+                                    Some(&state.update_ctx_cache),
+                                    cmd,
+                                    false,
+                                )
+                                .await;
                                 for ev in replies {
                                     if send_ws_event(&mut ws_tx, &ev).await.is_err() {
                                         return;
@@ -614,15 +634,52 @@ pub async fn dispatch_command(
     cmd: ClientCommand,
     include_broadcast_events: bool,
 ) -> Vec<DaemonEvent> {
-    let res = dispatch_command_inner(engine, cmd, include_broadcast_events).await;
+    dispatch_command_with_cache(engine, None, cmd, include_broadcast_events).await
+}
+
+async fn dispatch_command_with_cache(
+    engine: &Arc<Mutex<DaemonEngine>>,
+    update_ctx_cache: Option<&Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>>,
+    cmd: ClientCommand,
+    include_broadcast_events: bool,
+) -> Vec<DaemonEvent> {
+    let res =
+        dispatch_command_inner(engine, update_ctx_cache, cmd, include_broadcast_events).await;
     match res {
         Ok(events) => events,
         Err(err) => vec![daemon_error_to_event(err)],
     }
 }
 
+async fn acquire_update_ctx(
+    engine: &Arc<Mutex<DaemonEngine>>,
+    cache: Option<&Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>>,
+) -> crate::updater::UpdateExecutionContext {
+    if let Ok(eng) = tokio::time::timeout(Duration::from_millis(250), engine.lock()).await {
+        let ctx = eng.snapshot_update_context();
+        drop(eng);
+        if let Some(c) = cache {
+            *c.write().await = Some(ctx.clone());
+        }
+        return ctx;
+    }
+    if let Some(c) = cache
+        && let Some(cached) = c.read().await.clone()
+    {
+        return cached;
+    }
+    let eng = engine.lock().await;
+    let ctx = eng.snapshot_update_context();
+    drop(eng);
+    if let Some(c) = cache {
+        *c.write().await = Some(ctx.clone());
+    }
+    ctx
+}
+
 async fn dispatch_command_inner(
     engine: &Arc<Mutex<DaemonEngine>>,
+    update_ctx_cache: Option<&Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>>,
     cmd: ClientCommand,
     include_broadcast: bool,
 ) -> Result<Vec<DaemonEvent>, DaemonError> {
@@ -631,26 +688,42 @@ async fn dispatch_command_inner(
     // offline node probes.
     match cmd {
         ClientCommand::CheckForUpdates => {
-            let ctx = {
-                let eng = engine.lock().await;
-                eng.snapshot_update_context()
-            };
+            let ctx = acquire_update_ctx(engine, update_ctx_cache).await;
             let outcome = crate::updater::execute_check_for_updates(ctx).await;
-            let ev = {
-                let mut eng = engine.lock().await;
-                eng.commit_update_check(outcome)
+            let manifest_for_cache = outcome.latest_manifest.clone();
+            let ev = if let Ok(mut eng) =
+                tokio::time::timeout(Duration::from_millis(500), engine.lock()).await
+            {
+                let ev = eng.commit_update_check(outcome);
+                let fresh = eng.snapshot_update_context();
+                drop(eng);
+                if let Some(c) = update_ctx_cache {
+                    *c.write().await = Some(fresh);
+                }
+                ev
+            } else {
+                if let Some(c) = update_ctx_cache
+                    && let Some(m) = manifest_for_cache
+                    && let Some(slot) = c.write().await.as_mut()
+                {
+                    slot.latest_manifest = Some(m);
+                }
+                outcome.event
             };
             Ok(vec![ev])
         }
         ClientCommand::DownloadUpdate => {
-            let ctx = {
-                let eng = engine.lock().await;
-                eng.snapshot_update_context()
-            };
+            let ctx = acquire_update_ctx(engine, update_ctx_cache).await;
             let outcome = crate::updater::execute_download_update(ctx).await?;
             let ev = {
                 let mut eng = engine.lock().await;
-                eng.commit_update_download(outcome).await
+                let ev = eng.commit_update_download(outcome).await;
+                let fresh = eng.snapshot_update_context();
+                drop(eng);
+                if let Some(c) = update_ctx_cache {
+                    *c.write().await = Some(fresh);
+                }
+                ev
             };
             Ok(vec![ev])
         }

@@ -1233,97 +1233,140 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Periodic background P2P inbox, external node mailbox, RAM-only ephemeral relay, active guild & voice rooms sync
+  // Periodic background P2P inbox, external node mailbox, RAM-only ephemeral relay, active guild & voice rooms sync.
+  // Strictly non-overlapping (`inFlight` guard) so an unreachable/offline node NEVER piles up IPC requests
+  // or saturates the browser HTTP connection pool.
   useEffect(() => {
     if (locked || !daemonClient.isConnected()) return;
     let tickCounter = 0;
-    const syncTick = () => {
-      if (!daemonClient.isConnected()) return;
+    let inFlight = false;
+    let cancelled = false;
+
+    const syncTick = async () => {
+      if (cancelled || inFlight || !daemonClient.isConnected()) return;
+      inFlight = true;
       tickCounter += 1;
-      void daemonClient.sendCommand({ type: 'drain_p2p_inbox' }, { silent: true }).catch(() => {});
+      try {
+        await daemonClient
+          .sendCommand({ type: 'drain_p2p_inbox' }, { silent: true, timeoutMs: 5000 })
+          .catch(() => {});
 
-      const externalNodes = nodesRef.current.filter(
-        (n) => n.nodeEndpoint && !isLoopbackEndpoint(n.nodeEndpoint),
-      );
-      for (const n of externalNodes) {
-        if (n.nodeEndpoint) {
-          void daemonClient
-            .sendCommand({ type: 'sync_mailbox', node: n.nodeEndpoint, after_seq: 0 }, { silent: true })
-            .catch(() => {});
-          void daemonClient
-            .sendCommand({ type: 'poll_ephemeral_relay', node: n.nodeEndpoint }, { silent: true })
-            .catch(() => {});
+        // Skip nodes currently known unreachable on most ticks (retry every ~30s)
+        const externalNodes = nodesRef.current.filter(
+          (n) =>
+            n.nodeEndpoint &&
+            !isLoopbackEndpoint(n.nodeEndpoint) &&
+            (n.reachable !== false || tickCounter % 12 === 0),
+        );
+
+        await Promise.all(
+          externalNodes.map(async (n) => {
+            if (!n.nodeEndpoint) return;
+            await daemonClient
+              .sendCommand(
+                { type: 'sync_mailbox', node: n.nodeEndpoint, after_seq: 0 },
+                { silent: true, timeoutMs: 6000 },
+              )
+              .catch(() => {});
+            await daemonClient
+              .sendCommand(
+                { type: 'poll_ephemeral_relay', node: n.nodeEndpoint },
+                { silent: true, timeoutMs: 6000 },
+              )
+              .catch(() => {});
+          }),
+        );
+
+        if (mode === 'guild' && activeGuild && isHex64(activeGuild.id)) {
+          await Promise.all([
+            daemonClient
+              .sendCommand(
+                { type: 'sync_guild', guild_id: activeGuild.id, after_seq: 0 },
+                { silent: true, timeoutMs: 6000 },
+              )
+              .catch(() => {}),
+            daemonClient
+              .sendCommand(
+                { type: 'sync_guild_voice_states', guild_id: activeGuild.id },
+                { silent: true, timeoutMs: 6000 },
+              )
+              .then((evs) => {
+                const vs = evs.find((e) => e.type === 'guild_voice_states');
+                if (vs && vs.type === 'guild_voice_states') {
+                  applyGuildVoiceStates(vs.guild_id, vs.states);
+                }
+              })
+              .catch(() => {}),
+          ]);
         }
-      }
 
-      if (mode === 'guild' && activeGuild && isHex64(activeGuild.id)) {
-        void daemonClient
-          .sendCommand({ type: 'sync_guild', guild_id: activeGuild.id, after_seq: 0 }, { silent: true })
-          .catch(() => {});
-        void daemonClient
-          .sendCommand({ type: 'sync_guild_voice_states', guild_id: activeGuild.id }, { silent: true })
-          .then((evs) => {
-            const vs = evs.find((e) => e.type === 'guild_voice_states');
-            if (vs && vs.type === 'guild_voice_states') {
-              applyGuildVoiceStates(vs.guild_id, vs.states);
-            }
-          })
-          .catch(() => {});
-      }
-
-      // Poll live room peers & WebRTC signaling packets (and incoming call invites globally!)
-      const activeJoined = joinedVoiceChannelIdRef.current;
-      if (activeJoined) {
-        const wireRoom = toWireVoiceRoomId(activeJoined);
-        void daemonClient
-          .sendCommand({ type: 'sync_room_voice_states', room_id: wireRoom, node: null }, { silent: true })
-          .then((evs) => {
-            const rs = evs.find((e) => e.type === 'room_voice_states');
-            if (rs && rs.type === 'room_voice_states') {
-              setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
-              voiceRtcRef.current?.syncPeers(rs.states.filter((s) => s.active).map((s) => s.rune_id));
-            }
-          })
-          .catch(() => {});
-        // Keep RAM-only presence TTL alive with a 10-second heartbeat
-        if (tickCounter % 4 === 0) {
-          void daemonClient
+        // Poll live room peers & WebRTC signaling packets (and incoming call invites globally!)
+        const activeJoined = joinedVoiceChannelIdRef.current;
+        if (activeJoined) {
+          const wireRoom = toWireVoiceRoomId(activeJoined);
+          await daemonClient
             .sendCommand(
-              {
-                type: 'update_voice_state',
-                room_id: wireRoom,
-                muted: micMuted,
-                deafened,
-                screen_sharing: Boolean(activeScreenStreamRef.current),
-              },
-              { silent: true },
+              { type: 'sync_room_voice_states', room_id: wireRoom, node: null },
+              { silent: true, timeoutMs: 6000 },
             )
+            .then((evs) => {
+              const rs = evs.find((e) => e.type === 'room_voice_states');
+              if (rs && rs.type === 'room_voice_states') {
+                setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
+                voiceRtcRef.current?.syncPeers(
+                  rs.states.filter((s) => s.active).map((s) => s.rune_id),
+                );
+              }
+            })
             .catch(() => {});
-        }
-      }
-
-      void daemonClient
-        .sendCommand({ type: 'poll_call_signals', room_id: null, node: null }, { silent: true })
-        .then((evs) => {
-          const sigEv = evs.find((e) => e.type === 'call_signals');
-          if (sigEv && sigEv.type === 'call_signals') {
-            for (const pkt of sigEv.signals) {
-              void voiceRtcRef.current?.handleSignalPacket(pkt);
-            }
+          // Keep RAM-only presence TTL alive with a 10-second heartbeat
+          if (tickCounter % 4 === 0) {
+            await daemonClient
+              .sendCommand(
+                {
+                  type: 'update_voice_state',
+                  room_id: wireRoom,
+                  muted: micMuted,
+                  deafened,
+                  screen_sharing: Boolean(activeScreenStreamRef.current),
+                },
+                { silent: true, timeoutMs: 6000 },
+              )
+              .catch(() => {});
           }
-        })
-        .catch(() => {});
+        }
 
-      if (tickCounter === 1 || tickCounter % 2 === 0) {
-        queryPresenceNow();
+        await daemonClient
+          .sendCommand(
+            { type: 'poll_call_signals', room_id: null, node: null },
+            { silent: true, timeoutMs: 6000 },
+          )
+          .then((evs) => {
+            const sigEv = evs.find((e) => e.type === 'call_signals');
+            if (sigEv && sigEv.type === 'call_signals') {
+              for (const pkt of sigEv.signals) {
+                void voiceRtcRef.current?.handleSignalPacket(pkt);
+              }
+            }
+          })
+          .catch(() => {});
+
+        if (tickCounter === 1 || tickCounter % 2 === 0) {
+          queryPresenceNow();
+        }
+      } finally {
+        inFlight = false;
       }
     };
-    syncTick();
+    void syncTick();
     const timer = window.setInterval(
-      syncTick,
+      () => void syncTick(),
       joinedVoiceChannelId || outgoingCall ? 1400 : 2500,
     );
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [locked, mode, activeGuild, daemonStatus, joinedVoiceChannelId, outgoingCall, micMuted, deafened, applyGuildVoiceStates, toWireVoiceRoomId, queryPresenceNow]);
 
   // Strict Read Receipts: send `MarkRead` ONLY when the user actually has this DM chat open AND focused!
@@ -4429,9 +4472,14 @@ export const App: React.FC = () => {
       return;
     }
     setUpdateBusy('checking');
+    const currentAppVer = getDesktopBootstrap()?.appVersion ?? '0.1.9';
     try {
-      const evs = await daemonClient.sendCommand({ type: 'check_for_updates' }, { silent: true });
+      const evs = await daemonClient.sendCommand(
+        { type: 'check_for_updates' },
+        { silent: true, timeoutMs: 12_000 },
+      );
       const st = evs.find((e) => e.type === 'update_status');
+      const errEv = evs.find((e) => e.type === 'error');
       if (st && st.type === 'update_status') {
         if (st.update_available && st.latest_version) {
           notify(
@@ -4448,15 +4496,55 @@ export const App: React.FC = () => {
         } else {
           notify(locale === 'en' ? 'Rune is up to date' : 'Установлена последняя версия Rune');
         }
+      } else {
+        const msg =
+          errEv && errEv.type === 'error'
+            ? errEv.message
+            : locale === 'en'
+              ? 'No response from update service'
+              : 'Нет ответа от сервиса обновлений';
+        setUpdateStatus({
+          currentVersion: currentAppVer,
+          latestVersion: null,
+          updateAvailable: false,
+          changelog: null,
+          artifactPlatform: null,
+          artifactSizeBytes: null,
+          artifactBlake3: null,
+          artifactSha256: null,
+          signingKeyId: null,
+          sourceChannel: null,
+          downloaded: false,
+          stagedPath: null,
+          checkedSources: [],
+          error: msg,
+        });
+        notify(msg);
       }
     } catch (err) {
-      notify(
+      const msg =
         err instanceof Error
           ? err.message
           : locale === 'en'
             ? 'Failed to check for updates'
-            : 'Ошибка проверки обновлений',
-      );
+            : 'Ошибка проверки обновлений';
+      setUpdateStatus({
+        currentVersion: currentAppVer,
+        latestVersion: null,
+        updateAvailable: false,
+        changelog: null,
+        artifactPlatform: null,
+        artifactSizeBytes: null,
+        artifactBlake3: null,
+        artifactSha256: null,
+        signingKeyId: null,
+        sourceChannel: null,
+        downloaded: false,
+        stagedPath: null,
+        checkedSources: [],
+        error: msg,
+      });
+      notify(msg);
     } finally {
       setUpdateBusy('idle');
     }

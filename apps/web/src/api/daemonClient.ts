@@ -992,17 +992,46 @@ export class RuneDaemonClient {
 
   async sendCommand(
     cmd: ClientCommand,
-    opts?: { silent?: boolean },
+    opts?: { silent?: boolean; timeoutMs?: number },
   ): Promise<DaemonEvent[]> {
     const base = normalizeBaseUrl(this.config.baseUrl);
-    const resp = await fetch(`${base}/v1/command`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.config.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(cmd),
-    });
+    const defaultTimeoutMs =
+      cmd.type === 'download_update'
+        ? 300_000
+        : cmd.type === 'check_for_updates'
+          ? 12_000
+          : cmd.type === 'sync_mailbox' ||
+              cmd.type === 'poll_ephemeral_relay' ||
+              cmd.type === 'poll_call_signals' ||
+              cmd.type === 'sync_guild_voice_states' ||
+              cmd.type === 'sync_room_voice_states' ||
+              cmd.type === 'query_peer_presence' ||
+              cmd.type === 'drain_p2p_inbox'
+            ? 8_000
+            : 25_000;
+    const timeoutMs = opts?.timeoutMs ?? defaultTimeoutMs;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+    let resp: Response;
+    try {
+      resp = await fetch(`${base}/v1/command`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.config.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(cmd),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(`Таймаут запроса (${Math.round(timeoutMs / 1000)} с)`);
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
 
     if (resp.status === 401 || resp.status === 403) {
       throw new Error('Ошибка авторизации локального моста (401/403)');

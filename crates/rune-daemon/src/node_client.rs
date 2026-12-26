@@ -1,4 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -75,10 +79,15 @@ struct ClaimKeyPackageDto {
     raw_key_package: Vec<u8>,
 }
 
+const UNREACHABLE_NODE_BACKOFF: Duration = Duration::from_secs(15);
+
 /// Signed HTTP client for talking to any `rune-node` (`api_url`).
 #[derive(Clone)]
 pub struct NodeHttpClient {
     http: Client,
+    /// Shared per-`base_url` circuit breaker so an offline/blackholed node (e.g. sleeping Tailnet VM)
+    /// does not stall background sync loops for seconds on every poll.
+    unreachable_until: Arc<StdMutex<HashMap<String, Instant>>>,
 }
 
 impl Default for NodeHttpClient {
@@ -90,13 +99,46 @@ impl Default for NodeHttpClient {
 impl NodeHttpClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(4))
-            .timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(Duration::from_millis(2500))
+            .timeout(Duration::from_secs(12))
             // Signed node API requests must NEVER silently follow HTTP redirects (prevents SSRF / credential forwarding).
             .redirect(redirect::Policy::none())
             .build()
             .expect("reqwest client build");
-        Self { http }
+        Self {
+            http,
+            unreachable_until: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    fn check_backoff(&self, base: &str) -> Result<(), DaemonError> {
+        let now = Instant::now();
+        if let Ok(mut map) = self.unreachable_until.lock()
+            && let Some(&until) = map.get(base)
+        {
+            if now < until {
+                return Err(DaemonError::Network(
+                    "node temporarily unreachable (cooldown)".into(),
+                ));
+            }
+            map.remove(base);
+        }
+        Ok(())
+    }
+
+    fn note_reachable(&self, base: &str) {
+        if let Ok(mut map) = self.unreachable_until.lock() {
+            map.remove(base);
+        }
+    }
+
+    fn note_transport_err(&self, base: &str, err: &reqwest::Error) -> DaemonError {
+        if (err.is_connect() || err.is_timeout())
+            && let Ok(mut map) = self.unreachable_until.lock()
+        {
+            map.insert(base.to_string(), Instant::now() + UNREACHABLE_NODE_BACKOFF);
+        }
+        DaemonError::Network(err.to_string())
     }
 
     fn base_url(node: &NodeEndpoint) -> Result<String, DaemonError> {
@@ -188,13 +230,15 @@ impl NodeHttpClient {
     }
 
     pub async fn get_info_by_url(&self, base_url: &str) -> Result<RemoteNodeInfo, DaemonError> {
-        let url = format!("{}/v1/info", base_url.trim_end_matches('/'));
+        let base = base_url.trim_end_matches('/');
+        let url = format!("{base}/v1/info");
         let resp = self
             .http
             .get(&url)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(base, &e))?;
+        self.note_reachable(base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await
@@ -237,6 +281,7 @@ impl NodeHttpClient {
         recipient: &RuneId,
     ) -> Result<Vec<RemoteEphemeralRelayPacket>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/relay/{}/poll", recipient.to_hex());
         let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
         let resp = self
@@ -245,7 +290,8 @@ impl NodeHttpClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await
@@ -274,6 +320,7 @@ impl NodeHttpClient {
             online: Vec<RuneId>,
         }
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let resp = self
             .http
             .post(format!("{base}/v1/presence/query"))
@@ -283,7 +330,8 @@ impl NodeHttpClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         if matches!(
             resp.status(),
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
@@ -428,6 +476,7 @@ impl NodeHttpClient {
         room_id: &str,
     ) -> Result<Vec<VoiceState>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = "/v1/voice/peers";
         let headers = Self::signed_headers(identity, "GET", path, &[], None)?;
         let resp = self
@@ -437,7 +486,8 @@ impl NodeHttpClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await
@@ -451,6 +501,7 @@ impl NodeHttpClient {
         guild_id: &GuildId,
     ) -> Result<Vec<VoiceState>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/guilds/{}/voice-states", guild_id.0.to_hex());
         let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
         let resp = self
@@ -459,7 +510,8 @@ impl NodeHttpClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await
@@ -502,6 +554,7 @@ impl NodeHttpClient {
         room_id: Option<&str>,
     ) -> Result<Vec<CallSignalPacket>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = "/v1/voice/signal/poll";
         let headers = Self::signed_headers(identity, "GET", path, &[], None)?;
         let mut req = self.http.get(format!("{base}{path}")).headers(headers);
@@ -511,7 +564,8 @@ impl NodeHttpClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await
@@ -552,6 +606,7 @@ impl NodeHttpClient {
         limit: u32,
     ) -> Result<Vec<Envelope>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/guilds/{}/envelopes", guild_id.0.to_hex());
         let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
         let resp = self
@@ -560,7 +615,8 @@ impl NodeHttpClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await
@@ -803,6 +859,7 @@ impl NodeHttpClient {
         limit: u32,
     ) -> Result<Vec<RemoteMailboxItem>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/mailboxes/{}", recipient.to_hex());
         let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
         let resp = self
@@ -811,7 +868,8 @@ impl NodeHttpClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await

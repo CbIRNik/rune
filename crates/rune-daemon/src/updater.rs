@@ -33,6 +33,7 @@ use crate::{
 
 const P2P_MANIFEST_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const P2P_CHUNK_QUERY_TIMEOUT: Duration = Duration::from_secs(6);
+const CHECK_UPDATES_OVERALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Detached, lock-free snapshot of inputs needed to run update check/download without holding
 /// the global `DaemonEngine` mutex during network I/O.
@@ -336,15 +337,51 @@ impl DaemonUpdater {
     }
 }
 
-/// Executes update discovery completely outside `DaemonEngine` lock.
+/// Executes update discovery completely outside `DaemonEngine` lock with a hard 10s ceiling.
 ///
 /// Latency guarantees:
 /// - In `HybridGithubFirst`: queries GitHub HTTPS first (3s connect / 6s total). If that
-///   succeeds, returns immediately in <1s without stalling on offline Tailnet nodes or peers!
+///   succeeds, returns immediately in ~0.5-2s without stalling on offline Tailnet nodes or peers!
 /// - When P2P discovery runs (`P2pFirst`, `P2pOnly`, or fallback after HTTPS failure), all
 ///   connected nodes and online `iroh` peers are queried **in parallel** with a hard 4s cap!
+/// - Hard overall ceiling of `10s` guarantees the caller ALWAYS receives a concrete `UpdateStatus`.
 /// - Manifest gossiping to nodes is spawned in the background and never blocks the response.
 pub async fn execute_check_for_updates(ctx: UpdateExecutionContext) -> CheckUpdateOutcome {
+    let current_ver = ctx.current_version.clone();
+    match tokio::time::timeout(
+        CHECK_UPDATES_OVERALL_TIMEOUT,
+        execute_check_for_updates_inner(ctx),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => CheckUpdateOutcome {
+            event: DaemonEvent::UpdateStatus {
+                current_version: current_ver,
+                latest_version: None,
+                update_available: false,
+                changelog: None,
+                artifact_platform: None,
+                artifact_size_bytes: None,
+                artifact_blake3: None,
+                artifact_sha256: None,
+                signing_key_id: None,
+                source_channel: None,
+                downloaded: false,
+                staged_path: None,
+                checked_sources: vec![],
+                error: Some(
+                    "Update check timed out (10s) — check internet connection or switch update source"
+                        .into(),
+                ),
+            },
+            latest_manifest: None,
+            staged_artifact_path: None,
+        },
+    }
+}
+
+async fn execute_check_for_updates_inner(ctx: UpdateExecutionContext) -> CheckUpdateOutcome {
     if ctx.settings.mode == UpdateSourceMode::Disabled {
         return CheckUpdateOutcome {
             event: DaemonEvent::UpdateStatus {

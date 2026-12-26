@@ -47,25 +47,25 @@
 
 ### Linux (Ubuntu / Debian)
 ```bash
-sudo apt install ./Rune-0.1.8-linux-x86_64.deb
+sudo apt install ./Rune-0.1.9-linux-x86_64.deb
 rune
 ```
 Для портативного архива:
 ```bash
-tar -xzf Rune-0.1.8-linux-x86_64.tar.gz
-cd Rune-0.1.8-linux-x86_64 && ./run.sh
+tar -xzf Rune-0.1.9-linux-x86_64.tar.gz
+cd Rune-0.1.9-linux-x86_64 && ./run.sh
 ```
 *(На Linux требуются системные библиотеки `libgtk-3-0` и `libwebkit2gtk-4.1-0`.)*
 
 ### Windows 10 / 11
-1. Распакуйте `Rune-0.1.8-windows-x86_64.zip` в любую папку (например `C:\Rune`).
+1. Распакуйте `Rune-0.1.9-windows-x86_64.zip` в любую папку (например `C:\Rune`).
 2. Запустите `rune.exe` (использует встроенный в Windows Microsoft Edge WebView2).
 
 ### Универсальный релиз (любая ОС и архитектура)
 Подходит для запуска на любой платформе (macOS, Linux, Windows, BSD, ARM) в связке с локальным `rune daemon` или `rune-daemon`:
 ```bash
-tar -xzf Rune-0.1.8-universal.tar.gz
-cd Rune-0.1.8-universal
+tar -xzf Rune-0.1.9-universal.tar.gz
+cd Rune-0.1.9-universal
 node serve-web.mjs
 # Откройте http://127.0.0.1:5174 и подключите токен из ipc.token
 ```
