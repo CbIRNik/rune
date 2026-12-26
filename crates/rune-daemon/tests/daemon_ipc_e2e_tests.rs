@@ -2603,3 +2603,145 @@ async fn update_check_is_non_blocking_for_concurrent_ipc_commands() {
     ipc.handle.abort();
     slow_task.abort();
 }
+
+#[tokio::test]
+async fn live_ram_only_peer_presence_and_instant_offline_on_lock() {
+    let node_dir = TempDir::new().unwrap();
+    let (node_ep, node_task) = spawn_node(&node_dir).await;
+
+    let tmp = TempDir::new().unwrap();
+    let alice_ipc = spawn_ipc_daemon(&tmp, "alice-pres").await;
+    let bob_ipc = spawn_ipc_daemon(&tmp, "bob-pres").await;
+
+    let mut alice_ws =
+        connect_ws(alice_ipc.addr, &alice_ipc.token, Some("http://localhost:5173")).await;
+    let mut bob_ws =
+        connect_ws(bob_ipc.addr, &bob_ipc.token, Some("http://127.0.0.1:5173")).await;
+
+    for (ws, name) in [(&mut alice_ws, "alice-pres"), (&mut bob_ws, "bob-pres")] {
+        send_cmd(
+            ws,
+            &ClientCommand::Handshake {
+                client_name: name.into(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| {
+            matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+        })
+        .await;
+    }
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Alice".into(),
+            local_password: "pw-a".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let _alice_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Bob".into(),
+            local_password: "pw-b".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let bob_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    for ws in [&mut alice_ws, &mut bob_ws] {
+        send_cmd(ws, &ClientCommand::AddKnownNode { node: node_ep.clone() }).await;
+        let _ = recv_until(ws, |ev| {
+            matches!(ev, DaemonEvent::CommandOk { command } if command == "add_known_node")
+                .then_some(())
+        })
+        .await;
+    }
+
+    // 1. Before Bob polls the node's ephemeral relay, Alice sees Bob as OFFLINE!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::QueryPeerPresence {
+            peers: vec![bob_id],
+        },
+    )
+    .await;
+    let initial_online = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::PeerPresence { online } => Some(online),
+        _ => None,
+    })
+    .await;
+    assert!(initial_online.is_empty(), "Bob should start offline");
+
+    // 2. Bob polls the ephemeral relay -> Alice immediately sees Bob ONLINE!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PollEphemeralRelay {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "poll_ephemeral_relay")
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::QueryPeerPresence {
+            peers: vec![bob_id],
+        },
+    )
+    .await;
+    let active_online = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::PeerPresence { online } => Some(online),
+        _ => None,
+    })
+    .await;
+    assert_eq!(active_online, vec![bob_id]);
+
+    // 3. Bob locks/closes Rune -> presence clears IMMEDIATELY (no waiting 30s!)
+    send_cmd(&mut bob_ws, &ClientCommand::LockProfile).await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::ProfileLocked).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::QueryPeerPresence {
+            peers: vec![bob_id],
+        },
+    )
+    .await;
+    let after_lock_online = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::PeerPresence { online } => Some(online),
+        _ => None,
+    })
+    .await;
+    assert!(
+        after_lock_online.is_empty(),
+        "Bob must immediately go offline after LockProfile"
+    );
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    node_task.abort();
+}

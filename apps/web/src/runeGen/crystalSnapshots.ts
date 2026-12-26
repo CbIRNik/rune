@@ -7,7 +7,8 @@
 
 import { generateGem, GemCut, PaletteKind, TriMesh } from './index';
 
-const SNAP_SIZE = 168;
+// 384x384 + 4x WebGL2 MSAA produces Retina-crisp personal rune avatars, guild emblems & device icons
+const SNAP_SIZE = 384;
 
 function mat4Perspective(fovy: number, aspect: number, near: number, far: number): Float32Array {
   const f = 1.0 / Math.tan(fovy * 0.5);
@@ -467,17 +468,24 @@ in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uScene;
 uniform sampler2D uBloom;
+uniform vec2 uTexel;
 vec3 acesFilm(vec3 x) {
   float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 void main() {
   vec4 scene = texture(uScene, vUv);
+  vec3 n = texture(uScene, vUv + vec2(0.0, uTexel.y)).rgb;
+  vec3 s = texture(uScene, vUv - vec2(0.0, uTexel.y)).rgb;
+  vec3 e = texture(uScene, vUv + vec2(uTexel.x, 0.0)).rgb;
+  vec3 w = texture(uScene, vUv - vec2(uTexel.x, 0.0)).rgb;
+  vec3 blur4 = 0.25 * (n + s + e + w);
+  vec3 sharp = max(vec3(0.0), scene.rgb + (scene.rgb - blur4) * 0.30);
   vec3 bloom = texture(uBloom, vUv).rgb;
-  vec3 hdr = scene.rgb + bloom * 0.52;
+  vec3 hdr = sharp + bloom * 0.38;
   vec3 col = acesFilm(hdr * 1.08);
   col = pow(col, vec3(1.0 / 2.2));
-  float bloomAlpha = clamp(max(bloom.r, max(bloom.g, bloom.b)) * 1.15, 0.0, 1.0);
+  float bloomAlpha = clamp(max(bloom.r, max(bloom.g, bloom.b)) * 1.05, 0.0, 1.0);
   float outAlpha = clamp(max(scene.a, bloomAlpha), 0.0, 1.0);
   fragColor = vec4(col, outAlpha);
 }`;
@@ -486,6 +494,7 @@ interface FboTarget {
   fbo: WebGLFramebuffer;
   tex: WebGLTexture;
   rb: WebGLRenderbuffer | null;
+  msaaFbo: WebGLFramebuffer | null;
   w: number;
   h: number;
 }
@@ -554,7 +563,10 @@ function initEngine(): SharedSnapshotEngine | null {
     return p;
   };
 
-  const makeFbo = (w: number, h: number, withDepth: boolean): FboTarget => {
+  const msaaSamples = Math.min(4, Number(gl.getParameter(gl.MAX_SAMPLES)) || 0);
+
+  const makeFbo = (w: number, h: number, withDepth: boolean, withMsaa: boolean): FboTarget => {
+    const internalFmt = useFloat ? gl.RGBA16F : gl.RGBA8;
     const fbo = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     const tex = gl.createTexture()!;
@@ -562,7 +574,7 @@ function initEngine(): SharedSnapshotEngine | null {
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
-      useFloat ? gl.RGBA16F : gl.RGBA8,
+      internalFmt,
       w,
       h,
       0,
@@ -575,15 +587,40 @@ function initEngine(): SharedSnapshotEngine | null {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+    let msaaFbo: WebGLFramebuffer | null = null;
+    if (withMsaa && msaaSamples >= 2) {
+      msaaFbo = gl.createFramebuffer()!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, msaaFbo);
+      const cRb = gl.createRenderbuffer()!;
+      gl.bindRenderbuffer(gl.RENDERBUFFER, cRb);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, internalFmt, w, h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, cRb);
+      let dRb: WebGLRenderbuffer | null = null;
+      if (withDepth) {
+        dRb = gl.createRenderbuffer()!;
+        gl.bindRenderbuffer(gl.RENDERBUFFER, dRb);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, gl.DEPTH_COMPONENT24, w, h);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, dRb);
+      }
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        gl.deleteFramebuffer(msaaFbo);
+        gl.deleteRenderbuffer(cRb);
+        if (dRb) gl.deleteRenderbuffer(dRb);
+        msaaFbo = null;
+      }
+    }
+
     let rb: WebGLRenderbuffer | null = null;
-    if (withDepth) {
+    if (withDepth && !msaaFbo) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       rb = gl.createRenderbuffer()!;
       gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
       gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    return { fbo, tex, rb, w, h };
+    return { fbo, tex, rb, msaaFbo, w, h };
   };
 
   try {
@@ -593,10 +630,10 @@ function initEngine(): SharedSnapshotEngine | null {
     const pBlur = link(FSQ_VS, BLUR_FS);
     const pComp = link(FSQ_VS, COMPOSITE_ALPHA_FS);
     const emptyVao = gl.createVertexArray()!;
-    const innerFbo = makeFbo(SNAP_SIZE, SNAP_SIZE, true);
-    const sceneFbo = makeFbo(SNAP_SIZE, SNAP_SIZE, true);
-    const bloomA = makeFbo(SNAP_SIZE >> 1, SNAP_SIZE >> 1, false);
-    const bloomB = makeFbo(SNAP_SIZE >> 1, SNAP_SIZE >> 1, false);
+    const innerFbo = makeFbo(SNAP_SIZE, SNAP_SIZE, true, true);
+    const sceneFbo = makeFbo(SNAP_SIZE, SNAP_SIZE, true, true);
+    const bloomA = makeFbo(SNAP_SIZE >> 1, SNAP_SIZE >> 1, false, false);
+    const bloomB = makeFbo(SNAP_SIZE >> 1, SNAP_SIZE >> 1, false, false);
 
     engine = {
       canvas,
@@ -773,8 +810,17 @@ export function getCrystalSnapshotUrl(
     const gemModel = mat4Mul(mat4RotX(pitch), mat4RotY(yaw));
     const localCam = mat3TransposeMulVec(gemModel, 0, 0, dist);
 
-    // PASS 1: 5 Astrolabe Rings + Central 3D Bindrune -> innerFbo
-    gl.bindFramebuffer(gl.FRAMEBUFFER, innerFbo.fbo);
+    const resolveFbo = (t: FboTarget) => {
+      if (!t.msaaFbo) return;
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, t.msaaFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, t.fbo);
+      gl.blitFramebuffer(0, 0, t.w, t.h, 0, 0, t.w, t.h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    };
+
+    // PASS 1: 5 Astrolabe Rings + Central 3D Bindrune -> innerFbo (4x MSAA)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, innerFbo.msaaFbo ?? innerFbo.fbo);
     gl.viewport(0, 0, innerFbo.w, innerFbo.h);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -846,9 +892,10 @@ export function getCrystalSnapshotUrl(
     const coreModel = mat4Mul(gemModel, mat4RotY(ringPhase * 0.35));
     drawEng(gpuSigil, coreModel, pal.coreGlow, [1, 1, 1], 1.75 * vis.ringGlow, 0.25, 0, null, 0.2);
     drawEng(gpuHeart, coreModel, pal.ringColors[1], pal.coreGlow, 1.45 * vis.ringGlow, 0.25, 1, null, 0.2);
+    resolveFbo(innerFbo);
 
-    // PASS 2: Transparent-alpha 3D TIR Crystal Core + Shards -> sceneFbo
-    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo.fbo);
+    // PASS 2: Transparent-alpha 3D TIR Crystal Core + Shards -> sceneFbo (4x MSAA)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo.msaaFbo ?? sceneFbo.fbo);
     gl.viewport(0, 0, sceneFbo.w, sceneFbo.h);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -929,6 +976,7 @@ export function getCrystalSnapshotUrl(
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
+    resolveFbo(sceneFbo);
 
     // PASS 3: Selective HDR Bloom
     gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
@@ -945,7 +993,7 @@ export function getCrystalSnapshotUrl(
     gl.useProgram(pBlur);
     gl.uniform1i(gl.getUniformLocation(pBlur, 'uTex'), 0);
     for (let pass = 0; pass < 2; pass += 1) {
-      const spread = pass === 0 ? 1.2 : 2.1;
+      const spread = pass === 0 ? 1.0 : 1.75;
       gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
       gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
       gl.uniform2f(gl.getUniformLocation(pBlur, 'uDir'), spread / bloomA.w, 0);
@@ -957,7 +1005,7 @@ export function getCrystalSnapshotUrl(
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
-    // PASS 4: Transparent-alpha ACES Filmic Composite to offscreen canvas
+    // PASS 4: Transparent-alpha Crisp ACES Filmic Composite to offscreen canvas
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, SNAP_SIZE, SNAP_SIZE);
     gl.clearColor(0, 0, 0, 0);
@@ -969,6 +1017,7 @@ export function getCrystalSnapshotUrl(
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
     gl.uniform1i(gl.getUniformLocation(pComp, 'uBloom'), 1);
+    gl.uniform2f(gl.getUniformLocation(pComp, 'uTexel'), 1.0 / SNAP_SIZE, 1.0 / SNAP_SIZE);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     gl.finish();

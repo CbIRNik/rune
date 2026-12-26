@@ -102,7 +102,7 @@ export const NodesModal: React.FC<NodesModalProps> = ({
 
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          style={{ display: 'flex', gap: 8, marginBottom: 16 }}
+          style={{ display: 'flex', gap: 8, marginBottom: 12 }}
         >
           <input
             className="field-input"
@@ -134,6 +134,37 @@ export const NodesModal: React.FC<NodesModalProps> = ({
             </span>
           </button>
         </form>
+
+        {!nodes.some(
+          (n) => n.address.includes('77.239.127.114') || n.name.includes('77.239.127.114'),
+        ) && (
+          <div style={{ marginBottom: 14 }}>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{
+                width: '100%',
+                height: 34,
+                fontSize: 12,
+                justifyContent: 'center',
+                borderColor: 'var(--gold-border)',
+                color: 'var(--gold-hover)',
+              }}
+              disabled={busy}
+              onClick={() => {
+                setBusy(true);
+                void onConnectNode('http://77.239.127.114:8445').finally(() => setBusy(false));
+              }}
+            >
+              <Globe size={13} />
+              <span>
+                {locale === 'en'
+                  ? 'Connect Public Rune Node (77.239.127.114:8445)'
+                  : 'Подключить публичную ноду Rune (77.239.127.114:8445)'}
+              </span>
+            </button>
+          </div>
+        )}
 
         <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
           {locale === 'en' ? 'ACTIVE NODES' : 'ПОДКЛЮЧЁННЫЕ УЗЛЫ'} ({nodes.length})

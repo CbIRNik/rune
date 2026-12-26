@@ -126,9 +126,14 @@ pub fn build_router(service: NodeService) -> Router {
             "/v1/mailboxes/{recipient}",
             post(push_mailbox).get(fetch_mailbox).delete(purge_mailbox),
         )
-        // Strictly RAM-only Ephemeral Relay (NAT traversal for Shadow/Secret/SuperSecret)
+        // Strictly RAM-only Ephemeral Relay (NAT traversal for Shadow/Secret/SuperSecret) & Presence
         .route("/v1/relay/{recipient}", post(push_ephemeral_relay))
         .route("/v1/relay/{recipient}/poll", get(poll_ephemeral_relay))
+        .route(
+            "/v1/relay/{recipient}/presence",
+            axum::routing::delete(clear_ephemeral_presence),
+        )
+        .route("/v1/presence/query", post(query_online_presence))
         // Blind Profile Vaults
         .route("/v1/vaults", put(put_vault))
         .route("/v1/vaults/{owner}", get(get_vault).delete(delete_vault))
@@ -1036,6 +1041,50 @@ async fn poll_ephemeral_relay(
     let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
     match service.poll_ephemeral_relay(&requester, &recipient, now).await {
         Ok(packets) => Ok(Json(packets)),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn clear_ephemeral_presence(
+    State(service): State<NodeService>,
+    AxumPath(recipient_hex): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let recipient = parse_rune_id(&recipient_hex)?;
+    let now = unix_now();
+    let path = format!("/v1/relay/{recipient_hex}/presence");
+    let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
+    match service.clear_ephemeral_presence(&requester, &recipient).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+#[derive(Deserialize)]
+struct PresenceQueryBody {
+    rune_ids: Vec<RuneId>,
+}
+
+#[derive(Serialize)]
+struct PresenceQueryResponse {
+    online: Vec<RuneId>,
+}
+
+async fn query_online_presence(
+    State(service): State<NodeService>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = unix_now();
+    let path = "/v1/presence/query";
+    let requester = extract_required_auth(&headers, "POST", path, &body, now)?;
+    let parsed: PresenceQueryBody = serde_json::from_slice(&body)
+        .map_err(|e| NodeError::BadRequest(format!("invalid presence query JSON: {e}")))?;
+    match service
+        .query_online_presence(&requester, &parsed.rune_ids, now)
+        .await
+    {
+        Ok(online) => Ok(Json(PresenceQueryResponse { online })),
         Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
     }
 }

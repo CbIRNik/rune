@@ -479,6 +479,13 @@ export const App: React.FC = () => {
   const dmChatsRef = useRef(dmChats);
   const groupsRef = useRef(groups);
   const publishedKpNodesRef = useRef<Set<string>>(new Set());
+  const onlinePeersRef = useRef<Set<string>>(new Set());
+  const communityNodeEnsuredRef = useRef(false);
+  const COMMUNITY_PUBLIC_NODE_ID =
+    '9934cdcfb62b07666e16eaa3d3d1c8f8d9772111520d93d870583f9f8cc80f41';
+  const COMMUNITY_PUBLIC_NODE_URL = 'http://77.239.127.114:8445';
+  const DISMISSED_COMMUNITY_NODE_KEY = 'rune.dismissed_community_node.v1';
+
   useEffect(() => {
     currentUserRef.current = currentUser;
     contactsRef.current = contacts;
@@ -487,6 +494,124 @@ export const App: React.FC = () => {
     dmChatsRef.current = dmChats;
     groupsRef.current = groups;
   }, [currentUser, contacts, guilds, nodes, dmChats, groups]);
+
+  const applyOnlinePeers = useCallback(
+    (onlineIds: string[]) => {
+      const nextSet = new Set(onlineIds);
+      onlinePeersRef.current = nextSet;
+      const onLabel = locale === 'en' ? 'Online' : 'В сети';
+      const offLabel = locale === 'en' ? 'Offline' : 'Не в сети';
+
+      setContacts((prev) => {
+        let changed = false;
+        const mapped = prev.map((c) => {
+          const isOn = Boolean((c.runeId && nextSet.has(c.runeId)) || nextSet.has(c.id));
+          const nextStatus: Contact['status'] = isOn ? 'online' : 'offline';
+          if (c.status === nextStatus && c.devices[0]?.activeNow === isOn) return c;
+          changed = true;
+          return {
+            ...c,
+            status: nextStatus,
+            devices: c.devices.map((d, idx) =>
+              idx === 0 ? { ...d, activeNow: isOn, lastSeen: isOn ? onLabel : offLabel } : d,
+            ),
+          };
+        });
+        return changed ? mapped : prev;
+      });
+
+      setDmChats((prev) => {
+        let changed = false;
+        const mapped = prev.map((chat) => {
+          const isOn = Boolean(
+            (chat.peerRuneId && nextSet.has(chat.peerRuneId)) || nextSet.has(chat.peerId),
+          );
+          const nextStatus: DirectChat['peerStatus'] = isOn ? 'online' : 'offline';
+          if (chat.peerStatus === nextStatus) return chat;
+          changed = true;
+          return { ...chat, peerStatus: nextStatus };
+        });
+        return changed ? mapped : prev;
+      });
+
+      setGuilds((prev) => {
+        let changed = false;
+        const mapped = prev.map((g) => {
+          let gChanged = false;
+          const members = g.members.map((m) => {
+            if (m.id === 'me') return m;
+            const isOn = nextSet.has(m.id);
+            const nextStatus: GuildMember['status'] = isOn ? 'online' : 'offline';
+            if (m.status === nextStatus && m.devices[0]?.activeNow === isOn) return m;
+            gChanged = true;
+            return {
+              ...m,
+              status: nextStatus,
+              devices: m.devices.map((d, idx) =>
+                idx === 0 ? { ...d, activeNow: isOn, lastSeen: isOn ? onLabel : offLabel } : d,
+              ),
+            };
+          });
+          if (!gChanged) return g;
+          changed = true;
+          return { ...g, members };
+        });
+        return changed ? mapped : prev;
+      });
+
+      setGroups((prev) => {
+        let changed = false;
+        const mapped = prev.map((grp) => {
+          let grpChanged = false;
+          const members = grp.members.map((m) => {
+            if (m.id === 'me') return m;
+            const isOn = nextSet.has(m.id);
+            const nextStatus: GroupChat['members'][number]['status'] = isOn
+              ? 'online'
+              : 'offline';
+            if (m.status === nextStatus && m.devices[0]?.activeNow === isOn) return m;
+            grpChanged = true;
+            return {
+              ...m,
+              status: nextStatus,
+              devices: m.devices.map((d, idx) =>
+                idx === 0 ? { ...d, activeNow: isOn, lastSeen: isOn ? onLabel : offLabel } : d,
+              ),
+            };
+          });
+          if (!grpChanged) return grp;
+          changed = true;
+          return { ...grp, members };
+        });
+        return changed ? mapped : prev;
+      });
+    },
+    [locale],
+  );
+
+  const queryPresenceNow = useCallback(() => {
+    if (!daemonClient.isConnected()) return;
+    const peerSet = new Set<string>();
+    for (const c of contactsRef.current) {
+      const rid = c.runeId || c.id;
+      if (rid && isHex64(rid)) peerSet.add(rid);
+    }
+    for (const g of guildsRef.current) {
+      for (const m of g.members) {
+        if (m.id !== 'me' && isHex64(m.id)) peerSet.add(m.id);
+      }
+    }
+    for (const grp of groupsRef.current) {
+      for (const m of grp.members) {
+        if (m.id !== 'me' && isHex64(m.id)) peerSet.add(m.id);
+      }
+    }
+    const peers = Array.from(peerSet);
+    if (peers.length === 0) return;
+    void daemonClient
+      .sendCommand({ type: 'query_peer_presence', peers }, { silent: true })
+      .catch(() => {});
+  }, []);
 
   const externalNodesCount = useMemo(
     () =>
@@ -514,13 +639,16 @@ export const App: React.FC = () => {
     }
 
     const hydrated = hydrateWorkspaceSnapshot(snapEv, locale);
+    const liveOnline = onlinePeersRef.current;
+    const onLabel = locale === 'en' ? 'Online' : 'В сети';
+    const offLabel = locale === 'en' ? 'Offline' : 'Не в сети';
     setProfiles((prev) => {
       const exists = prev.some((p) => p.id === hydrated.profile.id);
       if (!exists) return [...prev, hydrated.profile];
       return prev.map((p) => (p.id === hydrated.profile.id ? hydrated.profile : p));
     });
     setActiveProfileId(hydrated.profile.id);
-    // Preserve live voicePeers hydrated from RAM-only voice rooms across config refreshes
+    // Preserve live voicePeers & live online presence across config refreshes
     setGuilds((prevGuilds) => {
       const prevVoiceMap = new Map<string, string[]>();
       for (const pg of prevGuilds) {
@@ -532,6 +660,17 @@ export const App: React.FC = () => {
       }
       return hydrated.guilds.map((g) => ({
         ...g,
+        members: g.members.map((m) => {
+          if (m.id === 'me') return m;
+          const isOn = liveOnline.has(m.id);
+          return {
+            ...m,
+            status: isOn ? ('online' as const) : ('offline' as const),
+            devices: m.devices.map((d, idx) =>
+              idx === 0 ? { ...d, activeNow: isOn, lastSeen: isOn ? onLabel : offLabel } : d,
+            ),
+          };
+        }),
         channels: g.channels.map((ch) =>
           ch.kind === 'voice' && prevVoiceMap.has(ch.id)
             ? { ...ch, voicePeers: prevVoiceMap.get(ch.id) }
@@ -539,9 +678,41 @@ export const App: React.FC = () => {
         ),
       }));
     });
-    setContacts(hydrated.contacts);
-    setDmChats(hydrated.dmChats);
-    setGroups(hydrated.groups);
+    const contactsWithPresence = hydrated.contacts.map((c) => {
+      const isOn = Boolean((c.runeId && liveOnline.has(c.runeId)) || liveOnline.has(c.id));
+      return {
+        ...c,
+        status: isOn ? ('online' as const) : ('offline' as const),
+        devices: c.devices.map((d, idx) =>
+          idx === 0 ? { ...d, activeNow: isOn, lastSeen: isOn ? onLabel : offLabel } : d,
+        ),
+      };
+    });
+    setContacts(contactsWithPresence);
+    setDmChats(
+      hydrated.dmChats.map((chat) => {
+        const isOn = Boolean(
+          (chat.peerRuneId && liveOnline.has(chat.peerRuneId)) || liveOnline.has(chat.peerId),
+        );
+        return { ...chat, peerStatus: isOn ? ('online' as const) : ('offline' as const) };
+      }),
+    );
+    setGroups(
+      hydrated.groups.map((grp) => ({
+        ...grp,
+        members: grp.members.map((m) => {
+          if (m.id === 'me') return m;
+          const isOn = liveOnline.has(m.id);
+          return {
+            ...m,
+            status: isOn ? ('online' as const) : ('offline' as const),
+            devices: m.devices.map((d, idx) =>
+              idx === 0 ? { ...d, activeNow: isOn, lastSeen: isOn ? onLabel : offLabel } : d,
+            ),
+          };
+        }),
+      })),
+    );
 
     const prevById = new Map(nodesRef.current.map((n) => [n.id, n]));
     const mergedNodes = hydrated.nodes.map((n) => {
@@ -593,6 +764,51 @@ export const App: React.FC = () => {
       }
     }
 
+    // Ensure the official public community node (77.239.127.114:8445) appears in the node list
+    // unless the user explicitly removed it. Preserves any existing external primary node.
+    if (!communityNodeEnsuredRef.current) {
+      communityNodeEnsuredRef.current = true;
+      const hasCommunity = mergedNodes.some(
+        (n) =>
+          n.id === COMMUNITY_PUBLIC_NODE_ID ||
+          n.address.includes('77.239.127.114') ||
+          n.name.includes('77.239.127.114'),
+      );
+      let dismissed = false;
+      try {
+        dismissed = window.localStorage.getItem(DISMISSED_COMMUNITY_NODE_KEY) === '1';
+      } catch {
+        // Ignore storage errors.
+      }
+      if (!hasCommunity && !dismissed) {
+        const prevPrimaryExternalId = mergedNodes[0]?.id ?? null;
+        void (async () => {
+          try {
+            const ep = {
+              node_id: COMMUNITY_PUBLIC_NODE_ID,
+              relay_url: null,
+              api_url: COMMUNITY_PUBLIC_NODE_URL,
+              direct_addrs: [],
+            };
+            await daemonClient.sendCommand({ type: 'add_known_node', node: ep }, { silent: true });
+            if (prevPrimaryExternalId && prevPrimaryExternalId !== COMMUNITY_PUBLIC_NODE_ID) {
+              await daemonClient.sendCommand(
+                { type: 'set_primary_node', node_id: prevPrimaryExternalId },
+                { silent: true },
+              );
+            }
+            await daemonClient.sendCommand({ type: 'check_node_info', node: ep }, { silent: true });
+            await hydrateFromDaemon();
+          } catch {
+            // Non-fatal if offline.
+          }
+        })();
+      }
+    }
+
+    // Refresh real live peer presence right away (lock-free RAM-only query)
+    window.setTimeout(() => queryPresenceNow(), 50);
+
     setActiveGuildId((prev) => {
       if (prev && hydrated.guilds.some((g) => g.id === prev)) return prev;
       return hydrated.guilds[0]?.id ?? null;
@@ -615,7 +831,7 @@ export const App: React.FC = () => {
       if (prev && hydrated.groups.some((g) => g.id === prev)) return prev;
       return hydrated.groups[0]?.id ?? null;
     });
-  }, [locale]);
+  }, [locale, queryPresenceNow]);
 
   const refreshLocalProfiles = useCallback(async () => {
     if (!daemonClient.isConnected()) return;
@@ -1097,6 +1313,10 @@ export const App: React.FC = () => {
           }
         })
         .catch(() => {});
+
+      if (tickCounter === 1 || tickCounter % 2 === 0) {
+        queryPresenceNow();
+      }
     };
     syncTick();
     const timer = window.setInterval(
@@ -1104,7 +1324,7 @@ export const App: React.FC = () => {
       joinedVoiceChannelId || outgoingCall ? 1400 : 2500,
     );
     return () => window.clearInterval(timer);
-  }, [locked, mode, activeGuild, daemonStatus, joinedVoiceChannelId, outgoingCall, micMuted, deafened, applyGuildVoiceStates, toWireVoiceRoomId]);
+  }, [locked, mode, activeGuild, daemonStatus, joinedVoiceChannelId, outgoingCall, micMuted, deafened, applyGuildVoiceStates, toWireVoiceRoomId, queryPresenceNow]);
 
   // Strict Read Receipts: send `MarkRead` ONLY when the user actually has this DM chat open AND focused!
   useEffect(() => {
@@ -1470,6 +1690,10 @@ export const App: React.FC = () => {
           );
           break;
         }
+        case 'peer_presence': {
+          applyOnlinePeers(ev.online);
+          break;
+        }
         case 'guild_config_updated':
         case 'profile_updated': {
           void hydrateFromDaemon();
@@ -1685,7 +1909,7 @@ export const App: React.FC = () => {
                 peerId: ev.peer,
                 peerRuneId: ev.peer,
                 peerName: peer?.petname || peer?.displayName || `${ev.peer.slice(0, 8)}…`,
-                peerStatus: peer?.status ?? 'online',
+                peerStatus: peer?.status ?? 'offline',
                 chatType: level,
                 title: ev.title ?? undefined,
                 unreadCount: 0,
@@ -4094,6 +4318,13 @@ export const App: React.FC = () => {
 
   const handleAddNodeLink = async (link: string) => {
     if (!daemonClient.isConnected()) return;
+    if (link.includes('77.239.127.114') || link.includes(COMMUNITY_PUBLIC_NODE_ID)) {
+      try {
+        window.localStorage.removeItem(DISMISSED_COMMUNITY_NODE_KEY);
+      } catch {
+        // Ignore storage errors.
+      }
+    }
     const evs = await daemonClient.sendCommand({
       type: 'connect_node_url',
       address: link.trim(),
@@ -4150,6 +4381,17 @@ export const App: React.FC = () => {
   };
 
   const handleRemoveNode = async (nodeId: string) => {
+    const removedNode = nodesRef.current.find((n) => n.id === nodeId);
+    if (
+      nodeId === COMMUNITY_PUBLIC_NODE_ID ||
+      removedNode?.address.includes('77.239.127.114')
+    ) {
+      try {
+        window.localStorage.setItem(DISMISSED_COMMUNITY_NODE_KEY, '1');
+      } catch {
+        // Ignore storage errors.
+      }
+    }
     if (!daemonClient.isConnected()) {
       setNodes((prev) => prev.filter((n) => n.id !== nodeId));
       notify(locale === 'en' ? 'Node disconnected' : 'Нода отключена');
@@ -4304,6 +4546,8 @@ export const App: React.FC = () => {
         onOpenNodes={() => setShowNodesModal(true)}
         onLockApp={() => {
           stopScreenShare(false);
+          communityNodeEnsuredRef.current = false;
+          onlinePeersRef.current = new Set();
           if (daemonClient.isConnected()) {
             void daemonClient.sendCommand({ type: 'lock_profile' });
           }

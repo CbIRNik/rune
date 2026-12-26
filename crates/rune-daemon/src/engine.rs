@@ -133,6 +133,15 @@ enum MailboxWirePayload {
     },
 }
 
+/// Pre-signed lock-free snapshot for querying live RAM-only peer presence across nodes.
+pub struct PreparedPresenceQuery {
+    pub nodes: Vec<NodeEndpoint>,
+    pub node_client: NodeHttpClient,
+    pub headers: reqwest::header::HeaderMap,
+    pub body: Vec<u8>,
+    pub local_online: Vec<RuneId>,
+}
+
 /// Complete high-level `rune-daemon` runtime engine combining:
 /// - `ProfileManager` (local lock, SQLite, 4-tier privacy, Outbox, Duress/Wipe, Tombstones)
 /// - `MlsClient` + active `MlsGroup`s (OpenMLS RFC 9420 for Guilds & Group DMs)
@@ -197,6 +206,53 @@ impl DaemonEngine {
 
     pub fn node_client(&self) -> NodeHttpClient {
         self.node_client.clone()
+    }
+
+    /// Pre-signs a lock-free RAM-only presence query for `peers` across all external known nodes.
+    /// Avoids cloning private keys or holding `Mutex<DaemonEngine>` across network I/O.
+    pub fn prepare_presence_query(
+        &self,
+        peers: &[RuneId],
+    ) -> Result<PreparedPresenceQuery, DaemonError> {
+        let s = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?;
+        let mut nodes: Vec<NodeEndpoint> = s
+            .social_graph
+            .known_nodes
+            .iter()
+            .filter(|n| !is_loopback_node(n) && n.api_url.is_some())
+            .cloned()
+            .collect();
+        if nodes.is_empty() {
+            nodes = s
+                .social_graph
+                .known_nodes
+                .iter()
+                .filter(|n| n.api_url.is_some())
+                .cloned()
+                .collect();
+        }
+        let (headers, body) = NodeHttpClient::prepare_presence_query(&s.identity, peers)?;
+        let mut local_online = Vec::new();
+        for peer in peers {
+            if self
+                .voice_tracker
+                .latest_for_user(peer)
+                .is_some_and(|st| st.active)
+                && !local_online.contains(peer)
+            {
+                local_online.push(*peer);
+            }
+        }
+        Ok(PreparedPresenceQuery {
+            nodes,
+            node_client: self.node_client.clone(),
+            headers,
+            body,
+            local_online,
+        })
     }
 
     /// Re-syncs the P2P release seeder handle on the active `DaemonP2p` endpoint (if bound).
@@ -507,6 +563,47 @@ impl DaemonEngine {
     }
 
     pub async fn lock_profile(&mut self) {
+        // Best-effort immediate RAM-only offline signal so friends see us go offline at once.
+        let clear_ctx = self.profiles.active_session().and_then(|s| {
+            let my_id = s.identity.rune_id();
+            let mut nodes: Vec<NodeEndpoint> = s
+                .social_graph
+                .known_nodes
+                .iter()
+                .filter(|n| !is_loopback_node(n) && n.api_url.is_some())
+                .cloned()
+                .collect();
+            if nodes.is_empty() {
+                nodes = s
+                    .social_graph
+                    .known_nodes
+                    .iter()
+                    .filter(|n| n.api_url.is_some())
+                    .cloned()
+                    .collect();
+            }
+            if nodes.is_empty() {
+                return None;
+            }
+            NodeHttpClient::prepare_clear_presence(&s.identity, &my_id)
+                .ok()
+                .map(|(path, headers)| (nodes, self.node_client.clone(), path, headers))
+        });
+        if let Some((nodes, client, path, headers)) = clear_ctx {
+            let futs = nodes.into_iter().map(|node| {
+                let c = client.clone();
+                let p = path.clone();
+                let h = headers.clone();
+                async move {
+                    let _ = c.clear_presence_presigned(&node, &p, h).await;
+                }
+            });
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1200),
+                futures_util::future::join_all(futs),
+            )
+            .await;
+        }
         self.profiles.lock_profile();
         self.stop_session_subsystems().await;
         let _ = self.events_tx.send(DaemonEvent::ProfileLocked);

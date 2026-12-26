@@ -554,6 +554,10 @@ pub enum ClientCommand {
     PollEphemeralRelay {
         node: NodeEndpoint,
     },
+    /// Queries connected nodes' strictly RAM-only presence tables for which peers are currently online.
+    QueryPeerPresence {
+        peers: Vec<RuneId>,
+    },
     /// Encrypts and uploads a file blob to a storage node (or hosts it pure P2P when `p2p_only == true`).
     UploadFileBlob {
         #[serde(default)]
@@ -813,6 +817,10 @@ pub enum DaemonEvent {
         version: String,
         mode: String,
         detail: String,
+    },
+    /// Live RAM-only online subset of queried `RuneId` peers (zero disk / zero historical `last_seen`).
+    PeerPresence {
+        online: Vec<RuneId>,
     },
     Error {
         code: String,

@@ -661,6 +661,40 @@ async fn dispatch_command_inner(
             };
             Ok(vec![probe_node_event(&client, &node).await])
         }
+        ClientCommand::QueryPeerPresence { peers } => {
+            if peers.is_empty() {
+                return Ok(vec![DaemonEvent::PeerPresence { online: vec![] }]);
+            }
+            let prep = {
+                let eng = engine.lock().await;
+                eng.prepare_presence_query(&peers)?
+            };
+            let mut online = prep.local_online;
+            if !prep.nodes.is_empty() {
+                let futs = prep.nodes.into_iter().map(|node| {
+                    let c = prep.node_client.clone();
+                    let h = prep.headers.clone();
+                    let b = prep.body.clone();
+                    async move {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            c.query_presence_presigned(&node, h, b),
+                        )
+                        .await
+                    }
+                });
+                for res in futures_util::future::join_all(futs).await {
+                    if let Ok(Ok(ids)) = res {
+                        for id in ids {
+                            if !online.contains(&id) {
+                                online.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(vec![DaemonEvent::PeerPresence { online }])
+        }
         other => dispatch_locked_command(engine, other, include_broadcast).await,
     }
 }
@@ -1955,6 +1989,9 @@ async fn dispatch_locked_command(
                     command: "poll_ephemeral_relay".into(),
                 }])
             }
+        }
+        ClientCommand::QueryPeerPresence { .. } => {
+            Ok(vec![DaemonEvent::PeerPresence { online: vec![] }])
         }
         ClientCommand::UploadFileBlob {
             node,

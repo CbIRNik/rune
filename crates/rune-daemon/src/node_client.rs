@@ -252,6 +252,78 @@ impl NodeHttpClient {
             .map_err(|e| DaemonError::Network(e.to_string()))
     }
 
+    pub fn prepare_presence_query(
+        identity: &IdentityKeyPair,
+        peers: &[RuneId],
+    ) -> Result<(HeaderMap, Vec<u8>), DaemonError> {
+        let path = "/v1/presence/query";
+        let body = serde_json::to_vec(&serde_json::json!({ "rune_ids": peers }))
+            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let headers = Self::signed_headers(identity, "POST", path, &body, None)?;
+        Ok((headers, body))
+    }
+
+    pub async fn query_presence_presigned(
+        &self,
+        node: &NodeEndpoint,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<Vec<RuneId>, DaemonError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            online: Vec<RuneId>,
+        }
+        let base = Self::base_url(node)?;
+        let resp = self
+            .http
+            .post(format!("{base}/v1/presence/query"))
+            .timeout(std::time::Duration::from_secs(3))
+            .headers(headers)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        if matches!(
+            resp.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Ok(Vec::new());
+        }
+        let resp = Self::check_status(resp).await?;
+        let parsed: Resp = resp
+            .json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))?;
+        Ok(parsed.online)
+    }
+
+    pub fn prepare_clear_presence(
+        identity: &IdentityKeyPair,
+        recipient: &RuneId,
+    ) -> Result<(String, HeaderMap), DaemonError> {
+        let path = format!("/v1/relay/{}/presence", recipient.to_hex());
+        let headers = Self::signed_headers(identity, "DELETE", &path, &[], None)?;
+        Ok((path, headers))
+    }
+
+    pub async fn clear_presence_presigned(
+        &self,
+        node: &NodeEndpoint,
+        path: &str,
+        headers: HeaderMap,
+    ) -> Result<(), DaemonError> {
+        let base = Self::base_url(node)?;
+        let _ = self
+            .http
+            .delete(format!("{base}{path}"))
+            .timeout(std::time::Duration::from_millis(1200))
+            .headers(headers)
+            .send()
+            .await;
+        Ok(())
+    }
+
     pub async fn submit_guild_config(
         &self,
         node: &NodeEndpoint,

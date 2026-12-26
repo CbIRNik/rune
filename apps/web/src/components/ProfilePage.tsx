@@ -186,7 +186,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.7';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.8';
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
   const [nodeLinkInput, setNodeLinkInput] = useState('');
@@ -2161,32 +2161,60 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   )}
                 </div>
                 {onAddNodeLink && (
-                  <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
-                    <input
-                      className="field-input"
-                      style={{ height: 32, fontSize: 12, flex: 1 }}
-                      value={nodeLinkInput}
-                      onChange={(e) => setNodeLinkInput(e.target.value)}
-                      placeholder={
-                        locale === 'en'
-                          ? 'rune://node/... or http://ip:8445'
-                          : 'rune://node/... или http://ip:8445'
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      style={{ height: 32, padding: '0 12px', fontSize: 12 }}
-                      disabled={!nodeLinkInput.trim()}
-                      onClick={() => {
-                        const v = nodeLinkInput.trim();
-                        if (!v) return;
-                        void onAddNodeLink(v).then(() => setNodeLinkInput(''));
-                      }}
-                    >
-                      {t('add')}
-                    </button>
-                  </div>
+                  <>
+                    <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                      <input
+                        className="field-input"
+                        style={{ height: 32, fontSize: 12, flex: 1 }}
+                        value={nodeLinkInput}
+                        onChange={(e) => setNodeLinkInput(e.target.value)}
+                        placeholder={
+                          locale === 'en'
+                            ? 'rune://node/... or http://ip:8445'
+                            : 'rune://node/... или http://ip:8445'
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ height: 32, padding: '0 12px', fontSize: 12 }}
+                        disabled={!nodeLinkInput.trim()}
+                        onClick={() => {
+                          const v = nodeLinkInput.trim();
+                          if (!v) return;
+                          void onAddNodeLink(v).then(() => setNodeLinkInput(''));
+                        }}
+                      >
+                        {t('add')}
+                      </button>
+                    </div>
+                    {!nodes.some(
+                      (n) =>
+                        n.address.includes('77.239.127.114') || n.name.includes('77.239.127.114'),
+                    ) && (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{
+                          width: '100%',
+                          height: 30,
+                          marginBottom: 10,
+                          fontSize: 11.5,
+                          justifyContent: 'center',
+                          borderColor: 'var(--gold-border)',
+                          color: 'var(--gold-hover)',
+                        }}
+                        onClick={() => void onAddNodeLink('http://77.239.127.114:8445')}
+                      >
+                        <Globe size={12} />
+                        <span>
+                          {locale === 'en'
+                            ? 'Connect Public Rune Node (77.239.127.114:8445)'
+                            : 'Подключить публичную ноду Rune (77.239.127.114:8445)'}
+                        </span>
+                      </button>
+                    )}
+                  </>
                 )}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {nodes.map((node) => (

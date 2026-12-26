@@ -574,6 +574,7 @@ export type ClientCommand =
   | { type: 'check_node_info'; node: NodeEndpointWire }
   | { type: 'connect_node_url'; address: string }
   | { type: 'poll_ephemeral_relay'; node: NodeEndpointWire }
+  | { type: 'query_peer_presence'; peers: string[] }
   | {
       type: 'upload_file_blob';
       node: NodeEndpointWire | null;
@@ -768,6 +769,10 @@ export type DaemonEvent =
       version: string;
       mode: string;
       detail: string;
+    }
+  | {
+      type: 'peer_presence';
+      online: string[];
     }
   | { type: 'error'; code: string; message: string };
 

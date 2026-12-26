@@ -42,7 +42,8 @@ pub const DOMAIN_NODE_AUTH: &[u8] = b"rune:v1:node-auth:";
 const MLS_ENVELOPE_FRAMING_OVERHEAD: usize = 16 * 1024;
 /// Strictly RAM-only ephemeral relay limits (ZERO disk/SQLite writes for Shadow/Secret/SuperSecret!).
 const EPHEMERAL_RELAY_TTL_SECS: i64 = 60;
-const EPHEMERAL_RELAY_ONLINE_WINDOW_SECS: i64 = 20;
+const EPHEMERAL_RELAY_ONLINE_WINDOW_SECS: i64 = 30;
+const MAX_PRESENCE_QUERY_PEERS: usize = 256;
 const EPHEMERAL_RELAY_MAX_PACKET_BYTES: usize = 1024 * 1024; // 1 MiB
 const EPHEMERAL_RELAY_MAX_PER_USER: usize = 64;
 const EPHEMERAL_RELAY_MAX_USERS: usize = 4096;
@@ -1202,6 +1203,55 @@ impl NodeService {
             .map(|q| q.into_iter().collect())
             .unwrap_or_default();
         Ok(packets)
+    }
+
+    /// Immediately clears a user's RAM-only live presence timestamp on clean logout / app exit.
+    pub async fn clear_ephemeral_presence(
+        &self,
+        requester: &RuneId,
+        recipient: &RuneId,
+    ) -> Result<(), NodeError> {
+        self.ensure_not_tombstoned(requester).await?;
+        if requester != recipient {
+            return Err(NodeError::Forbidden(
+                "cannot clear another user's presence".into(),
+            ));
+        }
+        let mut state = self.ephemeral_relay.lock().await;
+        state.last_poll.remove(recipient);
+        Ok(())
+    }
+
+    /// Returns the strictly RAM-only subset of `peers` currently active on this node
+    /// (polled ephemeral relay within `EPHEMERAL_RELAY_ONLINE_WINDOW_SECS` OR active in a voice room).
+    /// Zero SQLite / disk writes and zero historical `last_seen` timestamps.
+    pub async fn query_online_presence(
+        &self,
+        requester: &RuneId,
+        peers: &[RuneId],
+        now: i64,
+    ) -> Result<Vec<RuneId>, NodeError> {
+        self.ensure_not_tombstoned(requester).await?;
+        let mut relay_state = self.ephemeral_relay.lock().await;
+        relay_state.prune(now);
+        let mut voice_state = self.live_voice.lock().await;
+        voice_state.prune(now);
+
+        let mut online = Vec::new();
+        for peer in peers.iter().take(MAX_PRESENCE_QUERY_PEERS) {
+            let relay_active = relay_state
+                .last_poll
+                .get(peer)
+                .is_some_and(|&ts| now.saturating_sub(ts) <= EPHEMERAL_RELAY_ONLINE_WINDOW_SECS);
+            let voice_active = voice_state
+                .rooms
+                .values()
+                .any(|room| room.get(peer).is_some_and(|(st, _)| st.active));
+            if (relay_active || voice_active) && !online.contains(peer) {
+                online.push(*peer);
+            }
+        }
+        Ok(online)
     }
 
     // -------------------------------------------------------------------------

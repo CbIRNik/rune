@@ -259,7 +259,7 @@ export function hydrateWorkspaceSnapshot(
         petname: f.petname ?? undefined,
         bio: parsedBio.text,
         avatarUrl: parsedBio.avatarUrl,
-        status: 'online',
+        status: 'offline',
         runeId: f.rune_id,
         pinned: f.pinned,
         blocked: blockedSet.has(f.rune_id),
@@ -268,8 +268,8 @@ export function hydrateWorkspaceSnapshot(
             id: `dev-${f.rune_id.slice(0, 12)}`,
             label: locale === 'en' ? 'Primary Rune' : 'Перворуна',
             runeId: deterministicGlyphForId(f.rune_id),
-            activeNow: true,
-            lastSeen: locale === 'en' ? 'Active' : 'Активно',
+            activeNow: false,
+            lastSeen: locale === 'en' ? 'Offline' : 'Не в сети',
           },
         ],
       };
@@ -289,7 +289,7 @@ export function hydrateWorkspaceSnapshot(
         peerRuneId: chat.peer,
         peerName: peer?.petname || peer?.displayName || `${chat.peer.slice(0, 8)}…`,
         peerAvatarUrl: peer?.avatarUrl,
-        peerStatus: peer?.status ?? 'online',
+        peerStatus: peer?.status ?? 'offline',
         chatType: lvl,
         title: chat.title ?? undefined,
         localAlias: chat.local_alias ?? undefined,
@@ -349,7 +349,7 @@ export function hydrateWorkspaceSnapshot(
         roleId,
         roleIds: customRid ? [String(customRid)] : sharedRoleIds,
         customPermissions: customRid !== undefined ? customRoleById.get(customRid) : undefined,
-        status: 'online' as const,
+        status: isMe ? ('online' as const) : ('offline' as const),
         devices: isMe
           ? [selfDevice]
           : [
@@ -357,8 +357,8 @@ export function hydrateWorkspaceSnapshot(
                 id: `dev-${m.rune_id.slice(0, 12)}`,
                 label: locale === 'en' ? 'Primary Rune' : 'Перворуна',
                 runeId: deterministicGlyphForId(m.rune_id),
-                activeNow: true,
-                lastSeen: locale === 'en' ? 'Active' : 'Активно',
+                activeNow: false,
+                lastSeen: locale === 'en' ? 'Offline' : 'Не в сети',
               },
             ],
       };
@@ -432,7 +432,7 @@ export function hydrateWorkspaceSnapshot(
           ? snap.display_name
           : card?.display_name || contact?.displayName || `${runeId.slice(0, 8)}…`,
         avatarUrl: parsedBio.avatarUrl ?? contact?.avatarUrl,
-        status: 'online' as const,
+        status: isMe ? ('online' as const) : ('offline' as const),
         permissions: isOwner ? GROUP_PERM.OWNER_ALL : perms,
         isOwner,
         devices: isMe
@@ -442,8 +442,8 @@ export function hydrateWorkspaceSnapshot(
                 id: `dev-${runeId.slice(0, 12)}`,
                 label: locale === 'en' ? 'Primary Rune' : 'Перворуна',
                 runeId: deterministicGlyphForId(runeId),
-                activeNow: true,
-                lastSeen: locale === 'en' ? 'Active' : 'Активно',
+                activeNow: false,
+                lastSeen: locale === 'en' ? 'Offline' : 'Не в сети',
               },
             ],
       };

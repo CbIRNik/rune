@@ -484,6 +484,77 @@ fn init_macos_menu() -> Menu {
     menu
 }
 
+/// Unlocks native ProMotion / 120Hz+ high-refresh-rate rendering inside macOS `WKWebView`
+/// by disabling WebKit's `PreferPageRenderingUpdatesNear60FPS` throttle when supported.
+/// Every Objective-C selector is strictly checked with `respondsToSelector:` so future macOS
+/// versions where WebKit already unlocks ProMotion natively treat this as a safe no-op.
+#[cfg(target_os = "macos")]
+fn unlock_macos_high_refresh_rate(webview: &wry::WebView) {
+    use objc2::{
+        msg_send,
+        rc::Retained,
+        runtime::{AnyObject, Bool},
+        sel,
+    };
+    use objc2_foundation::{NSArray, NSString};
+    use wry::WebViewExtMacOS;
+
+    unsafe {
+        let wk = webview.webview();
+        let config: Retained<AnyObject> = msg_send![&*wk, configuration];
+        let prefs: Retained<AnyObject> = msg_send![&*config, preferences];
+
+        let pairs = [
+            (sel!(_features), sel!(_setEnabled:forFeature:)),
+            (
+                sel!(_experimentalFeatures),
+                sel!(_setEnabled:forExperimentalFeature:),
+            ),
+        ];
+
+        for (list_sel, set_sel) in pairs {
+            let can_list: Bool = msg_send![&*prefs, respondsToSelector: list_sel];
+            let can_set: Bool = msg_send![&*prefs, respondsToSelector: set_sel];
+            if !can_list.as_bool() || !can_set.as_bool() {
+                continue;
+            }
+            let features: Option<Retained<NSArray<AnyObject>>> =
+                msg_send![&*prefs, performSelector: list_sel];
+            let Some(features) = features else {
+                continue;
+            };
+            let count = features.count();
+            for idx in 0..count {
+                let feat = features.objectAtIndex(idx);
+                let has_key: Bool = msg_send![&*feat, respondsToSelector: sel!(key)];
+                if !has_key.as_bool() {
+                    continue;
+                }
+                let key_obj: Option<Retained<NSString>> = msg_send![&*feat, key];
+                let Some(key_str) = key_obj.map(|s| s.to_string()) else {
+                    continue;
+                };
+                if key_str.contains("PreferPageRenderingUpdatesNear60FPS") {
+                    if set_sel == sel!(_setEnabled:forFeature:) {
+                        let _: () = msg_send![&*prefs, _setEnabled: Bool::NO, forFeature: &*feat];
+                    } else {
+                        let _: () = msg_send![
+                            &*prefs,
+                            _setEnabled: Bool::NO,
+                            forExperimentalFeature: &*feat
+                        ];
+                    }
+                    tracing::info!(
+                        feature = %key_str,
+                        "unlocked ProMotion / high-refresh-rate rendering on macOS WKWebView"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn run_headless_daemon(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let cli = DaemonArgs::parse_from(args);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -629,6 +700,9 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let webview = webview_builder.build(&window)?;
+
+    #[cfg(target_os = "macos")]
+    unlock_macos_high_refresh_rate(&webview);
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let webview = {

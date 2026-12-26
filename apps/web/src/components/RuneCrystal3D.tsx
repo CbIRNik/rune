@@ -610,7 +610,7 @@ uniform sampler2D uScene;
 void main() {
   vec3 c = texture(uScene, vUv).rgb;
   float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  float knee = smoothstep(1.05, 2.25, luma);
+  float knee = smoothstep(1.12, 2.35, luma);
   fragColor = vec4(c * knee, 1.0);
 }`;
 
@@ -637,15 +637,24 @@ in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uScene;
 uniform sampler2D uBloom;
+uniform vec2 uTexel;
 vec3 acesFilm(vec3 x) {
   float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 void main() {
-  vec3 col = texture(uScene, vUv).rgb + texture(uBloom, vUv).rgb * 0.46;
+  vec3 center = texture(uScene, vUv).rgb;
+  vec3 n = texture(uScene, vUv + vec2(0.0, uTexel.y)).rgb;
+  vec3 s = texture(uScene, vUv - vec2(0.0, uTexel.y)).rgb;
+  vec3 e = texture(uScene, vUv + vec2(uTexel.x, 0.0)).rgb;
+  vec3 w = texture(uScene, vUv - vec2(uTexel.x, 0.0)).rgb;
+  // Subtle contrast-adaptive unsharp mask for razor-sharp crystal facets & engraved rune lines
+  vec3 blur4 = 0.25 * (n + s + e + w);
+  vec3 sharp = max(vec3(0.0), center + (center - blur4) * 0.28);
+  vec3 col = sharp + texture(uBloom, vUv).rgb * 0.34;
   vec2 q = vUv * 2.0 - 1.0;
-  col *= 1.0 - 0.18 * dot(q, q);
-  col = acesFilm(col * 1.04);
+  col *= 1.0 - 0.16 * dot(q, q);
+  col = acesFilm(col * 1.05);
   col = pow(col, vec3(1.0 / 2.2));
   fragColor = vec4(col, 1.0);
 }`;
@@ -677,6 +686,9 @@ interface FboTarget {
   fbo: WebGLFramebuffer;
   tex: WebGLTexture;
   rb: WebGLRenderbuffer | null;
+  msaaFbo: WebGLFramebuffer | null;
+  msaaColorRb: WebGLRenderbuffer | null;
+  msaaDepthRb: WebGLRenderbuffer | null;
   w: number;
   h: number;
 }
@@ -958,6 +970,8 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     const uBlurDir = gl.getUniformLocation(pBlur, 'uDir');
     const uCompScene = gl.getUniformLocation(pComp, 'uScene');
     const uCompBloom = gl.getUniformLocation(pComp, 'uBloom');
+    const uCompTexel = gl.getUniformLocation(pComp, 'uTexel');
+    const msaaSamples = Math.min(4, Number(gl.getParameter(gl.MAX_SAMPLES)) || 0);
 
     let innerFbo: FboTarget | null = null;
     let sceneFbo: FboTarget | null = null;
@@ -969,9 +983,22 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       gl.deleteFramebuffer(t.fbo);
       gl.deleteTexture(t.tex);
       if (t.rb) gl.deleteRenderbuffer(t.rb);
+      if (t.msaaFbo) gl.deleteFramebuffer(t.msaaFbo);
+      if (t.msaaColorRb) gl.deleteRenderbuffer(t.msaaColorRb);
+      if (t.msaaDepthRb) gl.deleteRenderbuffer(t.msaaDepthRb);
     };
 
-    const makeFbo = (w: number, h: number, withDepth: boolean): FboTarget => {
+    const resolveFbo = (t: FboTarget) => {
+      if (!t.msaaFbo) return;
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, t.msaaFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, t.fbo);
+      gl.blitFramebuffer(0, 0, t.w, t.h, 0, 0, t.w, t.h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    };
+
+    const makeFbo = (w: number, h: number, withDepth: boolean, withMsaa: boolean): FboTarget => {
+      const internalFmt = useFloat ? gl.RGBA16F : gl.RGBA8;
       const fbo = gl.createFramebuffer()!;
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       const tex = gl.createTexture()!;
@@ -979,7 +1006,7 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       gl.texImage2D(
         gl.TEXTURE_2D,
         0,
-        useFloat ? gl.RGBA16F : gl.RGBA8,
+        internalFmt,
         w,
         h,
         0,
@@ -992,20 +1019,65 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+      let msaaFbo: WebGLFramebuffer | null = null;
+      let msaaColorRb: WebGLRenderbuffer | null = null;
+      let msaaDepthRb: WebGLRenderbuffer | null = null;
+      if (withMsaa && msaaSamples >= 2) {
+        msaaFbo = gl.createFramebuffer()!;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, msaaFbo);
+        msaaColorRb = gl.createRenderbuffer()!;
+        gl.bindRenderbuffer(gl.RENDERBUFFER, msaaColorRb);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaaSamples, internalFmt, w, h);
+        gl.framebufferRenderbuffer(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.RENDERBUFFER,
+          msaaColorRb,
+        );
+        if (withDepth) {
+          msaaDepthRb = gl.createRenderbuffer()!;
+          gl.bindRenderbuffer(gl.RENDERBUFFER, msaaDepthRb);
+          gl.renderbufferStorageMultisample(
+            gl.RENDERBUFFER,
+            msaaSamples,
+            gl.DEPTH_COMPONENT24,
+            w,
+            h,
+          );
+          gl.framebufferRenderbuffer(
+            gl.FRAMEBUFFER,
+            gl.DEPTH_ATTACHMENT,
+            gl.RENDERBUFFER,
+            msaaDepthRb,
+          );
+        }
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+          gl.deleteFramebuffer(msaaFbo);
+          gl.deleteRenderbuffer(msaaColorRb);
+          if (msaaDepthRb) gl.deleteRenderbuffer(msaaDepthRb);
+          msaaFbo = null;
+          msaaColorRb = null;
+          msaaDepthRb = null;
+        }
+      }
+
       let rb: WebGLRenderbuffer | null = null;
-      if (withDepth) {
+      if (withDepth && !msaaFbo) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
         rb = gl.createRenderbuffer()!;
         gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
         gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
         gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return { fbo, tex, rb, w, h };
+      return { fbo, tex, rb, msaaFbo, msaaColorRb, msaaDepthRb, w, h };
     };
 
     const resize = () => {
       const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.35);
+      // Full native Retina DPR (up to 2.0x) + 4x WebGL2 MSAA for crystal-clear facets & runes
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
       const w = Math.max(2, Math.floor((rect.width || 300) * dpr));
       const h = Math.max(2, Math.floor((rect.height || 300) * dpr));
       if (canvas.width === w && canvas.height === h && sceneFbo) return;
@@ -1015,10 +1087,10 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       deleteFbo(sceneFbo);
       deleteFbo(bloomA);
       deleteFbo(bloomB);
-      innerFbo = makeFbo(w, h, true);
-      sceneFbo = makeFbo(w, h, true);
-      bloomA = makeFbo(Math.max(2, w >> 1), Math.max(2, h >> 1), false);
-      bloomB = makeFbo(Math.max(2, w >> 1), Math.max(2, h >> 1), false);
+      innerFbo = makeFbo(w, h, true, true);
+      sceneFbo = makeFbo(w, h, true, true);
+      bloomA = makeFbo(Math.max(2, w >> 1), Math.max(2, h >> 1), false, false);
+      bloomB = makeFbo(Math.max(2, w >> 1), Math.max(2, h >> 1), false, false);
     };
 
     resize();
@@ -1173,11 +1245,16 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     const frame = (ms: number) => {
       if (disposed) return;
       rafId = window.requestAnimationFrame(frame);
-      if (!isVisible || !innerFbo || !sceneFbo || !bloomA || !bloomB) return;
+      if (document.hidden || !isVisible || !innerFbo || !sceneFbo || !bloomA || !bloomB) {
+        lastMs = ms;
+        return;
+      }
 
       const t = ms * 0.001;
-      const dt = lastMs ? Math.min((ms - lastMs) * 0.001, 0.05) : 0.016;
+      const dt = lastMs ? Math.min((ms - lastMs) * 0.001, 0.05) : 1 / 60;
       lastMs = ms;
+      // Frame-rate independent step so 60Hz, 120Hz ProMotion, and 144Hz+ spin at identical speed
+      const step60 = dt * 60;
 
       const ov = overridesRef.current;
       const autoSpin = ov?.autoSpin ?? true;
@@ -1191,10 +1268,11 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       const fireScale = ov?.fireScale ?? vis.fireScale;
 
       if (!dragging) {
-        yaw += velYaw + (autoSpin ? 0.0044 : 0);
-        pitch = Math.max(-1.35, Math.min(1.35, pitch + velPitch));
-        velYaw *= 0.92;
-        velPitch *= 0.92;
+        yaw += velYaw * step60 + (autoSpin ? 0.0044 * step60 : 0);
+        pitch = Math.max(-1.35, Math.min(1.35, pitch + velPitch * step60));
+        const damp = Math.pow(0.92, step60);
+        velYaw *= damp;
+        velPitch *= damp;
       }
 
       ringPhase += dt * ringSpeedMul;
@@ -1206,8 +1284,8 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       const gemModel = mat4Mul(mat4RotX(pitch), mat4RotY(yaw));
       const localCam = mat3TransposeMulVec(gemModel, 0, -bobY, dist);
 
-      // PASS 1: 5 Morphing Astrolabe Rings + Central 3D Bindrune -> innerFbo
-      gl.bindFramebuffer(gl.FRAMEBUFFER, innerFbo.fbo);
+      // PASS 1: 5 Morphing Astrolabe Rings + Central 3D Bindrune -> innerFbo (4x MSAA)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, innerFbo.msaaFbo ?? innerFbo.fbo);
       gl.viewport(0, 0, innerFbo.w, innerFbo.h);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -1243,9 +1321,10 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       const coreShift = ringPhase * 0.14 * colorShift;
       drawEngraveMesh(gpuSigil, coreModel, view, proj, pal.coreGlow, whitePure, 1.65 * ringGlow, dist, density, 0.25, t, 0, null, ringPhase, morphScale, coreShift);
       drawEngraveMesh(gpuHeart, coreModel, view, proj, pal.ringColors[1], pal.coreGlow, 1.35 * ringGlow, dist, density, 0.25, t, 1, null, ringPhase, morphScale, coreShift);
+      resolveFbo(innerFbo);
 
-      // PASS 2: Cosmic Aura + Stardust Motes + Exact TIR Raytraced Crystal & Floating Rays
-      gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo.fbo);
+      // PASS 2: Cosmic Aura + Stardust Motes + Exact TIR Raytraced Crystal & Floating Rays (4x MSAA)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo.msaaFbo ?? sceneFbo.fbo);
       gl.viewport(0, 0, sceneFbo.w, sceneFbo.h);
       gl.clearColor(0, 0, 0, 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -1349,6 +1428,7 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       gl.disable(gl.CULL_FACE);
       gl.disable(gl.BLEND);
       gl.disable(gl.DEPTH_TEST);
+      resolveFbo(sceneFbo);
 
       // PASS 3: Selective HDR Threshold + 2x Separable Gaussian Bloom
       gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
@@ -1365,7 +1445,7 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       gl.useProgram(pBlur);
       gl.uniform1i(uBlurTex, 0);
       for (let pass = 0; pass < 2; pass += 1) {
-        const spread = pass === 0 ? 1.35 : 2.55;
+        const spread = pass === 0 ? 1.05 : 1.95;
         gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
         gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
         gl.uniform2f(uBlurDir, spread / bloomA.w, 0);
@@ -1377,7 +1457,7 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       }
 
-      // PASS 4: ACES Filmic Composite to Canvas
+      // PASS 4: Crisp ACES Filmic Composite to Canvas
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.useProgram(pComp);
@@ -1387,6 +1467,7 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
       gl.uniform1i(uCompBloom, 1);
+      gl.uniform2f(uCompTexel, 1.0 / sceneFbo.w, 1.0 / sceneFbo.h);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
 
