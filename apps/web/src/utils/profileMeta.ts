@@ -4,28 +4,35 @@
  * binary schemas), plus configurable notification settings and subtle WebAudio chimes.
  */
 
+import {
+  AudioQualityPreset,
+  DEFAULT_SCREEN_STREAM_CONFIG,
+  ScreenStreamConfig,
+} from '../types/rune';
+
 const AVATAR_SENTINEL = '\u2063RUNE_AV\u2063';
 const GUILD_META_SENTINEL = '\u2063RUNE_GM\u2063';
-const NOTIF_STORAGE_KEY = 'rune.notifications.v1';
-const PRIVACY_MODES_STORAGE_KEY = 'rune.privacy_modes_enabled.v1';
 
-export function loadPrivacyModesEnabled(): boolean {
-  if (typeof window === 'undefined') return true;
-  try {
-    const raw = window.localStorage.getItem(PRIVACY_MODES_STORAGE_KEY);
-    if (raw === null) return true;
-    return raw !== 'false';
-  } catch {
-    return true;
-  }
-}
+const LEGACY_UNSCOPED_STORAGE_KEYS = [
+  'rune.notifications.v1',
+  'rune.privacy_modes_enabled.v1',
+  'rune.stream.config.v1',
+  'rune.dismissed_community_node.v1',
+];
 
-export function savePrivacyModesEnabled(enabled: boolean): void {
+/**
+ * Purges legacy global plaintext `localStorage` keys that previously leaked settings
+ * across accounts on the same device. All per-account preferences now live DEK-encrypted
+ * inside `rune-daemon` SQLite (`profile_client_prefs`), strictly isolated per `profile_id`.
+ */
+export function purgeLegacyUnscopedLocalStorage(): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(PRIVACY_MODES_STORAGE_KEY, enabled ? 'true' : 'false');
+    for (const key of LEGACY_UNSCOPED_STORAGE_KEYS) {
+      window.localStorage.removeItem(key);
+    }
   } catch {
-    // Ignore storage quota issues.
+    // Ignore storage access restrictions.
   }
 }
 
@@ -126,28 +133,74 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   mutedScopes: [],
 };
 
-export function loadNotificationSettings(): NotificationSettings {
-  if (typeof window === 'undefined') return DEFAULT_NOTIFICATION_SETTINGS;
-  try {
-    const raw = window.localStorage.getItem(NOTIF_STORAGE_KEY);
-    if (!raw) return DEFAULT_NOTIFICATION_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<NotificationSettings>;
-    return {
-      ...DEFAULT_NOTIFICATION_SETTINGS,
-      ...parsed,
-      mutedScopes: Array.isArray(parsed.mutedScopes) ? parsed.mutedScopes : [],
-    };
-  } catch {
-    return DEFAULT_NOTIFICATION_SETTINGS;
-  }
+export interface EncryptedClientPrefs {
+  privacyModesEnabled: boolean;
+  antiSpyBlurDefault: boolean;
+  notificationSettings: NotificationSettings;
+  streamConfig: ScreenStreamConfig;
+  audioPreset: AudioQualityPreset;
+  showMembers: boolean;
+  dismissedCommunityNode: boolean;
 }
 
-export function saveNotificationSettings(next: NotificationSettings): void {
-  if (typeof window === 'undefined') return;
+export const DEFAULT_CLIENT_PREFS: EncryptedClientPrefs = {
+  privacyModesEnabled: true,
+  antiSpyBlurDefault: true,
+  notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
+  streamConfig: DEFAULT_SCREEN_STREAM_CONFIG,
+  audioPreset: 'High',
+  showMembers: true,
+  dismissedCommunityNode: false,
+};
+
+export function parseEncryptedClientPrefs(
+  raw: string | null | undefined,
+): EncryptedClientPrefs {
+  if (!raw) {
+    return {
+      ...DEFAULT_CLIENT_PREFS,
+      notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, mutedScopes: [] },
+      streamConfig: { ...DEFAULT_SCREEN_STREAM_CONFIG },
+    };
+  }
   try {
-    window.localStorage.setItem(NOTIF_STORAGE_KEY, JSON.stringify(next));
+    const parsed = JSON.parse(raw) as Partial<EncryptedClientPrefs>;
+    const notif = parsed.notificationSettings;
+    const stream = parsed.streamConfig;
+    const audioPreset: AudioQualityPreset =
+      parsed.audioPreset === 'LowSurvival' ||
+      parsed.audioPreset === 'Standard' ||
+      parsed.audioPreset === 'High' ||
+      parsed.audioPreset === 'UltraMusic'
+        ? parsed.audioPreset
+        : 'High';
+    return {
+      privacyModesEnabled:
+        typeof parsed.privacyModesEnabled === 'boolean' ? parsed.privacyModesEnabled : true,
+      antiSpyBlurDefault:
+        typeof parsed.antiSpyBlurDefault === 'boolean' ? parsed.antiSpyBlurDefault : true,
+      notificationSettings: {
+        ...DEFAULT_NOTIFICATION_SETTINGS,
+        ...(notif && typeof notif === 'object' ? notif : {}),
+        mutedScopes: Array.isArray(notif?.mutedScopes)
+          ? notif.mutedScopes.filter((s): s is string => typeof s === 'string')
+          : [],
+      },
+      streamConfig: {
+        ...DEFAULT_SCREEN_STREAM_CONFIG,
+        ...(stream && typeof stream === 'object' ? stream : {}),
+      },
+      audioPreset,
+      showMembers: typeof parsed.showMembers === 'boolean' ? parsed.showMembers : true,
+      dismissedCommunityNode:
+        typeof parsed.dismissedCommunityNode === 'boolean' ? parsed.dismissedCommunityNode : false,
+    };
   } catch {
-    // Ignore storage quota issues.
+    return {
+      ...DEFAULT_CLIENT_PREFS,
+      notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, mutedScopes: [] },
+      streamConfig: { ...DEFAULT_SCREEN_STREAM_CONFIG },
+    };
   }
 }
 

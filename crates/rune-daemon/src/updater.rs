@@ -71,7 +71,6 @@ pub struct DownloadUpdateOutcome {
 pub struct DaemonUpdater {
     cache: ReleaseCache,
     settings: UpdateSettings,
-    settings_path: PathBuf,
     trusted_keys: Vec<TrustedReleaseKey>,
     current_version: String,
     manifest_http: Client,
@@ -83,11 +82,12 @@ pub struct DaemonUpdater {
 
 impl DaemonUpdater {
     pub fn open_for_db(db_path: &Path) -> Self {
-        let settings_path = db_path
-            .parent()
-            .map(|p| p.join("update-settings.json"))
-            .unwrap_or_else(|| PathBuf::from("update-settings.json"));
-        let settings = load_settings(&settings_path).unwrap_or_default();
+        // Remove any legacy shared plaintext `update-settings.json` so settings never leak
+        // across accounts on the same device; per-profile settings live DEK-encrypted in SQLite.
+        if let Some(legacy_path) = db_path.parent().map(|p| p.join("update-settings.json")) {
+            let _ = fs::remove_file(legacy_path);
+        }
+        let settings = UpdateSettings::default();
         let cache_dir = default_update_cache_dir();
         let cache = ReleaseCache::open(cache_dir.clone()).unwrap_or_else(|_| {
             let fallback = db_path
@@ -109,7 +109,6 @@ impl DaemonUpdater {
         Self {
             cache,
             settings,
-            settings_path,
             trusted_keys: builtin_trusted_keys(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             manifest_http,
@@ -118,6 +117,15 @@ impl DaemonUpdater {
             staged_artifact_path: None,
             apply_shutdown_tx: None,
         }
+    }
+
+    pub fn set_settings(&mut self, settings: UpdateSettings) {
+        self.settings = settings;
+    }
+
+    pub fn reset_to_default_settings(&mut self) {
+        self.settings = UpdateSettings::default();
+        self.latest_manifest = None;
     }
 
     pub fn set_cache_dir(&mut self, dir: PathBuf) -> Result<(), DaemonError> {
@@ -229,7 +237,6 @@ impl DaemonUpdater {
             seed_updates_p2p,
             custom_manifest_url: clean_url,
         };
-        let _ = save_settings(&self.settings_path, &self.settings);
         Ok(self.settings_event())
     }
 
@@ -911,19 +918,6 @@ pub async fn execute_download_update(
         latest_manifest: Some((manifest, delivered_channel, key_id)),
         staged_artifact_path: Some(staged),
     })
-}
-
-fn load_settings(path: &Path) -> Option<UpdateSettings> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn save_settings(path: &Path, settings: &UpdateSettings) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_vec_pretty(settings)?;
-    fs::write(path, json)
 }
 
 pub fn mode_to_wire(mode: UpdateSourceMode) -> &'static str {

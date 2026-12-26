@@ -1792,7 +1792,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 <span className={`inline-status-dot ${dmChat.peerStatus}`} />
                 <span>{statusLabel[dmChat.peerStatus]}</span>
               </span>
-              {showCustomDmTopic && (
+              {showCustomDmTopic ? (
                 <>
                   <span className="chat-topbar-sep" />
                   <button
@@ -1805,6 +1805,24 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                     <Edit3 size={11.5} />
                   </button>
                 </>
+              ) : (
+                onRenameActiveDmChat &&
+                privacyModesEnabled && (
+                  <>
+                    <span className="chat-topbar-sep" />
+                    <button
+                      type="button"
+                      className="topbar-topic-btn"
+                      onClick={onRenameActiveDmChat}
+                      title={locale === 'en' ? 'Rename chat' : 'Переименовать чат'}
+                    >
+                      <span className="chat-topbar-topic">
+                        {dmChat.title || (locale === 'en' ? 'Main' : 'Основной')}
+                      </span>
+                      <Edit3 size={11.5} />
+                    </button>
+                  </>
+                )
               )}
             </>
           ) : null}
@@ -1926,9 +1944,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 type="button"
                 className="icon-btn"
                 onClick={() => setShowBurnMenu((v) => !v)}
-                disabled={messages.length === 0}
                 title={t('burnSessionTitle')}
-                style={{ color: messages.length > 0 ? 'var(--priv-super)' : undefined }}
+                style={{ color: 'var(--priv-super)' }}
               >
                 <Flame size={15} />
               </button>

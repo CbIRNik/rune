@@ -344,6 +344,22 @@ impl DaemonStorage {
                 PRIMARY KEY (profile_id, scope_key)
             );
             "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS profile_client_prefs (
+                profile_id  BLOB PRIMARY KEY REFERENCES profiles(profile_id) ON DELETE CASCADE,
+                nonce       BLOB NOT NULL,
+                ciphertext  BLOB NOT NULL,
+                updated_at  INTEGER NOT NULL
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS profile_update_settings (
+                profile_id  BLOB PRIMARY KEY REFERENCES profiles(profile_id) ON DELETE CASCADE,
+                nonce       BLOB NOT NULL,
+                ciphertext  BLOB NOT NULL,
+                updated_at  INTEGER NOT NULL
+            );
+            "#,
         ];
 
         for sql in stmts {
@@ -497,6 +513,90 @@ impl DaemonStorage {
     ) -> Result<Option<([u8; 24], Vec<u8>)>, DaemonError> {
         let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
             "SELECT nonce, ciphertext FROM social_graph WHERE profile_id = ?1",
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((n, ct)) => Ok(Some((bytes_to_nonce24(&n)?, ct))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn save_encrypted_client_prefs(
+        &self,
+        profile_id: Uuid,
+        nonce: &[u8; 24],
+        ciphertext: &[u8],
+        updated_at: i64,
+    ) -> Result<(), DaemonError> {
+        sqlx::query(
+            r#"
+            INSERT INTO profile_client_prefs (profile_id, nonce, ciphertext, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(profile_id) DO UPDATE SET
+                nonce = excluded.nonce,
+                ciphertext = excluded.ciphertext,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(nonce.as_slice())
+        .bind(ciphertext)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_encrypted_client_prefs(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<Option<([u8; 24], Vec<u8>)>, DaemonError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT nonce, ciphertext FROM profile_client_prefs WHERE profile_id = ?1",
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((n, ct)) => Ok(Some((bytes_to_nonce24(&n)?, ct))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn save_encrypted_update_settings(
+        &self,
+        profile_id: Uuid,
+        nonce: &[u8; 24],
+        ciphertext: &[u8],
+        updated_at: i64,
+    ) -> Result<(), DaemonError> {
+        sqlx::query(
+            r#"
+            INSERT INTO profile_update_settings (profile_id, nonce, ciphertext, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(profile_id) DO UPDATE SET
+                nonce = excluded.nonce,
+                ciphertext = excluded.ciphertext,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(nonce.as_slice())
+        .bind(ciphertext)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_encrypted_update_settings(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<Option<([u8; 24], Vec<u8>)>, DaemonError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT nonce, ciphertext FROM profile_update_settings WHERE profile_id = ?1",
         )
         .bind(profile_id.as_bytes().as_slice())
         .fetch_optional(&self.pool)
@@ -1456,6 +1556,14 @@ impl DaemonStorage {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM user_profiles WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM profile_client_prefs WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM profile_update_settings WHERE profile_id = ?1")
                 .bind(pid)
                 .execute(&mut *tx)
                 .await?;

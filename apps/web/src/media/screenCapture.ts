@@ -7,8 +7,6 @@ import {
   StreamResolution,
 } from '../types/rune';
 
-const STREAM_CFG_STORAGE_KEY = 'rune.stream.config.v1';
-
 interface ExtendedDisplayVideoConstraints extends MediaTrackConstraints {
   displaySurface?: 'monitor' | 'window' | 'browser';
   cursor?: 'always' | 'motion' | 'never';
@@ -21,26 +19,8 @@ interface PreviewController {
 
 const previewControllers = new WeakMap<MediaStream, PreviewController>();
 
-export function loadScreenStreamConfig(): ScreenStreamConfig {
-  try {
-    const raw = window.localStorage.getItem(STREAM_CFG_STORAGE_KEY);
-    if (!raw) return DEFAULT_SCREEN_STREAM_CONFIG;
-    const parsed = JSON.parse(raw) as Partial<ScreenStreamConfig>;
-    return {
-      ...DEFAULT_SCREEN_STREAM_CONFIG,
-      ...parsed,
-    };
-  } catch {
-    return DEFAULT_SCREEN_STREAM_CONFIG;
-  }
-}
-
-export function saveScreenStreamConfig(cfg: ScreenStreamConfig): void {
-  try {
-    window.localStorage.setItem(STREAM_CFG_STORAGE_KEY, JSON.stringify(cfg));
-  } catch {
-    // Ignore storage quota errors.
-  }
+export function defaultScreenStreamConfig(): ScreenStreamConfig {
+  return { ...DEFAULT_SCREEN_STREAM_CONFIG };
 }
 
 function resolveTargetDims(res: StreamResolution): { width: number; height: number } | null {

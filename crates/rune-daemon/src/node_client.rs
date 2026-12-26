@@ -255,6 +255,7 @@ impl NodeHttpClient {
         ticket: Option<&NodeAccessTicket>,
     ) -> Result<(), DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/relay/{}", recipient.to_hex());
         let body = serde_json::to_vec(&serde_json::json!({
             "payload": payload,
@@ -269,7 +270,8 @@ impl NodeHttpClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let _ = Self::check_status(resp).await?;
         Ok(())
     }
@@ -729,6 +731,7 @@ impl NodeHttpClient {
         ticket: Option<&NodeAccessTicket>,
     ) -> Result<Vec<u8>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/key-packages/{}/claim", target.to_hex());
         let headers = Self::signed_headers(identity, "POST", &path, &[], ticket)?;
         let resp = self
@@ -737,7 +740,8 @@ impl NodeHttpClient {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         let dto: ClaimKeyPackageDto = resp
             .json()
@@ -827,6 +831,7 @@ impl NodeHttpClient {
         ticket: Option<&NodeAccessTicket>,
     ) -> Result<u64, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/mailboxes/{}", recipient.to_hex());
         let body = serde_json::to_vec(&serde_json::json!({
             "msg_id": msg_id,
@@ -841,7 +846,8 @@ impl NodeHttpClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         let val: serde_json::Value = resp
             .json()

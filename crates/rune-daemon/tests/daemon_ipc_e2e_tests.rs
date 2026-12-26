@@ -2745,3 +2745,549 @@ async fn live_ram_only_peer_presence_and_instant_offline_on_lock() {
     bob_ipc.handle.abort();
     node_task.abort();
 }
+
+#[tokio::test]
+async fn v0110_ephemeral_snapshot_rename_and_multinode_group_keypackage_fallback() {
+    use rune_proto::SidebarItemRef;
+
+    let node_a_dir = TempDir::new().unwrap();
+    let node_b_dir = TempDir::new().unwrap();
+    let (node_a, node_a_task) = spawn_node(&node_a_dir).await;
+    let (node_b, node_b_task) = spawn_node(&node_b_dir).await;
+
+    let tmp = TempDir::new().unwrap();
+    let alice_ipc = spawn_ipc_daemon(&tmp, "alice-v0110").await;
+    let bob_ipc = spawn_ipc_daemon(&tmp, "bob-v0110").await;
+
+    let mut alice_ws =
+        connect_ws(alice_ipc.addr, &alice_ipc.token, Some("http://localhost:5173")).await;
+    let mut bob_ws =
+        connect_ws(bob_ipc.addr, &bob_ipc.token, Some("http://127.0.0.1:5173")).await;
+
+    for (ws, name) in [(&mut alice_ws, "alice-v0110"), (&mut bob_ws, "bob-v0110")] {
+        send_cmd(
+            ws,
+            &ClientCommand::Handshake {
+                client_name: name.into(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| {
+            matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+        })
+        .await;
+    }
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Alice".into(),
+            local_password: "pw-a".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let alice_profile_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { profile_id, .. } => Some(profile_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Bob".into(),
+            local_password: "pw-b".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let bob_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+
+    // Fetch Bob's contact rune link & add Bob as Alice's friend
+    send_cmd(&mut bob_ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let bob_link = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s.contact_rune_link),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(&mut alice_ws, &ClientCommand::ImportRuneLink { link: bob_link }).await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    // 1. Alice connects node_a (where Bob has 0 KeyPackages) -> CreateGroup fails with clear message naming Bob!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::AddKnownNode {
+            node: node_a.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "add_known_node")
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateGroup {
+            name: "Squad".into(),
+            members: vec![bob_id],
+            chat_level: PrivacyLevel::Common,
+            primary_node: Some(node_a.clone()),
+        },
+    )
+    .await;
+    let missing_kp_err = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::Error { message, .. } => Some(message),
+        _ => None,
+    })
+    .await;
+    assert!(
+        missing_kp_err.contains("Bob") && missing_kp_err.contains("KeyPackage"),
+        "expected friendly KeyPackage error naming Bob, got: {missing_kp_err}"
+    );
+
+    // 2. Bob publishes a KeyPackage on node_b; Alice adds node_b and retries CreateGroup with primary_node=node_a
+    //    -> claim_member_key_package_for_group MUST fall back from node_a (404) to node_b and succeed!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PublishKeyPackage {
+            node: node_b.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "publish_key_package")
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::AddKnownNode {
+            node: node_b.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "add_known_node")
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateGroup {
+            name: "Squad".into(),
+            members: vec![bob_id],
+            chat_level: PrivacyLevel::Common,
+            primary_node: Some(node_a.clone()),
+        },
+    )
+    .await;
+    let _group_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::GroupCreated { group_id, .. } => Some(group_id),
+        _ => None,
+    })
+    .await;
+
+    // 3. Alice creates an ephemeral SuperSecret DM chat -> MUST appear in WorkspaceSnapshot,
+    //    MUST support RenameLocal in RAM, and MUST vanish completely after Lock + Unlock (0 disk traces!)
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateDmChat {
+            peer: bob_id,
+            chat_level: PrivacyLevel::SuperSecret,
+            title: Some("Burner".into()),
+            primary_node: None,
+        },
+    )
+    .await;
+    let ephem_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::DmChatCreated {
+            chat_id,
+            chat_level: PrivacyLevel::SuperSecret,
+            ..
+        } => Some(chat_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::RenameLocal {
+            item: SidebarItemRef::DmChat { chat_id: ephem_id },
+            alias: Some("Ghost Room".into()),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "rename_local").then_some(())
+    })
+    .await;
+
+    send_cmd(&mut alice_ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let snap_with_ephem = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    let ephem_rec = snap_with_ephem
+        .social_graph
+        .dm_chats
+        .get(&ephem_id)
+        .expect("active RAM-only SuperSecret chat must appear in live workspace snapshot");
+    assert_eq!(ephem_rec.chat_level, PrivacyLevel::SuperSecret);
+    assert_eq!(ephem_rec.local_alias.as_deref(), Some("Ghost Room"));
+
+    // Lock + Unlock -> RAM-only SuperSecret chat MUST NOT survive on disk!
+    send_cmd(&mut alice_ws, &ClientCommand::LockProfile).await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::ProfileLocked).then_some(())
+    })
+    .await;
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::UnlockProfile {
+            profile_id: Some(alice_profile_id),
+            password: "pw-a".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::ProfileUnlocked { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(&mut alice_ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let snap_after_unlock = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert!(
+        !snap_after_unlock.social_graph.dm_chats.contains_key(&ephem_id),
+        "SuperSecret chat must NEVER persist to SQLite across lock/unlock"
+    );
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    node_a_task.abort();
+    node_b_task.abort();
+}
+
+#[tokio::test]
+async fn cross_account_cryptographic_and_settings_isolation() {
+    use rune_proto::UserPrivacySettings;
+
+    let node_dir = TempDir::new().unwrap();
+    let (node_ep, node_task) = spawn_node(&node_dir).await;
+
+    let tmp = TempDir::new().unwrap();
+    let ipc = spawn_ipc_daemon(&tmp, "iso-daemon").await;
+    let db_path = tmp.path().join("iso-daemon").join("daemon.db");
+
+    let mut ws = connect_ws(ipc.addr, &ipc.token, Some("http://localhost:5173")).await;
+    send_cmd(
+        &mut ws,
+        &ClientCommand::Handshake {
+            client_name: "isolation-test".into(),
+            ipc_version: IPC_PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+    })
+    .await;
+
+    // 1. Create Account A and customize EVERY setting category (privacy, client prefs,
+    //    update settings, known nodes, secret PIN).
+    send_cmd(
+        &mut ws,
+        &ClientCommand::CreateAccount {
+            display_name: "AccountA".into(),
+            local_password: "pass-a".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let profile_a = recv_until(&mut ws, |ev| match ev {
+        DaemonEvent::AccountCreated { profile_id, .. } => Some(profile_id),
+        _ => None,
+    })
+    .await;
+
+    let custom_privacy_a = UserPrivacySettings {
+        send_read_receipts: false,
+        auto_link_previews: true,
+        auto_lock_secs: Some(60),
+        secret_auto_lock_secs: Some(30),
+        ..UserPrivacySettings::default()
+    };
+    send_cmd(
+        &mut ws,
+        &ClientCommand::UpdatePrivacySettings {
+            settings: custom_privacy_a.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "update_privacy_settings")
+            .then_some(())
+    })
+    .await;
+
+    let prefs_a = r#"{"privacyModesEnabled":false,"mutedScopes":["secret-scope-account-a"],"dismissedCommunityNode":true}"#;
+    send_cmd(
+        &mut ws,
+        &ClientCommand::SaveClientPrefs {
+            prefs_json: prefs_a.into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "save_client_prefs")
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut ws,
+        &ClientCommand::UpdateUpdateSettings {
+            mode: "p2p_only".into(),
+            auto_check: false,
+            seed_updates_p2p: false,
+            custom_manifest_url: Some("https://private-mirror-a.example/latest.json".into()),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::UpdateSettings { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut ws,
+        &ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "add_known_node")
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut ws,
+        &ClientCommand::ConfigureSecretLayer {
+            secret_password: "secret-pin-a".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "configure_secret_layer")
+            .then_some(())
+    })
+    .await;
+
+    // Verify ZERO plaintext settings leak onto disk (neither SQLite nor update-settings.json)!
+    assert!(
+        !tmp.path()
+            .join("iso-daemon")
+            .join("update-settings.json")
+            .exists(),
+        "shared plaintext update-settings.json must NEVER be created"
+    );
+    let raw_db = std::fs::read(&db_path).unwrap_or_default();
+    let raw_wal = std::fs::read(db_path.with_extension("db-wal")).unwrap_or_default();
+    let mut disk_bytes = raw_db;
+    disk_bytes.extend_from_slice(&raw_wal);
+    for needle in [
+        b"secret-scope-account-a".as_slice(),
+        b"private-mirror-a.example".as_slice(),
+        b"dismissedCommunityNode".as_slice(),
+    ] {
+        assert!(
+            !disk_bytes.windows(needle.len()).any(|w| w == needle),
+            "plaintext settings leaked to disk: {:?}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+
+    // 2. Lock Account A -> locked daemon MUST reset update settings back to clean defaults!
+    send_cmd(&mut ws, &ClientCommand::LockProfile).await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::ProfileLocked).then_some(())
+    })
+    .await;
+
+    send_cmd(&mut ws, &ClientCommand::GetUpdateSettings).await;
+    let locked_upd = recv_until(&mut ws, |ev| match ev {
+        DaemonEvent::UpdateSettings {
+            mode,
+            auto_check,
+            seed_updates_p2p,
+            custom_manifest_url,
+        } => Some((mode, auto_check, seed_updates_p2p, custom_manifest_url)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(locked_upd.0, "hybrid_github_first");
+    assert!(locked_upd.1);
+    assert!(locked_upd.2);
+    assert_eq!(locked_upd.3, None);
+
+    // 3. Create brand-new Account B on the SAME daemon -> MUST inherit ZERO settings from Account A!
+    send_cmd(
+        &mut ws,
+        &ClientCommand::CreateAccount {
+            display_name: "AccountB".into(),
+            local_password: "pass-b".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let profile_b = recv_until(&mut ws, |ev| match ev {
+        DaemonEvent::AccountCreated { profile_id, .. } => Some(profile_id),
+        _ => None,
+    })
+    .await;
+    assert_ne!(profile_a, profile_b);
+
+    send_cmd(&mut ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let snap_b = recv_until(&mut ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(snap_b.profile_id, profile_b);
+    assert_eq!(snap_b.client_prefs_json, None);
+    assert_eq!(
+        snap_b.social_graph.privacy_settings,
+        UserPrivacySettings::default()
+    );
+    assert!(snap_b.social_graph.known_nodes.is_empty());
+    assert!(snap_b.social_graph.dm_chats.is_empty());
+    assert!(!snap_b.secret_layer_configured);
+    assert!(!snap_b.secret_layer_unlocked);
+
+    send_cmd(&mut ws, &ClientCommand::GetUpdateSettings).await;
+    let upd_b = recv_until(&mut ws, |ev| match ev {
+        DaemonEvent::UpdateSettings {
+            mode,
+            auto_check,
+            seed_updates_p2p,
+            custom_manifest_url,
+        } => Some((mode, auto_check, seed_updates_p2p, custom_manifest_url)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(upd_b.0, "hybrid_github_first");
+    assert!(upd_b.1);
+    assert!(upd_b.2);
+    assert_eq!(upd_b.3, None);
+
+    // Save distinct preferences for Account B
+    let prefs_b = r#"{"privacyModesEnabled":true,"tag":"only-account-b"}"#;
+    send_cmd(
+        &mut ws,
+        &ClientCommand::SaveClientPrefs {
+            prefs_json: prefs_b.into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "save_client_prefs")
+            .then_some(())
+    })
+    .await;
+
+    // 4. Switch DIRECTLY back to Account A (even without explicit LockProfile) ->
+    //    Account A MUST recover ONLY Account A's encrypted preferences & update settings!
+    send_cmd(
+        &mut ws,
+        &ClientCommand::UnlockProfile {
+            profile_id: Some(profile_a),
+            password: "pass-a".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::ProfileUnlocked { profile_id, .. } if profile_id == profile_a)
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(&mut ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let snap_a = recv_until(&mut ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(snap_a.client_prefs_json.as_deref(), Some(prefs_a));
+    assert_eq!(snap_a.social_graph.privacy_settings, custom_privacy_a);
+    assert!(snap_a.secret_layer_configured);
+    assert!(!snap_a.secret_layer_unlocked);
+
+    send_cmd(&mut ws, &ClientCommand::GetUpdateSettings).await;
+    let upd_a = recv_until(&mut ws, |ev| match ev {
+        DaemonEvent::UpdateSettings {
+            mode,
+            auto_check,
+            seed_updates_p2p,
+            custom_manifest_url,
+        } => Some((mode, auto_check, seed_updates_p2p, custom_manifest_url)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(upd_a.0, "p2p_only");
+    assert!(!upd_a.1);
+    assert!(!upd_a.2);
+    assert_eq!(
+        upd_a.3.as_deref(),
+        Some("https://private-mirror-a.example/latest.json")
+    );
+
+    // 5. Switch back to Account B -> Account B still has ONLY Account B's preferences!
+    send_cmd(
+        &mut ws,
+        &ClientCommand::UnlockProfile {
+            profile_id: Some(profile_b),
+            password: "pass-b".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |ev| {
+        matches!(ev, DaemonEvent::ProfileUnlocked { profile_id, .. } if profile_id == profile_b)
+            .then_some(())
+    })
+    .await;
+
+    send_cmd(&mut ws, &ClientCommand::GetWorkspaceSnapshot).await;
+    let snap_b2 = recv_until(&mut ws, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(snap_b2.client_prefs_json.as_deref(), Some(prefs_b));
+
+    ipc.handle.abort();
+    node_task.abort();
+}

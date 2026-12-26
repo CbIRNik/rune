@@ -116,6 +116,7 @@ interface ProfilePageProps {
   onConnectDaemon: (config: DaemonConnectionConfig) => Promise<void>;
   onDisconnectDaemon: () => void;
   onAddNodeLink?: (link: string) => Promise<void>;
+  onRemoveNode?: (nodeId: string) => Promise<void>;
   onOpenNodes?: () => void;
   onSaveUpdateSettings: (next: UpdateSettingsState) => Promise<void>;
   onCheckForUpdates: () => Promise<void>;
@@ -163,6 +164,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onConnectDaemon,
   onDisconnectDaemon,
   onAddNodeLink,
+  onRemoveNode,
   onOpenNodes,
   onSaveUpdateSettings,
   onCheckForUpdates,
@@ -186,7 +188,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.9';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.10';
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
   const [nodeLinkInput, setNodeLinkInput] = useState('');
@@ -2258,10 +2260,26 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                           {node.address}
                         </span>
                       </div>
-                      <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
-                        {node.pingMs} {t('msUnit')} · {t('upToWord')} {node.maxBlobMb} {t('mbUnit')} ·{' '}
-                        {node.uptime}
-                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
+                          {node.reachable === false
+                            ? locale === 'en'
+                              ? 'Unreachable'
+                              : 'Недоступна'
+                            : `${node.pingMs} ${t('msUnit')} · ${t('upToWord')} ${node.maxBlobMb} ${t('mbUnit')}`}
+                        </span>
+                        {onRemoveNode && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            title={locale === 'en' ? 'Disconnect node' : 'Отключить ноду'}
+                            onClick={() => void onRemoveNode(node.id)}
+                          >
+                            <Trash2 size={12.5} />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>

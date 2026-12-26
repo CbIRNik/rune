@@ -95,8 +95,7 @@ import {
 } from './types/rune';
 import {
   applyStreamQualityConstraints,
-  loadScreenStreamConfig,
-  saveScreenStreamConfig,
+  defaultScreenStreamConfig,
   ScreenCaptureError,
   startDisplayCapture,
   startPreviewCanvasCapture,
@@ -136,14 +135,15 @@ import {
   VoiceStageParticipant,
 } from './components/VoiceRoomStage';
 import {
+  DEFAULT_CLIENT_PREFS,
+  DEFAULT_NOTIFICATION_SETTINGS,
   encodeBioWithAvatar,
   encodeGuildMeta,
-  loadNotificationSettings,
-  loadPrivacyModesEnabled,
+  EncryptedClientPrefs,
   NotificationSettings,
+  parseEncryptedClientPrefs,
   playNotificationChime,
-  saveNotificationSettings,
-  savePrivacyModesEnabled,
+  purgeLegacyUnscopedLocalStorage,
   showOsNotification,
 } from './utils/profileMeta';
 import {
@@ -278,7 +278,7 @@ export const App: React.FC = () => {
     loadSessionDaemonConfig(),
   );
 
-  const [mode, setMode] = useState<ActiveChatMode>('guild');
+  const [mode, setMode] = useState<ActiveChatMode>('dm');
   const [guilds, setGuilds] = useState<Guild[]>(() => (demoMode ? INITIAL_GUILDS : []));
   const [activeGuildId, setActiveGuildId] = useState<string | null>(() =>
     demoMode ? INITIAL_GUILDS[0].id : null,
@@ -323,7 +323,7 @@ export const App: React.FC = () => {
   const [audioPreset, setAudioPreset] = useState<AudioQualityPreset>('High');
 
   const [streamConfig, setStreamConfig] = useState<ScreenStreamConfig>(() =>
-    loadScreenStreamConfig(),
+    defaultScreenStreamConfig(),
   );
   const [activeScreenStream, setActiveScreenStream] = useState<ActiveScreenStream | null>(null);
   const activeScreenStreamRef = useRef<ActiveScreenStream | null>(null);
@@ -334,9 +334,7 @@ export const App: React.FC = () => {
 
   const [secretUnlocked, setSecretUnlocked] = useState(false);
   const [antiSpyBlur, setAntiSpyBlur] = useState(true);
-  const [privacyModesEnabled, setPrivacyModesEnabled] = useState<boolean>(() =>
-    loadPrivacyModesEnabled(),
-  );
+  const [privacyModesEnabled, setPrivacyModesEnabled] = useState<boolean>(true);
   const [showMembers, setShowMembers] = useState(true);
   const [vaultMode, setVaultMode] = useState<VaultSyncMode>(demoMode ? 'auto' : 'off');
 
@@ -350,9 +348,10 @@ export const App: React.FC = () => {
   const [forwardMessage, setForwardMessage] = useState<ChatMessage | null>(null);
   const [profileOverlaySection, setProfileOverlaySection] = useState<ProfileSection | null>(null);
   const [showNodesModal, setShowNodesModal] = useState(false);
-  const [notificationSettings, setNotificationSettings] = useState<NotificationSettings>(() =>
-    loadNotificationSettings(),
-  );
+  const [notificationSettings, setNotificationSettings] = useState<NotificationSettings>(() => ({
+    ...DEFAULT_NOTIFICATION_SETTINGS,
+    mutedScopes: [],
+  }));
   const notificationSettingsRef = useRef(notificationSettings);
   useEffect(() => {
     notificationSettingsRef.current = notificationSettings;
@@ -418,6 +417,41 @@ export const App: React.FC = () => {
   } | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
+  const [promptModal, setPromptModal] = useState<{
+    title: string;
+    description?: string;
+    placeholder?: string;
+    inputType?: 'text' | 'password';
+    confirmLabel?: string;
+    allowEmpty?: boolean;
+    onSubmit: (value: string) => void | Promise<void>;
+  } | null>(null);
+  const [promptInputValue, setPromptInputValue] = useState('');
+
+  const openPromptModal = useCallback(
+    (opts: {
+      title: string;
+      description?: string;
+      placeholder?: string;
+      defaultValue?: string;
+      inputType?: 'text' | 'password';
+      confirmLabel?: string;
+      allowEmpty?: boolean;
+      onSubmit: (value: string) => void | Promise<void>;
+    }) => {
+      setPromptInputValue(opts.defaultValue ?? '');
+      setPromptModal({
+        title: opts.title,
+        description: opts.description,
+        placeholder: opts.placeholder,
+        inputType: opts.inputType ?? 'text',
+        confirmLabel: opts.confirmLabel,
+        allowEmpty: opts.allowEmpty ?? false,
+        onSubmit: opts.onSubmit,
+      });
+    },
+    [],
+  );
 
   const notify = useCallback((text: string) => {
     setToast(text);
@@ -448,7 +482,7 @@ export const App: React.FC = () => {
   }, [activeGuild, activeChannelByGuild]);
 
   const activeDm = useMemo(() => {
-    const raw = (activeDmId ? dmChats.find((c) => c.id === activeDmId) : null) ?? dmChats[0] ?? null;
+    const raw = activeDmId ? (dmChats.find((c) => c.id === activeDmId) ?? null) : null;
     if (!raw) return null;
     const contact = contacts.find((c) => c.id === raw.peerId);
     if (!contact) return raw;
@@ -481,10 +515,139 @@ export const App: React.FC = () => {
   const publishedKpNodesRef = useRef<Set<string>>(new Set());
   const onlinePeersRef = useRef<Set<string>>(new Set());
   const communityNodeEnsuredRef = useRef(false);
+  const hydratedProfileIdRef = useRef<string | null>(null);
+  const clientPrefsRef = useRef<EncryptedClientPrefs>({
+    ...DEFAULT_CLIENT_PREFS,
+    notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, mutedScopes: [] },
+    streamConfig: defaultScreenStreamConfig(),
+  });
+  const pendingDmCreateRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const pendingDmMetaRef = useRef<Map<string, { peerRuneId: string; chatType: PrivacyLevel }>>(
+    new Map(),
+  );
   const COMMUNITY_PUBLIC_NODE_ID =
     '9934cdcfb62b07666e16eaa3d3d1c8f8d9772111520d93d870583f9f8cc80f41';
   const COMMUNITY_PUBLIC_NODE_URL = 'http://77.239.127.114:8445';
-  const DISMISSED_COMMUNITY_NODE_KEY = 'rune.dismissed_community_node.v1';
+
+  // Immediately purge any legacy global plaintext localStorage keys so zero settings
+  // can ever leak across accounts on the same device.
+  useEffect(() => {
+    purgeLegacyUnscopedLocalStorage();
+  }, []);
+
+  const persistClientPrefs = useCallback((patch: Partial<EncryptedClientPrefs>) => {
+    const next: EncryptedClientPrefs = {
+      ...clientPrefsRef.current,
+      ...patch,
+    };
+    clientPrefsRef.current = next;
+    if (daemonClient.isConnected()) {
+      void daemonClient
+        .sendCommand(
+          { type: 'save_client_prefs', prefs_json: JSON.stringify(next) },
+          { silent: true },
+        )
+        .catch(() => {});
+    }
+  }, []);
+
+  /**
+   * Atomically wipes ALL in-memory account state, decrypted messages, decrypted media blob URLs,
+   * refs, voice state, modals, and per-account preferences on lock / delete / account switch.
+   */
+  const resetSessionState = useCallback(() => {
+    const activeStream = activeScreenStreamRef.current;
+    if (activeStream) {
+      stopActiveScreenStream(activeStream);
+      activeScreenStreamRef.current = null;
+    }
+    voiceRtcRef.current?.leaveRoom();
+    for (const url of resolvedMediaCacheRef.current.values()) {
+      URL.revokeObjectURL(url);
+    }
+    resolvedMediaCacheRef.current.clear();
+
+    publishedKpNodesRef.current.clear();
+    onlinePeersRef.current = new Set();
+    communityNodeEnsuredRef.current = false;
+    autoCheckedUpdatesRef.current = false;
+    hydratedProfileIdRef.current = null;
+    markedReadMsgIdsRef.current.clear();
+    pendingDmCreateRef.current.clear();
+    pendingDmMetaRef.current.clear();
+    activeDmCallMetaRef.current = null;
+    nodesRef.current = [];
+    contactsRef.current = [];
+    guildsRef.current = [];
+    dmChatsRef.current = [];
+    groupsRef.current = [];
+
+    const freshPrefs: EncryptedClientPrefs = {
+      ...DEFAULT_CLIENT_PREFS,
+      notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, mutedScopes: [] },
+      streamConfig: defaultScreenStreamConfig(),
+    };
+    clientPrefsRef.current = freshPrefs;
+
+    setMessagesByScope({});
+    setFreshMessageId(null);
+    setGuilds([]);
+    setContacts([]);
+    setDmChats([]);
+    setGroups([]);
+    setNodes([]);
+    setExploreGuilds([]);
+    setMode('dm');
+    setActiveGuildId(null);
+    setActiveChannelByGuild({});
+    setActiveDmId(null);
+    setActiveGroupId(null);
+
+    setActiveScreenStream(null);
+    setStreamError(null);
+    setVoiceStatesByRoom({});
+    setLocalVoiceSpeaking(false);
+    setRemoteVoiceMedia({});
+    setJoinedVoiceChannelId(null);
+    setIncomingCallInvite(null);
+    setOutgoingCall(null);
+    setVoiceViewMode('chat');
+    setMicMuted(false);
+    setDeafened(false);
+    setMicWasMutedBeforeDeafen(false);
+
+    setSecretUnlocked(false);
+    setAntiSpyBlur(freshPrefs.antiSpyBlurDefault);
+    setPrivacyModesEnabled(freshPrefs.privacyModesEnabled);
+    setNotificationSettings(freshPrefs.notificationSettings);
+    setStreamConfig(freshPrefs.streamConfig);
+    setAudioPreset(freshPrefs.audioPreset);
+    setShowMembers(freshPrefs.showMembers);
+    setVaultMode('off');
+    setUpdateSettings(DEFAULT_UPDATE_SETTINGS);
+    setUpdateStatus(null);
+    setUpdateProgress(null);
+
+    setProfileOverlaySection(null);
+    setShowAddServer(false);
+    setNewChatPeerId(undefined);
+    setShowCreateGroup(false);
+    setCreateGroupInitialMemberIds(undefined);
+    setShowSearchModal(false);
+    setForwardMessage(null);
+    setShowNodesModal(false);
+    setShowGuildManage(false);
+    setCreateChannelKind(null);
+    setInspectedMember(null);
+    setInspectedFriend(null);
+    setMessageTargetMember(null);
+    setAddFriendToGroupTarget(null);
+    setConfirmDeleteChat(null);
+    setPromptModal(null);
+    setSettingsChannelTarget(null);
+    setPendingLargeFile(null);
+    setShowScreenShareModal(false);
+  }, []);
 
   useEffect(() => {
     currentUserRef.current = currentUser;
@@ -689,14 +852,18 @@ export const App: React.FC = () => {
       };
     });
     setContacts(contactsWithPresence);
-    setDmChats(
-      hydrated.dmChats.map((chat) => {
+    setDmChats((prev) => {
+      const nextHydrated = hydrated.dmChats.map((chat) => {
         const isOn = Boolean(
           (chat.peerRuneId && liveOnline.has(chat.peerRuneId)) || liveOnline.has(chat.peerId),
         );
         return { ...chat, peerStatus: isOn ? ('online' as const) : ('offline' as const) };
-      }),
-    );
+      });
+      const pendingKeep = prev.filter(
+        (c) => c.id.startsWith('pending-dm-') && pendingDmCreateRef.current.has(c.id),
+      );
+      return [...pendingKeep, ...nextHydrated];
+    });
     setGroups(
       hydrated.groups.map((grp) => ({
         ...grp,
@@ -714,7 +881,25 @@ export const App: React.FC = () => {
       })),
     );
 
-    const prevById = new Map(nodesRef.current.map((n) => [n.id, n]));
+    const isSameProfile = hydratedProfileIdRef.current === hydrated.profile.id;
+    if (!isSameProfile) {
+      // Load strictly this profile's DEK-encrypted client preferences (never inherited from another account).
+      const loadedPrefs = parseEncryptedClientPrefs(hydrated.clientPrefsJson);
+      clientPrefsRef.current = loadedPrefs;
+      hydratedProfileIdRef.current = hydrated.profile.id;
+      communityNodeEnsuredRef.current = false;
+      autoCheckedUpdatesRef.current = false;
+      setPrivacyModesEnabled(loadedPrefs.privacyModesEnabled);
+      setAntiSpyBlur(loadedPrefs.antiSpyBlurDefault);
+      setNotificationSettings(loadedPrefs.notificationSettings);
+      setStreamConfig(loadedPrefs.streamConfig);
+      setAudioPreset(loadedPrefs.audioPreset);
+      setShowMembers(loadedPrefs.showMembers);
+    }
+
+    const prevById = isSameProfile
+      ? new Map(nodesRef.current.map((n) => [n.id, n]))
+      : new Map<string, NodeDescriptor>();
     const mergedNodes = hydrated.nodes.map((n) => {
       const old = prevById.get(n.id);
       if (!old) return n;
@@ -735,18 +920,24 @@ export const App: React.FC = () => {
     setVaultMode(hydrated.vaultMode);
     setSecretUnlocked(hydrated.secretUnlocked);
 
-    // Ensure a pool of MLS KeyPackages is published on every connected external node so friends
-    // can invite us to multiple guilds & groups without exhausting single-use packages
+    // Ensure a healthy pool of 8 single-use MLS KeyPackages is published on every connected
+    // external node so friends can invite us to groups & guilds even while we are offline
     for (const ep of snapEv.social_graph.known_nodes) {
       if (!isLoopbackEndpoint(ep) && !publishedKpNodesRef.current.has(ep.node_id)) {
         publishedKpNodesRef.current.add(ep.node_id);
         void (async () => {
           try {
-            for (let i = 0; i < 4; i += 1) {
-              await daemonClient.sendCommand(
+            let okCount = 0;
+            for (let i = 0; i < 8; i += 1) {
+              const evs = await daemonClient.sendCommand(
                 { type: 'publish_key_package', node: ep },
-                { silent: true },
+                { silent: true, timeoutMs: 6000 },
               );
+              if (evs.some((e) => e.type === 'error')) break;
+              okCount += 1;
+            }
+            if (okCount === 0) {
+              publishedKpNodesRef.current.delete(ep.node_id);
             }
           } catch {
             publishedKpNodesRef.current.delete(ep.node_id);
@@ -774,12 +965,7 @@ export const App: React.FC = () => {
           n.address.includes('77.239.127.114') ||
           n.name.includes('77.239.127.114'),
       );
-      let dismissed = false;
-      try {
-        dismissed = window.localStorage.getItem(DISMISSED_COMMUNITY_NODE_KEY) === '1';
-      } catch {
-        // Ignore storage errors.
-      }
+      const dismissed = clientPrefsRef.current.dismissedCommunityNode;
       if (!hasCommunity && !dismissed) {
         const prevPrimaryExternalId = mergedNodes[0]?.id ?? null;
         void (async () => {
@@ -825,7 +1011,7 @@ export const App: React.FC = () => {
     });
     setActiveDmId((prev) => {
       if (prev && hydrated.dmChats.some((c) => c.id === prev)) return prev;
-      return hydrated.dmChats[0]?.id ?? null;
+      return null;
     });
     setActiveGroupId((prev) => {
       if (prev && hydrated.groups.some((g) => g.id === prev)) return prev;
@@ -1448,6 +1634,7 @@ export const App: React.FC = () => {
         setMessageTargetMember(null);
         setAddFriendToGroupTarget(null);
         setConfirmDeleteChat(null);
+        setPromptModal(null);
         setSettingsChannelTarget(null);
         setPendingLargeFile(null);
         setShowScreenShareModal(false);
@@ -1521,7 +1708,7 @@ export const App: React.FC = () => {
   const handleStartRealScreenCapture = useCallback(
     async (nextCfg: ScreenStreamConfig) => {
       setStreamConfig(nextCfg);
-      saveScreenStreamConfig(nextCfg);
+      persistClientPrefs({ streamConfig: nextCfg });
       setStreamError(null);
       setIsStartingStream(true);
       try {
@@ -1553,13 +1740,13 @@ export const App: React.FC = () => {
         setIsStartingStream(false);
       }
     },
-    [deafened, micMuted, notify, stopScreenShare, syncDaemonVoiceState, t],
+    [deafened, micMuted, notify, persistClientPrefs, stopScreenShare, syncDaemonVoiceState, t],
   );
 
   const handleStartPreviewScreenCapture = useCallback(
     (nextCfg: ScreenStreamConfig) => {
       setStreamConfig(nextCfg);
-      saveScreenStreamConfig(nextCfg);
+      persistClientPrefs({ streamConfig: nextCfg });
       setStreamError(null);
       if (activeScreenStreamRef.current) {
         stopActiveScreenStream(activeScreenStreamRef.current);
@@ -1571,13 +1758,13 @@ export const App: React.FC = () => {
       syncDaemonVoiceState(micMuted, deafened, true);
       notify(t('toastStreamPreviewStarted'));
     },
-    [deafened, micMuted, notify, syncDaemonVoiceState, t],
+    [deafened, micMuted, notify, persistClientPrefs, syncDaemonVoiceState, t],
   );
 
   const handleApplyStreamConfig = useCallback(
     async (nextCfg: ScreenStreamConfig) => {
       setStreamConfig(nextCfg);
-      saveScreenStreamConfig(nextCfg);
+      persistClientPrefs({ streamConfig: nextCfg });
       const current = activeScreenStreamRef.current;
       if (current) {
         const updated = await applyStreamQualityConstraints(current, nextCfg);
@@ -1586,7 +1773,7 @@ export const App: React.FC = () => {
       }
       notify(t('toastStreamQualityUpdated'));
     },
-    [notify, t],
+    [notify, persistClientPrefs, t],
   );
 
   const handleSelectStreamPreset = useCallback(
@@ -1615,14 +1802,14 @@ export const App: React.FC = () => {
     const offEvents = daemonClient.onEvent((ev: DaemonEvent) => {
       switch (ev.type) {
         case 'profile_locked':
-          publishedKpNodesRef.current.clear();
-          setSecretUnlocked(false);
+          resetSessionState();
           setLocked(true);
+          void refreshLocalProfiles();
           break;
         case 'account_wiped':
-          publishedKpNodesRef.current.clear();
-          setSecretUnlocked(false);
+          resetSessionState();
           setLocked(true);
+          void refreshLocalProfiles();
           notify(ev.reason);
           break;
         case 'guild_welcome_received': {
@@ -1944,14 +2131,32 @@ export const App: React.FC = () => {
         case 'dm_chat_created': {
           const level = fromWirePrivacy(ev.chat_level);
           const peer = contactsRef.current.find((c) => c.runeId === ev.peer || c.id === ev.peer);
+          let matchedTempId: string | null = null;
+          for (const [tid, meta] of pendingDmMetaRef.current.entries()) {
+            if (meta.peerRuneId === ev.peer && meta.chatType === level) {
+              matchedTempId = tid;
+              pendingDmMetaRef.current.delete(tid);
+              break;
+            }
+          }
           setDmChats((prev) => {
-            if (prev.some((c) => c.id === ev.chat_id)) return prev;
+            if (prev.some((c) => c.id === ev.chat_id)) {
+              return matchedTempId ? prev.filter((c) => c.id !== matchedTempId) : prev;
+            }
+            if (matchedTempId && prev.some((c) => c.id === matchedTempId)) {
+              return prev.map((c) =>
+                c.id === matchedTempId
+                  ? { ...c, id: ev.chat_id, title: ev.title ?? c.title }
+                  : c,
+              );
+            }
             return [
               {
                 id: ev.chat_id,
                 peerId: ev.peer,
                 peerRuneId: ev.peer,
                 peerName: peer?.petname || peer?.displayName || `${ev.peer.slice(0, 8)}…`,
+                peerAvatarUrl: peer?.avatarUrl,
                 peerStatus: peer?.status ?? 'offline',
                 chatType: level,
                 title: ev.title ?? undefined,
@@ -1962,10 +2167,25 @@ export const App: React.FC = () => {
               ...prev,
             ];
           });
+          if (matchedTempId) {
+            const tid = matchedTempId;
+            setActiveDmId((prev) => (prev === tid ? ev.chat_id : prev));
+          }
           break;
         }
         case 'group_created':
         case 'group_updated': {
+          // Replenish a fresh MLS KeyPackage on reachable nodes after a group invite consumes one
+          for (const n of nodesRef.current) {
+            if (n.nodeEndpoint && !isLoopbackEndpoint(n.nodeEndpoint) && n.reachable !== false) {
+              void daemonClient
+                .sendCommand(
+                  { type: 'publish_key_package', node: n.nodeEndpoint },
+                  { silent: true, timeoutMs: 6000 },
+                )
+                .catch(() => {});
+            }
+          }
           void hydrateFromDaemon();
           break;
         }
@@ -1985,16 +2205,26 @@ export const App: React.FC = () => {
             notify(t('toastVoiceTransferred'));
           }
           break;
-        case 'super_secret_burned':
-          setDmChats((prev) => {
-            const match = prev.find((c) => c.peerRuneId === ev.peer || c.peerId === ev.peer);
-            if (match) {
-              setMessagesByScope((m) => ({ ...m, [match.id]: [] }));
-            }
-            return prev;
-          });
-          notify(t('toastBurnedBoth'));
+        case 'super_secret_burned': {
+          const burnedIds = dmChatsRef.current
+            .filter(
+              (c) =>
+                c.chatType === 'super_secret' &&
+                (c.peerRuneId === ev.peer || c.peerId === ev.peer),
+            )
+            .map((c) => c.id);
+          if (burnedIds.length > 0) {
+            setDmChats((prev) => prev.filter((c) => !burnedIds.includes(c.id)));
+            setMessagesByScope((m) => {
+              const next = { ...m };
+              for (const bid of burnedIds) delete next[bid];
+              return next;
+            });
+            setActiveDmId((curr) => (curr && burnedIds.includes(curr) ? null : curr));
+            notify(t('toastBurnedBoth'));
+          }
           break;
+        }
         case 'explore_results': {
           const mapped: ExploreGuildItem[] = ev.guilds.map((g) => ({
             id: g.guild_id,
@@ -2035,7 +2265,7 @@ export const App: React.FC = () => {
       offStatus();
       offEvents();
     };
-  }, [hydrateFromDaemon, locale, notify, privacyMeta, t]);
+  }, [hydrateFromDaemon, locale, notify, privacyMeta, refreshLocalProfiles, resetSessionState, t]);
 
   const currentMessages = currentScopeId ? (messagesByScope[currentScopeId] ?? []) : [];
   const homeNodeLimitMb = nodes.find((n) => n.isHome)?.maxBlobMb ?? 100;
@@ -2205,10 +2435,12 @@ export const App: React.FC = () => {
   }, [activeGroup]);
 
   const handleDisconnectDaemon = () => {
+    resetSessionState();
     daemonClient.disconnect(true);
     clearSessionDaemonConfig();
     setProfilesLoaded(false);
     setDaemonConfig({ baseUrl: daemonConfig.baseUrl, token: '' });
+    setLocked(true);
     notify(t('toastPreviewMode'));
   };
 
@@ -2576,7 +2808,7 @@ export const App: React.FC = () => {
   const handleUpdateNotificationSettings = (patch: Partial<NotificationSettings>) => {
     setNotificationSettings((prev) => {
       const next = { ...prev, ...patch };
-      saveNotificationSettings(next);
+      persistClientPrefs({ notificationSettings: next });
       return next;
     });
   };
@@ -2704,25 +2936,39 @@ export const App: React.FC = () => {
 
   const handleRenameDmChat = (chat: DirectChat) => {
     const currentLabel = chat.localAlias || chat.title || '';
-    const next = window.prompt(
-      locale === 'en' ? 'Enter a new chat name:' : 'Введите новое название чата:',
-      currentLabel,
-    );
-    if (next === null) return;
-    const alias = next.trim() || null;
-    if (daemonClient.isConnected() && isUuid(chat.id)) {
-      void daemonClient.sendCommand({
-        type: 'rename_local',
-        item: { kind: 'dm_chat', chat_id: chat.id },
-        alias,
-      });
-    }
-    setDmChats((prev) =>
-      prev.map((c) =>
-        c.id === chat.id ? { ...c, localAlias: alias ?? undefined, title: alias ?? c.title } : c,
-      ),
-    );
-    notify(locale === 'en' ? 'Chat renamed' : 'Название чата сохранено');
+    openPromptModal({
+      title: locale === 'en' ? 'Rename chat' : 'Переименовать чат',
+      placeholder:
+        locale === 'en' ? 'Enter a new chat name…' : 'Введите новое название чата…',
+      defaultValue: currentLabel,
+      confirmLabel: locale === 'en' ? 'Save' : 'Сохранить',
+      allowEmpty: true,
+      onSubmit: (next) => {
+        const alias = next.trim() || null;
+        if (daemonClient.isConnected()) {
+          void (async () => {
+            let realId: string | null = isUuid(chat.id) ? chat.id : null;
+            if (!realId) {
+              const pending = pendingDmCreateRef.current.get(chat.id);
+              if (pending) realId = await pending;
+            }
+            if (realId && isUuid(realId)) {
+              await daemonClient.sendCommand({
+                type: 'rename_local',
+                item: { kind: 'dm_chat', chat_id: realId },
+                alias,
+              });
+            }
+          })();
+        }
+        setDmChats((prev) =>
+          prev.map((c) =>
+            c.id === chat.id ? { ...c, localAlias: alias ?? undefined } : c,
+          ),
+        );
+        notify(locale === 'en' ? 'Chat renamed' : 'Название чата сохранено');
+      },
+    });
   };
 
   const handleAddDevice = (label: string, runeId: string) => {
@@ -2802,18 +3048,27 @@ export const App: React.FC = () => {
         return;
       }
       if (mode === 'dm' && activeDm && activeDm.peerRuneId && isHex64(activeDm.peerRuneId)) {
+        const targetDmId = activeDm.id;
+        const targetPeerRuneId = activeDm.peerRuneId;
         setDmChats((prev) =>
           prev.map((c) =>
-            c.id === activeDm.id
+            c.id === targetDmId
               ? { ...c, lastMessagePreview: previewText, lastActivity: now }
               : c,
           ),
         );
-        void daemonClient
-          .sendCommand({
+        void (async () => {
+          let resolvedChatId: string | null = isUuid(targetDmId) ? targetDmId : null;
+          if (!resolvedChatId) {
+            const pending = pendingDmCreateRef.current.get(targetDmId);
+            if (pending) {
+              resolvedChatId = await pending;
+            }
+          }
+          const evs = await daemonClient.sendCommand({
             type: 'send_direct_message',
-            peer: activeDm.peerRuneId,
-            chat_id: isUuid(activeDm.id) ? activeDm.id : null,
+            peer: targetPeerRuneId,
+            chat_id: resolvedChatId,
             privacy_level: toWirePrivacy(effectivePrivacy),
             body: payloadBody,
             reply_to: null,
@@ -2823,16 +3078,15 @@ export const App: React.FC = () => {
               : null,
             link_preview: null,
             ttl_secs: ttlSecs ?? null,
-          })
-          .then((evs) => {
-            const err = evs.find((e) => e.type === 'error');
-            if (err && err.type === 'error') return;
-            if (effectivePrivacy === 'shadow' || effectivePrivacy === 'secret') {
-              void daemonClient
-                .sendCommand({ type: 'drain_p2p_outbox', peer: activeDm.peerRuneId! }, { silent: true })
-                .catch(() => {});
-            }
           });
+          const err = evs.find((e) => e.type === 'error');
+          if (err && err.type === 'error') return;
+          if (effectivePrivacy === 'shadow' || effectivePrivacy === 'secret') {
+            void daemonClient
+              .sendCommand({ type: 'drain_p2p_outbox', peer: targetPeerRuneId }, { silent: true })
+              .catch(() => {});
+          }
+        })();
         return;
       }
       if (mode === 'group' && activeGroup && isHex64(activeGroup.id)) {
@@ -3600,7 +3854,7 @@ export const App: React.FC = () => {
   const handleTogglePrivacyModes = () => {
     setPrivacyModesEnabled((prev) => {
       const next = !prev;
-      savePrivacyModesEnabled(next);
+      persistClientPrefs({ privacyModesEnabled: next });
       notify(
         next
           ? locale === 'en'
@@ -3705,45 +3959,105 @@ export const App: React.FC = () => {
       const proceedCreate = () => {
         const chosenNode =
           chatType === 'common' ? resolveNodeEndpoint(selectedNodeId) : null;
-        void daemonClient
+        const peerRune = contact.runeId!;
+        // Instant 0ms optimistic chat creation so the DM opens immediately without waiting on network
+        const tempId = `pending-dm-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+        const optimisticChat: DirectChat = {
+          id: tempId,
+          peerId: peerRune,
+          peerRuneId: peerRune,
+          peerName: contact.petname || contact.displayName,
+          peerAvatarUrl: contact.avatarUrl,
+          peerStatus: contact.status,
+          chatType,
+          title: title || undefined,
+          unreadCount: 0,
+          lastMessagePreview: privacyMeta[chatType].title,
+          lastActivity: formatNowTime(),
+        };
+        pendingDmMetaRef.current.set(tempId, { peerRuneId: peerRune, chatType });
+        setDmChats((prev) => [optimisticChat, ...prev]);
+        setMode('dm');
+        setActiveDmId(tempId);
+        setVoiceViewMode('chat');
+
+        const promise = daemonClient
           .sendCommand({
             type: 'create_dm_chat',
-            peer: contact.runeId!,
+            peer: peerRune,
             chat_level: toWirePrivacy(chatType),
             title: title ?? null,
             primary_node: chosenNode,
           })
-          .then(async (evs) => {
+          .then((evs) => {
+            pendingDmMetaRef.current.delete(tempId);
             const created = evs.find((e) => e.type === 'dm_chat_created');
-            await hydrateFromDaemon();
             if (created && created.type === 'dm_chat_created') {
-              setActiveDmId(created.chat_id);
-              setMode('dm');
+              const realId = created.chat_id;
+              setDmChats((prev) => {
+                const hasReal = prev.some((c) => c.id === realId);
+                if (hasReal) return prev.filter((c) => c.id !== tempId);
+                if (prev.some((c) => c.id === tempId)) {
+                  return prev.map((c) =>
+                    c.id === tempId ? { ...c, id: realId, title: created.title ?? c.title } : c,
+                  );
+                }
+                return [{ ...optimisticChat, id: realId, title: created.title ?? optimisticChat.title }, ...prev];
+              });
+              setActiveDmId((prev) => (prev === tempId ? realId : prev));
               notify(`${t('toastDmCreated')}: ${contact.petname || contact.displayName}`);
+              return realId;
             }
+            // Error occurred — rollback optimistic chat
+            setDmChats((prev) => prev.filter((c) => c.id !== tempId));
+            setActiveDmId((prev) => (prev === tempId ? null : prev));
+            return null;
+          })
+          .catch(() => {
+            pendingDmMetaRef.current.delete(tempId);
+            setDmChats((prev) => prev.filter((c) => c.id !== tempId));
+            setActiveDmId((prev) => (prev === tempId ? null : prev));
+            return null;
+          })
+          .finally(() => {
+            pendingDmCreateRef.current.delete(tempId);
           });
+
+        pendingDmCreateRef.current.set(tempId, promise);
       };
 
-      // If creating a Secret chat before configuring/unlocking the Secret PIN, ask right away!
+      // If creating a Secret chat before configuring/unlocking the Secret PIN, open in-app modal!
       if (chatType === 'secret' && !secretUnlocked) {
-        const pin = window.prompt(
-          currentUser.secretPinConfigured
+        openPromptModal({
+          title: currentUser.secretPinConfigured
             ? locale === 'en'
-              ? 'Enter your Secret Layer PIN to create a Secret chat:'
-              : 'Введите пароль секретного слоя для создания секретного чата:'
+              ? 'Unlock Secret Layer'
+              : 'Разблокировать секретный слой'
             : locale === 'en'
-              ? 'Set a local PIN for Secret chats:'
-              : 'Задайте локальный пароль для секретных чатов:',
-        );
-        if (!pin || !pin.trim()) return;
-        const cmd = currentUser.secretPinConfigured
-          ? ({ type: 'unlock_secret_layer', secret_password: pin.trim() } as const)
-          : ({ type: 'configure_secret_layer', secret_password: pin.trim() } as const);
-        void daemonClient.sendCommand(cmd).then((evs) => {
-          if (evs.some((e) => e.type === 'error')) return;
-          handleUpdateProfile({ secretPinConfigured: true });
-          setSecretUnlocked(true);
-          proceedCreate();
+              ? 'Set Secret Layer PIN'
+              : 'Задать пароль секретного слоя',
+          description: currentUser.secretPinConfigured
+            ? locale === 'en'
+              ? 'Enter your local Secret Layer password to create and access Secret chats.'
+              : 'Введите локальный пароль секретного слоя для создания и открытия секретных чатов.'
+            : locale === 'en'
+              ? 'Set a local PIN for Secret chats on this device (stored strictly locally).'
+              : 'Придумайте локальный пароль для секретных чатов на этом устройстве.',
+          placeholder: locale === 'en' ? 'Secret PIN / password' : 'Секретный пароль',
+          inputType: 'password',
+          confirmLabel: locale === 'en' ? 'Unlock & Create' : 'Создать чат',
+          onSubmit: async (pin) => {
+            const cleaned = pin.trim();
+            if (!cleaned) return;
+            const cmd = currentUser.secretPinConfigured
+              ? ({ type: 'unlock_secret_layer', secret_password: cleaned } as const)
+              : ({ type: 'configure_secret_layer', secret_password: cleaned } as const);
+            const evs = await daemonClient.sendCommand(cmd);
+            if (evs.some((e) => e.type === 'error')) return;
+            handleUpdateProfile({ secretPinConfigured: true });
+            setSecretUnlocked(true);
+            proceedCreate();
+          },
         });
         return;
       }
@@ -3782,23 +4096,60 @@ export const App: React.FC = () => {
       const peerIds = members
         .map((m) => m.runeId ?? m.id)
         .filter((id) => isHex64(id));
-      void daemonClient
-        .sendCommand({
-          type: 'create_group',
-          name,
-          members: peerIds,
-          chat_level: toWirePrivacy(chatType),
-          primary_node: chatType === 'common' ? resolveNodeEndpoint(selectedNodeId) : null,
-        })
-        .then(async (evs) => {
-          const created = evs.find((e) => e.type === 'group_created');
-          await hydrateFromDaemon();
-          if (created && created.type === 'group_created') {
-            setActiveGroupId(created.group_id);
-            setMode('group');
-            notify(`${t('toastGroupCreated')}: «${name}»`);
-          }
+
+      const proceedGroupCreate = () => {
+        void daemonClient
+          .sendCommand({
+            type: 'create_group',
+            name,
+            members: peerIds,
+            chat_level: toWirePrivacy(chatType),
+            primary_node: chatType === 'common' ? resolveNodeEndpoint(selectedNodeId) : null,
+          })
+          .then(async (evs) => {
+            const created = evs.find((e) => e.type === 'group_created');
+            await hydrateFromDaemon();
+            if (created && created.type === 'group_created') {
+              setActiveGroupId(created.group_id);
+              setMode('group');
+              notify(`${t('toastGroupCreated')}: «${name}»`);
+            }
+          });
+      };
+
+      if (chatType === 'secret' && !secretUnlocked) {
+        openPromptModal({
+          title: currentUser.secretPinConfigured
+            ? locale === 'en'
+              ? 'Unlock Secret Layer'
+              : 'Разблокировать секретный слой'
+            : locale === 'en'
+              ? 'Set Secret Layer PIN'
+              : 'Задать пароль секретного слоя',
+          description:
+            locale === 'en'
+              ? 'Secret groups require unlocking your local Secret Layer password.'
+              : 'Для создания секретной группы нужно разблокировать локальный секретный слой.',
+          placeholder: locale === 'en' ? 'Secret PIN / password' : 'Секретный пароль',
+          inputType: 'password',
+          confirmLabel: locale === 'en' ? 'Unlock & Create' : 'Создать группу',
+          onSubmit: async (pin) => {
+            const cleaned = pin.trim();
+            if (!cleaned) return;
+            const cmd = currentUser.secretPinConfigured
+              ? ({ type: 'unlock_secret_layer', secret_password: cleaned } as const)
+              : ({ type: 'configure_secret_layer', secret_password: cleaned } as const);
+            const evs = await daemonClient.sendCommand(cmd);
+            if (evs.some((e) => e.type === 'error')) return;
+            handleUpdateProfile({ secretPinConfigured: true });
+            setSecretUnlocked(true);
+            proceedGroupCreate();
+          },
         });
+        return;
+      }
+
+      proceedGroupCreate();
       return;
     }
 
@@ -4095,6 +4446,7 @@ export const App: React.FC = () => {
     password: string,
   ): Promise<{ ok: boolean; error?: string }> => {
     if (daemonClient.isConnected()) {
+      resetSessionState();
       const evs = await daemonClient.sendCommand({
         type: 'unlock_profile',
         profile_id: profileId,
@@ -4105,6 +4457,8 @@ export const App: React.FC = () => {
       const unlockedEv = evs.find((e) => e.type === 'profile_unlocked');
       if (unlockedEv && unlockedEv.type === 'profile_unlocked') {
         setActiveProfileId(unlockedEv.profile_id);
+        setMode('dm');
+        setActiveDmId(null);
         await hydrateFromDaemon();
         setLocked(false);
         return { ok: true };
@@ -4156,6 +4510,7 @@ export const App: React.FC = () => {
     wordCount: 12 | 24;
   }) => {
     if (daemonClient.isConnected()) {
+      resetSessionState();
       const evs = await daemonClient.sendCommand({
         type: 'create_account',
         display_name: params.displayName,
@@ -4167,7 +4522,9 @@ export const App: React.FC = () => {
       if (errEv && errEv.type === 'error') throw new Error(errEv.message);
       const createdEv = evs.find((e) => e.type === 'account_created');
       if (createdEv && createdEv.type === 'account_created') {
-        await hydrateFromDaemon();
+        // Refresh LockScreen profile cards only; full workspace hydration happens cleanly
+        // once the user finishes backing up their seed phrase and clicks "Enter Rune".
+        await refreshLocalProfiles();
         return {
           profileId: createdEv.profile_id,
           mnemonic: createdEv.mnemonic,
@@ -4220,6 +4577,7 @@ export const App: React.FC = () => {
     hidden: boolean;
   }): Promise<{ ok: boolean; error?: string }> => {
     if (daemonClient.isConnected() && params.mode === 'seed' && params.mnemonic) {
+      resetSessionState();
       const evs = await daemonClient.sendCommand({
         type: 'recover_from_seed',
         mnemonic: params.mnemonic,
@@ -4272,33 +4630,43 @@ export const App: React.FC = () => {
 
   const handleExportProfileFile = () => {
     if (daemonClient.isConnected()) {
-      const backupPass = window.prompt(
-        locale === 'en'
-          ? 'Enter a password to encrypt the .rune-profile backup:'
-          : 'Введите пароль для шифрования файла .rune-profile:',
-      );
-      if (!backupPass || !backupPass.trim()) return;
-      void daemonClient
-        .sendCommand({
-          type: 'export_profile_backup',
-          backup_password: backupPass.trim(),
-        })
-        .then((evs) => {
-          const exported = evs.find((e) => e.type === 'profile_backup_exported');
-          if (exported && exported.type === 'profile_backup_exported') {
-            const binary = window.atob(exported.bytes_b64);
-            const bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-            const blob = new Blob([bytes], { type: 'application/json' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = exported.filename;
-            a.click();
-            URL.revokeObjectURL(url);
-            notify(t('toastBackupExported'));
-          }
-        });
+      openPromptModal({
+        title:
+          locale === 'en'
+            ? 'Encrypt .rune-profile backup'
+            : 'Пароль для файла .rune-profile',
+        description:
+          locale === 'en'
+            ? 'Enter a password to encrypt the exported profile backup.'
+            : 'Введите пароль для шифрования резервной копии профиля.',
+        placeholder: locale === 'en' ? 'Backup password' : 'Пароль бэкапа',
+        inputType: 'password',
+        confirmLabel: locale === 'en' ? 'Export' : 'Экспортировать',
+        onSubmit: (backupPass) => {
+          if (!backupPass.trim()) return;
+          void daemonClient
+            .sendCommand({
+              type: 'export_profile_backup',
+              backup_password: backupPass.trim(),
+            })
+            .then((evs) => {
+              const exported = evs.find((e) => e.type === 'profile_backup_exported');
+              if (exported && exported.type === 'profile_backup_exported') {
+                const binary = window.atob(exported.bytes_b64);
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+                const blob = new Blob([bytes], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = exported.filename;
+                a.click();
+                URL.revokeObjectURL(url);
+                notify(t('toastBackupExported'));
+              }
+            });
+        },
+      });
       return;
     }
 
@@ -4362,11 +4730,7 @@ export const App: React.FC = () => {
   const handleAddNodeLink = async (link: string) => {
     if (!daemonClient.isConnected()) return;
     if (link.includes('77.239.127.114') || link.includes(COMMUNITY_PUBLIC_NODE_ID)) {
-      try {
-        window.localStorage.removeItem(DISMISSED_COMMUNITY_NODE_KEY);
-      } catch {
-        // Ignore storage errors.
-      }
+      persistClientPrefs({ dismissedCommunityNode: false });
     }
     const evs = await daemonClient.sendCommand({
       type: 'connect_node_url',
@@ -4429,22 +4793,24 @@ export const App: React.FC = () => {
       nodeId === COMMUNITY_PUBLIC_NODE_ID ||
       removedNode?.address.includes('77.239.127.114')
     ) {
-      try {
-        window.localStorage.setItem(DISMISSED_COMMUNITY_NODE_KEY, '1');
-      } catch {
-        // Ignore storage errors.
-      }
+      persistClientPrefs({ dismissedCommunityNode: true });
     }
+    // Optimistically remove from UI right away so clicks feel instant
+    const filtered = nodesRef.current.filter((n) => n.id !== nodeId);
+    nodesRef.current = filtered;
+    setNodes(filtered);
+    publishedKpNodesRef.current.delete(nodeId);
+
     if (!daemonClient.isConnected()) {
-      setNodes((prev) => prev.filter((n) => n.id !== nodeId));
       notify(locale === 'en' ? 'Node disconnected' : 'Нода отключена');
       return;
     }
     const evs = await daemonClient.sendCommand({ type: 'remove_known_node', node_id: nodeId });
     if (!evs.some((e) => e.type === 'error')) {
-      publishedKpNodesRef.current.delete(nodeId);
       await hydrateFromDaemon();
       notify(locale === 'en' ? 'Node disconnected' : 'Нода отключена');
+    } else {
+      await hydrateFromDaemon();
     }
   };
 
@@ -4472,7 +4838,7 @@ export const App: React.FC = () => {
       return;
     }
     setUpdateBusy('checking');
-    const currentAppVer = getDesktopBootstrap()?.appVersion ?? '0.1.9';
+    const currentAppVer = getDesktopBootstrap()?.appVersion ?? '0.1.10';
     try {
       const evs = await daemonClient.sendCommand(
         { type: 'check_for_updates' },
@@ -4614,7 +4980,13 @@ export const App: React.FC = () => {
         activeGuildId={activeGuild?.id ?? null}
         dmUnreadTotal={dmUnreadTotal}
         externalNodesCount={externalNodesCount}
-        onSelectDmMode={() => setMode('dm')}
+        onSelectDmMode={() => {
+          if (mode === 'dm') {
+            setActiveDmId(null);
+          } else {
+            setMode('dm');
+          }
+        }}
         onSelectGuild={(guildId) => {
           setMode('guild');
           setActiveGuildId(guildId);
@@ -4633,13 +5005,12 @@ export const App: React.FC = () => {
         }}
         onOpenNodes={() => setShowNodesModal(true)}
         onLockApp={() => {
-          stopScreenShare(false);
-          communityNodeEnsuredRef.current = false;
-          onlinePeersRef.current = new Set();
+          resetSessionState();
           if (daemonClient.isConnected()) {
-            void daemonClient.sendCommand({ type: 'lock_profile' });
+            void daemonClient
+              .sendCommand({ type: 'lock_profile' })
+              .then(() => refreshLocalProfiles());
           }
-          setSecretUnlocked(false);
           setLocked(true);
         }}
       />
@@ -4665,6 +5036,7 @@ export const App: React.FC = () => {
         peerVolumes={currentUser.privacySettings.peer_volumes}
         onChangeAudioPreset={(preset) => {
           setAudioPreset(preset);
+          persistClientPrefs({ audioPreset: preset });
           notify(t('toastAudioPresetUpdated'));
         }}
         onChangeStreamPreset={handleSelectStreamPreset}
@@ -4752,22 +5124,29 @@ export const App: React.FC = () => {
           notify(t('toastPinUpdated'));
         }}
         onRenameFriendLocal={(peerId, currentName) => {
-          const next = window.prompt(t('toastLocalRenamePrompt'), currentName);
-          if (next === null) return;
-          const alias = next.trim() || null;
-          if (daemonClient.isConnected() && isHex64(peerId)) {
-            void daemonClient.sendCommand({
-              type: 'rename_local',
-              item: { kind: 'friend', rune_id: peerId },
-              alias,
-            });
-          }
-          setContacts((prev) =>
-            prev.map((c) =>
-              c.id === peerId ? { ...c, petname: alias ?? undefined } : c,
-            ),
-          );
-          notify(t('toastLocalRenameSaved'));
+          openPromptModal({
+            title: t('toastLocalRenamePrompt'),
+            placeholder: currentName,
+            defaultValue: currentName,
+            confirmLabel: locale === 'en' ? 'Save' : 'Сохранить',
+            allowEmpty: true,
+            onSubmit: (next) => {
+              const alias = next.trim() || null;
+              if (daemonClient.isConnected() && isHex64(peerId)) {
+                void daemonClient.sendCommand({
+                  type: 'rename_local',
+                  item: { kind: 'friend', rune_id: peerId },
+                  alias,
+                });
+              }
+              setContacts((prev) =>
+                prev.map((c) =>
+                  c.id === peerId ? { ...c, petname: alias ?? undefined } : c,
+                ),
+              );
+              notify(t('toastLocalRenameSaved'));
+            },
+          });
         }}
         onBlockFriend={(peerId) => {
           if (daemonClient.isConnected() && isHex64(peerId)) {
@@ -4939,14 +5318,26 @@ export const App: React.FC = () => {
         onToggleAntiSpyBlur={() => setAntiSpyBlur((b) => !b)}
         onForceEnableAntiSpyBlur={() => setAntiSpyBlur(true)}
         onBurnSuperSecret={(burnForBoth) => {
-          if (daemonClient.isConnected() && activeDm?.peerRuneId && isHex64(activeDm.peerRuneId)) {
+          const burnedId = activeDm?.id;
+          const peerId = activeDm?.peerRuneId;
+          if (daemonClient.isConnected() && peerId && isHex64(peerId)) {
             void daemonClient.sendCommand({
               type: 'close_super_secret_session',
-              peer: activeDm.peerRuneId,
+              peer: peerId,
               burn_for_both: burnForBoth,
             });
           }
-          setMessagesByScope((prev) => ({ ...prev, [currentScopeId]: [] }));
+          if (burnedId) {
+            setDmChats((prev) => prev.filter((c) => c.id !== burnedId));
+            setMessagesByScope((prev) => {
+              const next = { ...prev };
+              delete next[burnedId];
+              return next;
+            });
+            setActiveDmId((curr) => (curr === burnedId ? null : curr));
+          } else {
+            setMessagesByScope((prev) => ({ ...prev, [currentScopeId]: [] }));
+          }
           notify(burnForBoth ? t('toastBurnedBoth') : t('toastBurnedLocal'));
         }}
         onDowngradeChatPrivacy={handleDowngradeActiveChat}
@@ -4973,7 +5364,13 @@ export const App: React.FC = () => {
         onResolveAttachmentUrl={handleResolveAttachmentUrl}
         onEditMessage={handleEditMessage}
         onDeleteMessage={handleDeleteMessage}
-        onToggleMembers={() => setShowMembers((v) => !v)}
+        onToggleMembers={() =>
+          setShowMembers((v) => {
+            const next = !v;
+            persistClientPrefs({ showMembers: next });
+            return next;
+          })
+        }
         onNotify={notify}
       />
 
@@ -5047,7 +5444,13 @@ export const App: React.FC = () => {
           }}
           onAddDevice={handleAddDevice}
           onRevokeDevice={handleRevokeDevice}
-          onToggleAntiSpyDefault={() => setAntiSpyBlur((b) => !b)}
+          onToggleAntiSpyDefault={() =>
+            setAntiSpyBlur((b) => {
+              const next = !b;
+              persistClientPrefs({ antiSpyBlurDefault: next });
+              return next;
+            })
+          }
           onUpdatePrivacySettings={handleUpdatePrivacySettings}
           onUnblockContact={(peerId) => {
             if (daemonClient.isConnected() && isHex64(peerId)) {
@@ -5115,18 +5518,32 @@ export const App: React.FC = () => {
                 policy,
               });
               if (duressPassword) {
-                const primary = window.prompt(
-                  locale === 'en'
-                    ? 'Confirm current device password to set duress password:'
-                    : 'Подтвердите текущий пароль устройства для установки экстренного пароля:',
-                );
-                if (primary) {
-                  await daemonClient.sendCommand({
-                    type: 'set_duress_password',
-                    primary_password: primary,
-                    duress_password: duressPassword,
-                  });
-                }
+                openPromptModal({
+                  title:
+                    locale === 'en'
+                      ? 'Confirm device password'
+                      : 'Подтвердите пароль устройства',
+                  description:
+                    locale === 'en'
+                      ? 'Enter your current device password to activate the duress password.'
+                      : 'Введите текущий пароль устройства для установки экстренного пароля.',
+                  placeholder: locale === 'en' ? 'Current password' : 'Текущий пароль',
+                  inputType: 'password',
+                  confirmLabel: locale === 'en' ? 'Confirm' : 'Подтвердить',
+                  onSubmit: async (primary) => {
+                    if (!primary) return;
+                    const evs = await daemonClient.sendCommand({
+                      type: 'set_duress_password',
+                      primary_password: primary,
+                      duress_password: duressPassword,
+                    });
+                    if (!evs.some((e) => e.type === 'error')) {
+                      handleUpdateProfile({ wipePolicy: policy, duressPassword });
+                      notify(t('toastWipePolicySaved'));
+                    }
+                  },
+                });
+                return;
               }
             }
             handleUpdateProfile({ wipePolicy: policy, duressPassword });
@@ -5141,16 +5558,18 @@ export const App: React.FC = () => {
                 confirm_password: confirmPassword,
               });
               if (evs.some((e) => e.type === 'error')) return;
+              resetSessionState();
               await refreshLocalProfiles();
+            } else {
+              resetSessionState();
             }
-            setProfileOverlaySection(null);
-            setSecretUnlocked(false);
             setLocked(true);
             notify(deleteEverywhere ? t('toastDeletedEverywhere') : t('toastDeletedLocal'));
           }}
           onConnectDaemon={(cfg) => handleConnectDaemon(cfg, false)}
           onDisconnectDaemon={handleDisconnectDaemon}
           onAddNodeLink={handleAddNodeLink}
+          onRemoveNode={handleRemoveNode}
           onOpenNodes={() => setShowNodesModal(true)}
           onSaveUpdateSettings={handleSaveUpdateSettings}
           onCheckForUpdates={handleCheckForUpdates}
@@ -6022,6 +6441,73 @@ export const App: React.FC = () => {
           onMigrateGuildNode={handleMigrateGuildNode}
           onNotify={notify}
         />
+      )}
+
+      {promptModal && (
+        <div className="modal-backdrop" onClick={() => setPromptModal(null)}>
+          <form
+            className="modal-card"
+            style={{ maxWidth: 420 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!promptModal.allowEmpty && !promptInputValue.trim()) return;
+              const current = promptModal;
+              const val = promptInputValue;
+              setPromptModal(null);
+              void current.onSubmit(val);
+            }}
+          >
+            <div className="modal-head">
+              <h2 className="modal-title">{promptModal.title}</h2>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setPromptModal(null)}
+                aria-label={t('close')}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            {promptModal.description && (
+              <p
+                style={{
+                  margin: '0 0 12px',
+                  fontSize: 13,
+                  color: 'var(--text-secondary)',
+                  lineHeight: 1.45,
+                }}
+              >
+                {promptModal.description}
+              </p>
+            )}
+            <input
+              className="field-input"
+              type={promptModal.inputType ?? 'text'}
+              value={promptInputValue}
+              onChange={(e) => setPromptInputValue(e.target.value)}
+              placeholder={promptModal.placeholder}
+              autoFocus
+              style={{ width: '100%', height: 38, marginBottom: 16 }}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setPromptModal(null)}
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={!promptModal.allowEmpty && !promptInputValue.trim()}
+              >
+                {promptModal.confirmLabel ?? (locale === 'en' ? 'OK' : 'Готово')}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {confirmDeleteChat && (

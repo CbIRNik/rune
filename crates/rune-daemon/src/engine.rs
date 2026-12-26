@@ -158,8 +158,8 @@ pub struct DaemonEngine {
     /// Still-sealed `PrivacyLevel::Secret` P2P messages/group envelopes that arrived while
     /// the local `Secret` layer was locked; decrypted & persisted only after `Secret` unlock.
     pending_secret_inbox: Vec<IncomingP2pEvent>,
-    /// RAM-only `SuperSecret` sub-chat IDs (`chat_id -> peer`, NEVER persisted to disk!).
-    ephemeral_super_secret_chats: HashMap<ChatId, RuneId>,
+    /// RAM-only `SuperSecret` sub-chat records (`chat_id -> DmChatRecord`, NEVER persisted to disk!).
+    ephemeral_super_secret_chats: HashMap<ChatId, DmChatRecord>,
     /// Multi-device voice tracker enforcing strictly 1 active `DeviceId` per `RuneId`.
     voice_tracker: VoiceRoomTracker,
     /// Monotonic local `VoiceState` sequence counter for this device.
@@ -206,6 +206,12 @@ impl DaemonEngine {
 
     pub fn node_client(&self) -> NodeHttpClient {
         self.node_client.clone()
+    }
+
+    /// Returns currently active RAM-only `SuperSecret` sub-chats for UI snapshot hydration
+    /// (strictly in-memory — NEVER persisted to SQLite).
+    pub fn ephemeral_super_secret_chats(&self) -> Vec<DmChatRecord> {
+        self.ephemeral_super_secret_chats.values().cloned().collect()
     }
 
     /// Pre-signs a lock-free RAM-only presence query for `peers` across all external known nodes.
@@ -271,6 +277,16 @@ impl DaemonEngine {
         self.updater.settings_event()
     }
 
+    pub async fn save_client_prefs(&self, prefs_json: &str) -> Result<(), DaemonError> {
+        self.profiles
+            .save_client_prefs_json(prefs_json, unix_now())
+            .await
+    }
+
+    pub async fn load_client_prefs(&self) -> Result<Option<String>, DaemonError> {
+        self.profiles.load_client_prefs_json().await
+    }
+
     pub async fn update_update_settings(
         &mut self,
         mode: &str,
@@ -284,6 +300,13 @@ impl DaemonEngine {
             seed_updates_p2p,
             custom_manifest_url,
         )?;
+        if self.profiles.active_session().is_some()
+            && let Ok(json) = serde_json::to_string(self.updater.settings())
+        {
+            self.profiles
+                .save_update_settings_json(&json, unix_now())
+                .await?;
+        }
         self.sync_p2p_release_seeder().await;
         Ok(ev)
     }
@@ -391,6 +414,11 @@ impl DaemonEngine {
     }
 
     async fn start_session_subsystems(&mut self) -> Result<(), DaemonError> {
+        // Strictly tear down & wipe any prior session's runtime subsystems/caches first
+        // so zero state (MLS, P2P, peer_addrs, pending secret inbox, SuperSecret chats,
+        // voice tracker, or updater settings) can ever cross between profiles.
+        self.stop_session_subsystems().await;
+
         let (rune_id, device_id, dev_copy, guild_ids, group_ids) = {
             let s = self
                 .profiles
@@ -407,6 +435,15 @@ impl DaemonEngine {
                 grps,
             )
         };
+
+        // Load this profile's DEK-encrypted update settings (or clean defaults for a fresh account).
+        if let Ok(Some(raw_upd)) = self.profiles.load_update_settings_json().await
+            && let Ok(parsed) = serde_json::from_str::<rune_updater::UpdateSettings>(&raw_upd)
+        {
+            self.updater.set_settings(parsed);
+        } else {
+            self.updater.reset_to_default_settings();
+        }
 
         self.mls_groups.clear();
         self.mls_group_dms.clear();
@@ -428,9 +465,6 @@ impl DaemonEngine {
             self.persist_mls_state().await?;
         }
 
-        if let Some(old_p2p) = self.p2p.take() {
-            old_p2p.shutdown().await;
-        }
         let (p2p, rx) = DaemonP2p::bind(rune_id, &dev_copy, self.p2p_bind_addr, vec![]).await?;
         p2p.configure_release_seeder(
             self.updater.cache().clone(),
@@ -452,7 +486,9 @@ impl DaemonEngine {
         self.ephemeral_super_secret_chats.clear();
         self.voice_tracker = VoiceRoomTracker::new();
         self.voice_session_seq = 0;
+        self.peer_addrs.clear();
         self.profile_fetch_ts.clear();
+        self.updater.reset_to_default_settings();
         if let Some(p2p) = self.p2p.take() {
             p2p.shutdown().await;
         }
@@ -738,7 +774,14 @@ impl DaemonEngine {
         preferred_node: Option<&NodeEndpoint>,
     ) -> Result<(), DaemonError> {
         if let (Some(p2p), Some(addr)) = (self.p2p.as_ref(), self.peer_addrs.get(peer).cloned())
-            && matches!(p2p.send_request(addr, req).await, Ok(PeerWireResponse::Ack))
+            && matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(600),
+                    p2p.send_request(addr, req),
+                )
+                .await,
+                Ok(Ok(PeerWireResponse::Ack))
+            )
         {
             return Ok(());
         }
@@ -976,7 +1019,8 @@ impl DaemonEngine {
 
         if chat_level == PrivacyLevel::SuperSecret {
             // SuperSecret sub-chats live STRICTLY in RAM — never written to SQLite!
-            self.ephemeral_super_secret_chats.insert(chat_id, *peer);
+            self.ephemeral_super_secret_chats
+                .insert(chat_id, record.clone());
             if let Some(s) = self.profiles.active_session_mut() {
                 s.super_secret_sessions.entry(*peer).or_default();
             }
@@ -1160,32 +1204,90 @@ impl DaemonEngine {
         member: &RuneId,
         group_node: Option<&NodeEndpoint>,
     ) -> Result<Vec<u8>, DaemonError> {
-        let node = if let Some(n) = group_node {
-            n.clone()
-        } else {
-            self.profiles
-                .active_session()
-                .and_then(|s| s.social_graph.friends.get(member))
-                .and_then(|f| f.routing_hints.first().cloned())
-                .or_else(|| {
-                    self.profiles
-                        .active_session()
-                        .and_then(|s| s.social_graph.known_nodes.first().cloned())
-                })
-                .ok_or_else(|| {
-                    DaemonError::Network("no node available to claim member KeyPackage".into())
-                })?
-        };
-        let kp_res = {
+        let (candidates, member_label) = {
             let s = self
                 .profiles
                 .active_session()
                 .ok_or(DaemonError::ProfileLocked)?;
-            self.node_client
-                .claim_key_package(&node, &s.identity, member, None)
-                .await
+            let mut nodes: Vec<NodeEndpoint> = Vec::new();
+            let mut push_unique = |ep: NodeEndpoint| {
+                if ep.api_url.is_some() && !nodes.iter().any(|n| n.node_id == ep.node_id) {
+                    nodes.push(ep);
+                }
+            };
+            if let Some(n) = group_node {
+                push_unique(n.clone());
+            }
+            for n in s.social_graph.known_nodes.iter().filter(|n| !is_loopback_node(n)) {
+                push_unique(n.clone());
+            }
+            if let Some(f) = s.social_graph.friends.get(member) {
+                for n in f.routing_hints.iter().filter(|n| !is_loopback_node(n)) {
+                    push_unique(n.clone());
+                }
+            }
+            // Loopback fallback (primarily for local integration tests)
+            for n in &s.social_graph.known_nodes {
+                push_unique(n.clone());
+            }
+            if let Some(f) = s.social_graph.friends.get(member) {
+                for n in &f.routing_hints {
+                    push_unique(n.clone());
+                }
+            }
+            let label = s
+                .social_graph
+                .friends
+                .get(member)
+                .map(|f| {
+                    f.petname
+                        .clone()
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or_else(|| f.display_name.clone())
+                })
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("{}…", &member.to_hex()[..10]));
+            (nodes, label)
         };
-        self.handle_node_result(kp_res).await
+
+        if candidates.is_empty() {
+            return Err(DaemonError::Network(
+                "no node available to claim member KeyPackage".into(),
+            ));
+        }
+
+        let mut saw_no_key_packages = false;
+        let mut last_err: Option<DaemonError> = None;
+        for node in candidates {
+            let kp_res = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                self.node_client
+                    .claim_key_package(&node, &s.identity, member, None)
+                    .await
+            };
+            match self.handle_node_result(kp_res).await {
+                Ok(kp) => return Ok(kp),
+                Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
+                Err(DaemonError::RemoteNode { status: 404, .. }) => {
+                    saw_no_key_packages = true;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if saw_no_key_packages {
+            return Err(DaemonError::InvalidState(format!(
+                "У участника «{member_label}» нет активных MLS KeyPackage на общих нодах — попросите его открыть Rune и подключить ту же ноду"
+            )));
+        }
+        Err(last_err.unwrap_or_else(|| {
+            DaemonError::Network("failed to claim member KeyPackage from any connected node".into())
+        }))
     }
 
     /// Creates a Group DM in 1 click with `Common`, `Shadow`, or `Secret` privacy.
@@ -1794,7 +1896,8 @@ impl DaemonEngine {
 
     pub async fn remove_friend(&mut self, peer: &RuneId) -> Result<(), DaemonError> {
         self.profiles.burn_super_secret_session(peer);
-        self.ephemeral_super_secret_chats.retain(|_, p| p != peer);
+        self.ephemeral_super_secret_chats
+            .retain(|_, rec| rec.peer != *peer);
         {
             let s = self
                 .profiles
@@ -1909,6 +2012,10 @@ impl DaemonEngine {
                         .petname = alias;
                 }
                 SidebarItemRef::DmChat { chat_id } => {
+                    if let Some(ephem) = self.ephemeral_super_secret_chats.get_mut(&chat_id) {
+                        ephem.local_alias = alias;
+                        return Ok(());
+                    }
                     s.social_graph
                         .dm_chats
                         .get_mut(&chat_id)
@@ -2666,6 +2773,13 @@ impl DaemonEngine {
                 .active_session_mut()
                 .ok_or(DaemonError::ProfileLocked)?;
             s.social_graph.known_nodes.retain(|n| n.node_id != node_id);
+            s.social_graph
+                .vault_config
+                .manual_nodes
+                .retain(|n| n.node_id != node_id);
+            for g in s.social_graph.guilds.values_mut() {
+                g.backup_nodes.retain(|n| n.node_id != node_id);
+            }
         }
         self.profiles.save_active_social_graph(unix_now()).await
     }
@@ -3291,17 +3405,10 @@ impl DaemonEngine {
             version: saved_cfg.version,
         });
 
-        // 2. Claim member's single-use KeyPackage from node.
-        let kp_res = {
-            let s = self
-                .profiles
-                .active_session()
-                .ok_or(DaemonError::ProfileLocked)?;
-            self.node_client
-                .claim_key_package(&node, &s.identity, member, None)
-                .await
-        };
-        let member_kp = self.handle_node_result(kp_res).await?;
+        // 2. Claim member's single-use KeyPackage (checks guild primary node + all connected nodes).
+        let member_kp = self
+            .claim_member_key_package_for_group(member, Some(&node))
+            .await?;
 
         // 3. MLS add_members -> Commit + Welcome + updated GroupInfo.
         let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
@@ -5081,7 +5188,11 @@ impl DaemonEngine {
                 .ok_or_else(|| DaemonError::InvalidState("friend missing X25519 pubkey".into()))?;
             let node = resolve_peer_mailbox_node(&s.social_graph, peer, None);
             let resolved_level = if let Some(cid) = chat_id {
-                if self.ephemeral_super_secret_chats.get(&cid) == Some(peer) {
+                if self
+                    .ephemeral_super_secret_chats
+                    .get(&cid)
+                    .is_some_and(|rec| rec.peer == *peer)
+                {
                     PrivacyLevel::SuperSecret
                 } else if let Some(rec) = s.social_graph.dm_chats.get(&cid) {
                     if rec.peer != *peer {
@@ -5546,7 +5657,8 @@ impl DaemonEngine {
         burn_for_both: bool,
     ) -> Result<(), DaemonError> {
         self.profiles.burn_super_secret_session(peer);
-        self.ephemeral_super_secret_chats.retain(|_, p| p != peer);
+        self.ephemeral_super_secret_chats
+            .retain(|_, rec| rec.peer != *peer);
         if burn_for_both
             && let Some((my_id, sig, now)) = self.profiles.active_session().map(|s| {
                 let now = unix_now();
@@ -5605,8 +5717,19 @@ impl DaemonEngine {
                 }
                 let now = unix_now();
                 if chat_level == PrivacyLevel::SuperSecret {
-                    self.ephemeral_super_secret_chats
-                        .insert(chat_id, sender_rune_id);
+                    self.ephemeral_super_secret_chats.insert(
+                        chat_id,
+                        DmChatRecord {
+                            chat_id,
+                            peer: sender_rune_id,
+                            chat_level: PrivacyLevel::SuperSecret,
+                            title: title.clone(),
+                            local_alias: None,
+                            pinned: false,
+                            sort_order: 0,
+                            created_at: now,
+                        },
+                    );
                     if let Some(s) = self.profiles.active_session_mut() {
                         s.super_secret_sessions.entry(sender_rune_id).or_default();
                     }
@@ -6185,7 +6308,7 @@ impl DaemonEngine {
                     }
                     self.profiles.burn_super_secret_session(&sender_rune_id);
                     self.ephemeral_super_secret_chats
-                        .retain(|_, p| *p != sender_rune_id);
+                        .retain(|_, rec| rec.peer != sender_rune_id);
                     let _ = self.events_tx.send(DaemonEvent::SuperSecretBurned {
                         peer: sender_rune_id,
                     });
@@ -6261,14 +6384,28 @@ impl DaemonEngine {
                             continue;
                         };
                         let chat_level = if let Some(cid) = wb.chat_id {
-                            if self.ephemeral_super_secret_chats.get(&cid) == Some(&sender_rune_id)
+                            if self
+                                .ephemeral_super_secret_chats
+                                .get(&cid)
+                                .is_some_and(|rec| rec.peer == sender_rune_id)
                             {
                                 PrivacyLevel::SuperSecret
                             } else if let Some(rec) = s.social_graph.dm_chats.get(&cid) {
                                 rec.chat_level
                             } else if privacy_level == PrivacyLevel::SuperSecret {
-                                self.ephemeral_super_secret_chats
-                                    .insert(cid, sender_rune_id);
+                                self.ephemeral_super_secret_chats.insert(
+                                    cid,
+                                    DmChatRecord {
+                                        chat_id: cid,
+                                        peer: sender_rune_id,
+                                        chat_level: PrivacyLevel::SuperSecret,
+                                        title: None,
+                                        local_alias: None,
+                                        pinned: false,
+                                        sort_order: 0,
+                                        created_at: timestamp,
+                                    },
+                                );
                                 s.super_secret_sessions.entry(sender_rune_id).or_default();
                                 created_chat_event = Some(DaemonEvent::DmChatCreated {
                                     chat_id: cid,

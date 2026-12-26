@@ -358,6 +358,7 @@ export interface WorkspaceSnapshotWire {
   guilds: GuildSnapshotWire[];
   group_configs: GroupConfigWire[];
   user_profiles: UserProfileCardWire[];
+  client_prefs_json?: string | null;
 }
 
 export type ClientCommand =
@@ -590,6 +591,7 @@ export type ClientCommand =
       peer_owner: string | null;
     }
   | { type: 'update_vault_config'; config: VaultConfigWire }
+  | { type: 'save_client_prefs'; prefs_json: string }
   | { type: 'export_profile_backup'; backup_password: string }
   | { type: 'get_update_settings' }
   | {

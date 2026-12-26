@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $DistDir = Join-Path $RootDir "dist"
-$Version = if ($env:RUNE_VERSION) { $env:RUNE_VERSION } else { "0.1.9" }
+$Version = if ($env:RUNE_VERSION) { $env:RUNE_VERSION } else { "0.1.10" }
 $Arch = "x86_64"
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null

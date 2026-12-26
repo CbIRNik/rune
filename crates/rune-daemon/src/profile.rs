@@ -337,6 +337,8 @@ impl ProfileManager {
             .save_encrypted_social_graph(profile_id, &g_nonce, &g_ct, now)
             .await?;
 
+        // Explicitly burn/zeroize any prior unlocked session before activating the new profile.
+        self.lock_profile();
         self.active = Some(UnlockedProfileSession {
             profile_id,
             display_name,
@@ -512,6 +514,8 @@ impl ProfileManager {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(row.created_at);
+                // Explicitly burn/zeroize any prior unlocked session before switching profiles.
+                self.lock_profile();
                 self.active = Some(UnlockedProfileSession {
                     profile_id: row.profile_id,
                     display_name: row.display_name.clone(),
@@ -549,6 +553,78 @@ impl ProfileManager {
         self.storage
             .save_encrypted_social_graph(session.profile_id, &nonce, &ct, now)
             .await
+    }
+
+    /// Encrypts and persists per-profile UI preferences JSON using the active profile's unique DEK
+    /// with profile-bound AAD (strictly isolated per account, zero plaintext in localStorage).
+    pub async fn save_client_prefs_json(
+        &self,
+        prefs_json: &str,
+        now: i64,
+    ) -> Result<(), DaemonError> {
+        const MAX_CLIENT_PREFS_BYTES: usize = 64 * 1024;
+        if prefs_json.len() > MAX_CLIENT_PREFS_BYTES {
+            return Err(DaemonError::InvalidState(
+                "client preferences payload exceeds 64 KiB limit".into(),
+            ));
+        }
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let aad = format!("rune.client_prefs.v1:{}", session.profile_id);
+        let raw = Zeroizing::new(prefs_json.as_bytes().to_vec());
+        let (nonce, ct) = session.dek.encrypt(&raw, aad.as_bytes())?;
+        self.storage
+            .save_encrypted_client_prefs(session.profile_id, &nonce, &ct, now)
+            .await
+    }
+
+    /// Loads and decrypts per-profile UI preferences JSON for the active unlocked profile only.
+    pub async fn load_client_prefs_json(&self) -> Result<Option<String>, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let Some((nonce, ct)) = self
+            .storage
+            .load_encrypted_client_prefs(session.profile_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let aad = format!("rune.client_prefs.v1:{}", session.profile_id);
+        let plain = Zeroizing::new(session.dek.decrypt(&nonce, &ct, aad.as_bytes())?);
+        let s = String::from_utf8(plain.to_vec())
+            .map_err(|e| DaemonError::InvalidState(format!("invalid client prefs utf8: {e}")))?;
+        Ok(Some(s))
+    }
+
+    /// Encrypts and persists per-profile auto-update settings using the active profile's unique DEK
+    /// with profile-bound AAD (never written to a shared plaintext file across accounts).
+    pub async fn save_update_settings_json(
+        &self,
+        settings_json: &str,
+        now: i64,
+    ) -> Result<(), DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let aad = format!("rune.update_settings.v1:{}", session.profile_id);
+        let raw = Zeroizing::new(settings_json.as_bytes().to_vec());
+        let (nonce, ct) = session.dek.encrypt(&raw, aad.as_bytes())?;
+        self.storage
+            .save_encrypted_update_settings(session.profile_id, &nonce, &ct, now)
+            .await
+    }
+
+    /// Loads and decrypts per-profile auto-update settings for the active unlocked profile only.
+    pub async fn load_update_settings_json(&self) -> Result<Option<String>, DaemonError> {
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let Some((nonce, ct)) = self
+            .storage
+            .load_encrypted_update_settings(session.profile_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let aad = format!("rune.update_settings.v1:{}", session.profile_id);
+        let plain = Zeroizing::new(session.dek.decrypt(&nonce, &ct, aad.as_bytes())?);
+        let s = String::from_utf8(plain.to_vec())
+            .map_err(|e| DaemonError::InvalidState(format!("invalid update settings utf8: {e}")))?;
+        Ok(Some(s))
     }
 
     /// Locks the active profile, zeroizing DEK, IdentityKey, SecretLayerKey, and all SuperSecret RAM buffers.

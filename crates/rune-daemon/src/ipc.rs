@@ -768,12 +768,15 @@ async fn dispatch_command_inner(
             }
             Ok(vec![DaemonEvent::PeerPresence { online }])
         }
-        other => dispatch_locked_command(engine, other, include_broadcast).await,
+        other => {
+            dispatch_locked_command(engine, update_ctx_cache, other, include_broadcast).await
+        }
     }
 }
 
 async fn dispatch_locked_command(
     engine: &Arc<Mutex<DaemonEngine>>,
+    update_ctx_cache: Option<&Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>>,
     cmd: ClientCommand,
     include_broadcast: bool,
 ) -> Result<Vec<DaemonEvent>, DaemonError> {
@@ -811,6 +814,9 @@ async fn dispatch_locked_command(
             let created = eng
                 .create_account(display_name, &local_password, hidden, words, "Local Device")
                 .await?;
+            if let Some(c) = update_ctx_cache {
+                *c.write().await = None;
+            }
             if include_broadcast {
                 Ok(vec![DaemonEvent::AccountCreated {
                     profile_id: created.profile_id,
@@ -838,6 +844,9 @@ async fn dispatch_locked_command(
                     vault_node.as_ref(),
                 )
                 .await?;
+            if let Some(c) = update_ctx_cache {
+                *c.write().await = None;
+            }
             Ok(vec![DaemonEvent::ProfileUnlocked {
                 profile_id,
                 rune_id,
@@ -847,44 +856,53 @@ async fn dispatch_locked_command(
         ClientCommand::UnlockProfile {
             profile_id,
             password,
-        } => match eng.unlock_profile(profile_id, &password).await? {
-            ProfileUnlockResult::Unlocked {
-                profile_id,
-                rune_id,
-                display_name,
-            } => {
-                if include_broadcast {
-                    Ok(vec![DaemonEvent::ProfileUnlocked {
-                        profile_id,
-                        rune_id,
-                        display_name,
-                    }])
-                } else {
-                    Ok(vec![])
-                }
+        } => {
+            let res = eng.unlock_profile(profile_id, &password).await?;
+            if let Some(c) = update_ctx_cache {
+                *c.write().await = None;
             }
-            ProfileUnlockResult::DuressWiped { .. } => {
-                if include_broadcast {
-                    Ok(vec![DaemonEvent::AccountWiped {
-                        reason: "duress wipe".into(),
-                    }])
-                } else {
-                    Ok(vec![])
+            match res {
+                ProfileUnlockResult::Unlocked {
+                    profile_id,
+                    rune_id,
+                    display_name,
+                } => {
+                    if include_broadcast {
+                        Ok(vec![DaemonEvent::ProfileUnlocked {
+                            profile_id,
+                            rune_id,
+                            display_name,
+                        }])
+                    } else {
+                        Ok(vec![])
+                    }
                 }
-            }
-            ProfileUnlockResult::MaxAttemptsWiped { .. } => {
-                if include_broadcast {
-                    Ok(vec![DaemonEvent::AccountWiped {
-                        reason: "max wrong password attempts".into(),
-                    }])
-                } else {
-                    Ok(vec![])
+                ProfileUnlockResult::DuressWiped { .. } => {
+                    if include_broadcast {
+                        Ok(vec![DaemonEvent::AccountWiped {
+                            reason: "duress wipe".into(),
+                        }])
+                    } else {
+                        Ok(vec![])
+                    }
                 }
+                ProfileUnlockResult::MaxAttemptsWiped { .. } => {
+                    if include_broadcast {
+                        Ok(vec![DaemonEvent::AccountWiped {
+                            reason: "max wrong password attempts".into(),
+                        }])
+                    } else {
+                        Ok(vec![])
+                    }
+                }
+                ProfileUnlockResult::InvalidPassword { .. } => Err(DaemonError::InvalidPassword),
             }
-            ProfileUnlockResult::InvalidPassword { .. } => Err(DaemonError::InvalidPassword),
-        },
+        }
         ClientCommand::LockProfile => {
             eng.lock_profile().await;
+            if let Some(c) = update_ctx_cache {
+                *c.write().await = None;
+            }
             if include_broadcast {
                 Ok(vec![DaemonEvent::ProfileLocked])
             } else {
@@ -948,6 +966,9 @@ async fn dispatch_locked_command(
                     .await?;
             } else {
                 eng.delete_from_this_device(&confirm_password).await?;
+            }
+            if let Some(c) = update_ctx_cache {
+                *c.write().await = None;
             }
             if include_broadcast {
                 Ok(vec![DaemonEvent::AccountWiped {
@@ -2143,6 +2164,12 @@ async fn dispatch_locked_command(
                 bytes_b64: base64::engine::general_purpose::STANDARD.encode(raw),
             }])
         }
+        ClientCommand::SaveClientPrefs { prefs_json } => {
+            eng.save_client_prefs(&prefs_json).await?;
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "save_client_prefs".into(),
+            }])
+        }
         ClientCommand::GetUpdateSettings => Ok(vec![eng.get_update_settings()]),
         ClientCommand::UpdateUpdateSettings {
             mode,
@@ -2153,6 +2180,9 @@ async fn dispatch_locked_command(
             let ev = eng
                 .update_update_settings(&mode, auto_check, seed_updates_p2p, custom_manifest_url)
                 .await?;
+            if let Some(c) = update_ctx_cache {
+                *c.write().await = None;
+            }
             Ok(vec![ev])
         }
         ClientCommand::CheckForUpdates => {
@@ -2234,7 +2264,7 @@ async fn build_workspace_snapshot(eng: &DaemonEngine) -> Result<WorkspaceSnapsho
         bio,
         device_cert,
         secret_layer_unlocked,
-        social_graph,
+        mut social_graph,
     ) = {
         let s = eng
             .profiles()
@@ -2250,6 +2280,10 @@ async fn build_workspace_snapshot(eng: &DaemonEngine) -> Result<WorkspaceSnapsho
             s.social_graph.clone(),
         )
     };
+    // Include active RAM-only `SuperSecret` chats in the live UI snapshot (still NEVER written to SQLite).
+    for ephem in eng.ephemeral_super_secret_chats() {
+        social_graph.dm_chats.entry(ephem.chat_id).or_insert(ephem);
+    }
 
     let row = eng
         .profiles()
@@ -2365,6 +2399,8 @@ async fn build_workspace_snapshot(eng: &DaemonEngine) -> Result<WorkspaceSnapsho
         .p2p_addr()
         .and_then(|a| serde_json::to_string(&a).ok());
 
+    let client_prefs_json = eng.load_client_prefs().await?;
+
     Ok(WorkspaceSnapshot {
         profile_id,
         rune_id,
@@ -2380,6 +2416,7 @@ async fn build_workspace_snapshot(eng: &DaemonEngine) -> Result<WorkspaceSnapsho
         guilds,
         group_configs,
         user_profiles,
+        client_prefs_json,
     })
 }
 

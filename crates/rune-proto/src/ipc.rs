@@ -134,6 +134,9 @@ pub struct WorkspaceSnapshot {
     pub guilds: Vec<GuildSnapshot>,
     pub group_configs: Vec<GroupConfig>,
     pub user_profiles: Vec<UserProfileCard>,
+    /// DEK-encrypted per-profile UI preferences JSON (strictly isolated per `profile_id`).
+    #[serde(default)]
+    pub client_prefs_json: Option<String>,
 }
 
 /// Commands issued by UI clients (Web UI / `gpui` / CLI) to `rune-daemon`.
@@ -579,6 +582,10 @@ pub enum ClientCommand {
     /// Updates encrypted vault replication settings (`Disabled` / `Manual` / `Auto` / `AutoAndManual`).
     UpdateVaultConfig {
         config: VaultConfig,
+    },
+    /// Saves DEK-encrypted per-profile UI preferences JSON (never stored in shared plaintext localStorage).
+    SaveClientPrefs {
+        prefs_json: String,
     },
     /// Exports a password-encrypted `.rune-profile` backup encoded in Base64.
     ExportProfileBackup {

@@ -186,6 +186,7 @@ export interface HydratedWorkspaceState {
   secretUnlocked: boolean;
   contactRuneLink: string;
   p2pAddrJson: string | null;
+  clientPrefsJson: string | null;
 }
 
 export function hydrateWorkspaceSnapshot(
@@ -221,26 +222,16 @@ export function hydrateWorkspaceSnapshot(
     devices: [selfDevice],
   };
 
-  // Build known nodes list in persisted priority order (index 0 = Primary node for guilds, DMs, groups).
-  // Loopback (127.0.0.1 / localhost) endpoints are excluded since gray loopback nodes cannot route friend traffic.
+  // Build connected nodes list strictly from `known_nodes` in persisted priority order
+  // (index 0 = Primary node for guilds, DMs, groups). Loopback (127.0.0.1 / localhost) endpoints
+  // are excluded, and explicitly removed nodes are NEVER resurrected from old guild/vault refs.
   const nodeMap = new Map<string, NodeEndpointWire>();
   for (const ep of snap.social_graph.known_nodes ?? []) {
     if (!isLoopbackEndpoint(ep)) {
       nodeMap.set(ep.node_id, ep);
     }
   }
-  for (const g of snap.guilds) {
-    if (!isLoopbackEndpoint(g.primary_node) && !nodeMap.has(g.primary_node.node_id)) {
-      nodeMap.set(g.primary_node.node_id, g.primary_node);
-    }
-    for (const b of g.backup_nodes) {
-      if (!isLoopbackEndpoint(b) && !nodeMap.has(b.node_id)) nodeMap.set(b.node_id, b);
-    }
-  }
   const vaultManual = snap.social_graph.vault_config?.manual_nodes ?? [];
-  for (const vn of vaultManual) {
-    if (!isLoopbackEndpoint(vn) && !nodeMap.has(vn.node_id)) nodeMap.set(vn.node_id, vn);
-  }
 
   const orderedNodes = Array.from(nodeMap.values());
   const nodes = orderedNodes.map((ep, idx) =>
@@ -476,6 +467,7 @@ export function hydrateWorkspaceSnapshot(
     secretUnlocked: snap.secret_layer_unlocked,
     contactRuneLink: snap.contact_rune_link,
     p2pAddrJson: snap.p2p_addr_json,
+    clientPrefsJson: snap.client_prefs_json ?? null,
   };
 }
 
