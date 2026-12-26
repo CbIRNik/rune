@@ -212,7 +212,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: taiki-e/install-action@cargo-ndk
+      - name: Install cargo-ndk
+        run: cargo install --locked cargo-ndk
 
       - name: Download built web assets
         uses: actions/download-artifact@v4
@@ -225,8 +226,8 @@ jobs:
           RUNE_ANDROID_KEYSTORE_B64: ${{ secrets.RUNE_ANDROID_KEYSTORE_B64 }}
         run: |
           if [ -n "$RUNE_ANDROID_KEYSTORE_B64" ]; then
-            echo "$RUNE_ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/rune-release.jks"
-            echo "RUNE_ANDROID_KEYSTORE=$RUNNER_TEMP/rune-release.jks" >> "$GITHUB_ENV"
+            echo "$RUNE_ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/rune-release.p12"
+            echo "RUNE_ANDROID_KEYSTORE=$RUNNER_TEMP/rune-release.p12" >> "$GITHUB_ENV"
           fi
 
       - name: Build and package Android ARM64 APK

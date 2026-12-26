@@ -27,7 +27,7 @@ mkdir -p "$WEB_ASSETS_DIR"
 cp -R "${ROOT_DIR}/apps/web/dist/." "$WEB_ASSETS_DIR/"
 
 if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
-  for base in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do
+  for base in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk" "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do
     if [[ -n "$base" && -d "$base/ndk" ]]; then
       LATEST_NDK="$(ls -1 "$base/ndk" | sort -V | tail -n 1 || true)"
       if [[ -n "$LATEST_NDK" ]]; then
