@@ -2588,7 +2588,6 @@ impl DaemonEngine {
                                 .or_insert(st);
                         }
                     }
-                    break;
                 }
                 Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
                 Err(_) => continue,
@@ -2626,6 +2625,7 @@ impl DaemonEngine {
         if nodes.is_empty() {
             return Err(DaemonError::Network("no connected node available for call signaling".into()));
         }
+        let mut delivered_any = false;
         let mut last_err = None;
         for node in &nodes {
             let res = {
@@ -2638,10 +2638,13 @@ impl DaemonEngine {
                     .await
             };
             match self.handle_node_result(res).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => delivered_any = true,
                 Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
                 Err(e) => last_err = Some(e),
             }
+        }
+        if delivered_any {
+            return Ok(());
         }
         Err(last_err.unwrap_or_else(|| DaemonError::Network("failed to deliver call signal".into())))
     }

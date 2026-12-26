@@ -1,0 +1,352 @@
+//! Embedded Rust runtime (`librune_android.so`) for the native Android Rune shell.
+//!
+//! Runs the exact same E2EE `rune-daemon` (`openmls`, `iroh` QUIC, `argon2`, `sqlx` SQLite,
+//! hybrid Ed25519+BLAKE3 updater) and a loopback static UI server inside the Android
+//! `ForegroundService` process, communicating with `MainActivity`'s `WebView` strictly over
+//! loopback HTTP/WS authenticated by a fresh per-boot 256-bit Bearer token.
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, mpsc},
+};
+
+use axum::{
+    Router,
+    extract::State,
+    http::{HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use rune_core::lock::KdfParams;
+use rune_daemon::{
+    engine::DaemonEngine,
+    ipc::{IpcConfig, IpcState, bind_loopback_tcp, build_ipc_router, generate_and_save_ipc_token},
+    storage::DaemonStorage,
+};
+use serde::Serialize;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidBootstrapPayload {
+    pub ui_url: String,
+    pub base_url: String,
+    pub token: String,
+    pub app_version: String,
+}
+
+struct AndroidRuntimeHandle {
+    bootstrap: AndroidBootstrapPayload,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AndroidRuntimeHandle {
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.join_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+static RUNTIME_SLOT: OnceLock<Mutex<Option<AndroidRuntimeHandle>>> = OnceLock::new();
+static LOG_INIT: OnceLock<()> = OnceLock::new();
+
+fn runtime_slot() -> &'static Mutex<Option<AndroidRuntimeHandle>> {
+    RUNTIME_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    let rel_path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    if rel_path.split('/').any(|seg| seg == ".." || seg.contains('\\')) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let candidate = web_root.join(rel_path);
+    let target = match candidate.canonicalize() {
+        Ok(canon) if canon.starts_with(web_root.as_ref()) && canon.is_file() => canon,
+        _ => {
+            if Path::new(rel_path).extension().is_some() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            web_root.join("index.html")
+        }
+    };
+
+    match tokio::fs::read(&target).await {
+        Ok(bytes) => {
+            let mut resp = Response::new(axum::body::Body::from(bytes));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(mime_type_for_path(&target)),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            );
+            resp
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Starts (or idempotently returns) the embedded Android loopback `rune-daemon` + web host.
+pub fn start_embedded_android_daemon(
+    data_dir: PathBuf,
+    web_dir: PathBuf,
+) -> Result<AndroidBootstrapPayload, String> {
+    LOG_INIT.get_or_init(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+            .try_init();
+    });
+
+    let mut guard = runtime_slot()
+        .lock()
+        .map_err(|_| "runtime mutex poisoned".to_string())?;
+    if let Some(existing) = guard.as_ref() {
+        return Ok(existing.bootstrap.clone());
+    }
+
+    let canon_web = web_dir
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize web_dir {}: {e}", web_dir.display()))?;
+    if !canon_web.join("index.html").is_file() {
+        return Err(format!(
+            "web assets missing index.html at {}",
+            canon_web.display()
+        ));
+    }
+
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<AndroidBootstrapPayload, String>>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    let join_handle = std::thread::Builder::new()
+        .name("rune-android-daemon".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("tokio runtime init failed: {e}")));
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                let daemon_dir = data_dir.join("daemon");
+                if let Err(e) = std::fs::create_dir_all(&daemon_dir) {
+                    let _ = ready_tx.send(Err(format!("create daemon dir failed: {e}")));
+                    return;
+                }
+
+                let db_path = daemon_dir.join("daemon.db");
+                let token_path = daemon_dir.join("ipc.token");
+
+                let storage = match DaemonStorage::open(&db_path).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("open SQLite daemon.db failed: {e}")));
+                        return;
+                    }
+                };
+                let token = match generate_and_save_ipc_token(&token_path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("generate IPC token failed: {e}")));
+                        return;
+                    }
+                };
+
+                let engine = Arc::new(AsyncMutex::new(DaemonEngine::new(
+                    storage,
+                    KdfParams::production(),
+                    Some(SocketAddr::from(([0, 0, 0, 0], 0))),
+                )));
+
+                let (ui_listener, ui_addr) = match bind_loopback_tcp(0).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("bind UI loopback failed: {e}")));
+                        return;
+                    }
+                };
+                let ui_origin = format!("http://127.0.0.1:{}", ui_addr.port());
+
+                let (ipc_listener, ipc_addr) = match bind_loopback_tcp(0).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("bind IPC loopback failed: {e}")));
+                        return;
+                    }
+                };
+                let ipc_base = format!("http://127.0.0.1:{}", ipc_addr.port());
+
+                let ipc_cfg = IpcConfig::default_for_port(ipc_addr.port(), vec![ui_origin.clone()]);
+                let ipc_router =
+                    build_ipc_router(IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg));
+
+                let ui_router = Router::new()
+                    .fallback(get(serve_static_asset))
+                    .with_state(Arc::new(canon_web));
+
+                let ipc_task = tokio::spawn(async move {
+                    let _ = axum::serve(ipc_listener, ipc_router).await;
+                });
+                let ui_task = tokio::spawn(async move {
+                    let _ = axum::serve(ui_listener, ui_router).await;
+                });
+
+                let payload = AndroidBootstrapPayload {
+                    ui_url: ui_origin,
+                    base_url: ipc_base,
+                    token: token.to_string(),
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
+                };
+                let _ = ready_tx.send(Ok(payload));
+
+                let _ = shutdown_rx.await;
+                ipc_task.abort();
+                ui_task.abort();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    async {
+                        engine.lock().await.lock_profile().await;
+                    },
+                )
+                .await;
+                let _ = std::fs::remove_file(&token_path);
+            });
+        })
+        .map_err(|e| format!("failed to spawn android daemon thread: {e}"))?;
+
+    let bootstrap = ready_rx
+        .recv()
+        .map_err(|_| "android daemon exited before becoming ready".to_string())??;
+
+    *guard = Some(AndroidRuntimeHandle {
+        bootstrap: bootstrap.clone(),
+        shutdown_tx: Some(shutdown_tx),
+        join_handle: Some(join_handle),
+    });
+
+    Ok(bootstrap)
+}
+
+/// Gracefully shuts down the embedded Android `rune-daemon`, clearing RAM presence and locking keys.
+pub fn stop_embedded_android_daemon() {
+    if let Ok(mut guard) = runtime_slot().lock()
+        && let Some(mut handle) = guard.take()
+    {
+        handle.shutdown();
+    }
+}
+
+#[cfg(target_os = "android")]
+mod jni_bridge {
+    use std::path::PathBuf;
+
+    use jni::{
+        JNIEnv,
+        objects::{JClass, JString},
+        sys::jstring,
+    };
+
+    use super::{start_embedded_android_daemon, stop_embedded_android_daemon};
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_rune_app_NativeDaemon_startDaemon<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        data_dir: JString<'local>,
+        web_dir: JString<'local>,
+    ) -> jstring {
+        let data_str: String = match env.get_string(&data_dir) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                let err_json = serde_json::json!({ "error": format!("invalid data_dir: {e}") }).to_string();
+                return env
+                    .new_string(err_json)
+                    .map(|s| s.into_raw())
+                    .unwrap_or(std::ptr::null_mut());
+            }
+        };
+        let web_str: String = match env.get_string(&web_dir) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                let err_json = serde_json::json!({ "error": format!("invalid web_dir: {e}") }).to_string();
+                return env
+                    .new_string(err_json)
+                    .map(|s| s.into_raw())
+                    .unwrap_or(std::ptr::null_mut());
+            }
+        };
+
+        let json = match start_embedded_android_daemon(PathBuf::from(data_str), PathBuf::from(web_str)) {
+            Ok(payload) => serde_json::to_string(&payload)
+                .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string()),
+            Err(err) => serde_json::json!({ "error": err }).to_string(),
+        };
+
+        env.new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_rune_app_NativeDaemon_stopDaemon(
+        _env: JNIEnv<'_>,
+        _class: JClass<'_>,
+    ) {
+        stop_embedded_android_daemon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mime_types_cover_spa_assets() {
+        assert_eq!(mime_type_for_path(Path::new("index.html")), "text/html; charset=utf-8");
+        assert_eq!(mime_type_for_path(Path::new("app.js")), "application/javascript; charset=utf-8");
+        assert_eq!(mime_type_for_path(Path::new("style.css")), "text/css; charset=utf-8");
+    }
+}

@@ -1,0 +1,81 @@
+import java.io.File
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+val runeVersionName = System.getenv("RUNE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.11"
+val runeVersionCode = System.getenv("RUNE_VERSION_CODE")?.toIntOrNull() ?: run {
+    val parts = runeVersionName.split(".")
+    val major = parts.getOrNull(0)?.toIntOrNull() ?: 0
+    val minor = parts.getOrNull(1)?.toIntOrNull() ?: 1
+    val patch = parts.getOrNull(2)?.toIntOrNull() ?: 11
+    major * 10000 + minor * 100 + patch
+}
+
+android {
+    namespace = "dev.rune.app"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "dev.rune.app"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = runeVersionCode
+        versionName = runeVersionName
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        val ksPath = System.getenv("RUNE_ANDROID_KEYSTORE")?.takeIf { it.isNotBlank() }
+        if (ksPath != null && File(ksPath).isFile) {
+            create("release") {
+                storeFile = File(ksPath)
+                storeType = "PKCS12"
+                storePassword = System.getenv("RUNE_ANDROID_STORE_PASS") ?: ""
+                keyAlias = System.getenv("RUNE_ANDROID_KEY_ALIAS") ?: "rune"
+                keyPassword = System.getenv("RUNE_ANDROID_KEY_PASS")
+                    ?: System.getenv("RUNE_ANDROID_STORE_PASS")
+                    ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            isShrinkResources = false
+            val relSigning = signingConfigs.findByName("release")
+            signingConfig = relSigning ?: signingConfigs.getByName("debug")
+        }
+        debug {
+            isDebuggable = true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.activity:activity-ktx:1.9.3")
+    implementation("androidx.webkit:webkit:1.12.1")
+}

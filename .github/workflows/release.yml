@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.10)'
+        description: 'Release tag (e.g. v0.1.11)'
         required: true
-        default: 'v0.1.10'
+        default: 'v0.1.11'
 
 permissions:
   contents: write
@@ -191,8 +191,63 @@ jobs:
           name: release-windows
           path: dist/Rune-*-windows-*.zip
 
+  build-android:
+    needs: [meta, build-web]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@cargo-ndk
+
+      - name: Download built web assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+      - name: Prepare Android release keystore (if configured)
+        env:
+          RUNE_ANDROID_KEYSTORE_B64: ${{ secrets.RUNE_ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$RUNE_ANDROID_KEYSTORE_B64" ]; then
+            echo "$RUNE_ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/rune-release.jks"
+            echo "RUNE_ANDROID_KEYSTORE=$RUNNER_TEMP/rune-release.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build and package Android ARM64 APK
+        env:
+          SKIP_WEB_BUILD: '1'
+          RUNE_VERSION: ${{ needs.meta.outputs.version }}
+          RUNE_ANDROID_STORE_PASS: ${{ secrets.RUNE_ANDROID_STORE_PASS }}
+          RUNE_ANDROID_KEY_ALIAS: ${{ secrets.RUNE_ANDROID_KEY_ALIAS }}
+          RUNE_ANDROID_KEY_PASS: ${{ secrets.RUNE_ANDROID_KEY_PASS }}
+        run: |
+          chmod +x ./packaging/android/build-android.sh
+          ./packaging/android/build-android.sh
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/Rune-*-android-*.apk
+
   publish-release:
-    needs: [meta, build-web, build-macos, build-linux, build-windows]
+    needs: [meta, build-web, build-macos, build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -208,7 +263,7 @@ jobs:
         working-directory: release-assets
         run: |
           shopt -s nullglob
-          sha256sum -- *.dmg *.deb *.tar.gz *.zip > SHA256SUMS.txt
+          sha256sum -- *.dmg *.deb *.tar.gz *.zip *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Sign latest.json manifest (when RUNE_RELEASE_SIGNING_KEY secret is configured)
@@ -252,6 +307,7 @@ jobs:
           - **Linux (Portable Desktop + CLI):** \`Rune-${VER}-linux-x86_64.tar.gz\`
           - **Linux (Self-Hosted Headless Node):** \`rune-node-${VER}-linux-x86_64.tar.gz\`
           - **Windows (x86_64 Portable Desktop + CLI):** \`Rune-${VER}-windows-x86_64.zip\`
+          - **Android (ARM64 APK — без Google Play):** \`Rune-${VER}-android-arm64.apk\`
           - **Universal (Cross-Platform Web UI + Runner):** \`Rune-${VER}-universal.tar.gz\` / \`Rune-${VER}-universal.zip\`
           - **Контрольные суммы:** \`SHA256SUMS.txt\`
 

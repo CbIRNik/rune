@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Obsidian & Gold Geometric Rune Crystal -->
+    <path
+        android:fillColor="#14110B"
+        android:strokeColor="#D5B263"
+        android:strokeWidth="2.4"
+        android:pathData="M54,22 L76,42 L68,78 L54,86 L40,78 L32,42 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E8C97F"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M54,32 L54,76 M54,36 L67,48 L54,58 L67,72" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#A08447"
+        android:strokeWidth="1.6"
+        android:pathData="M41,48 L54,36 M41,62 L54,52" />
+</vector>

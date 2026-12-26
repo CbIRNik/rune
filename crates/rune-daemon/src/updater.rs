@@ -88,6 +88,12 @@ impl DaemonUpdater {
             let _ = fs::remove_file(legacy_path);
         }
         let settings = UpdateSettings::default();
+        #[cfg(target_os = "android")]
+        let cache_dir = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("updates-cache");
+        #[cfg(not(target_os = "android"))]
         let cache_dir = default_update_cache_dir();
         let cache = ReleaseCache::open(cache_dir.clone()).unwrap_or_else(|_| {
             let fallback = db_path
@@ -306,40 +312,55 @@ impl DaemonUpdater {
             backup_database_before_update(storage.db_path(), &self.current_version)
                 .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
 
-        // 2. Launch detached helper (or Finder fallback on App Translocation / read-only volume)
-        let outcome = spawn_detached_updater(&staged, &artifact.blake3, &artifact.sha256)
-            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
-
-        match outcome {
-            ApplyLaunchOutcome::HelperSpawned {
-                helper_pid,
-                target_path,
-            } => {
-                if let Some(tx) = &self.apply_shutdown_tx {
-                    let _ = tx.try_send(manifest.version.clone());
-                }
-                Ok(DaemonEvent::UpdateApplying {
-                    version: manifest.version.clone(),
-                    mode: "atomic_swap".into(),
-                    detail: format!(
-                        "DB backup saved at {}; updater helper (PID {helper_pid}) replacing {}",
-                        backup_path.display(),
-                        target_path.display()
-                    ),
-                })
-            }
-            ApplyLaunchOutcome::ManualFallbackOpened {
-                artifact_path,
-                reason,
-            } => Ok(DaemonEvent::UpdateApplying {
+        // On Android, return the verified APK path so the Kotlin shell launches the native
+        // system APK installer via FileProvider + ACTION_INSTALL_PACKAGE.
+        #[cfg(target_os = "android")]
+        {
+            let _ = backup_path;
+            return Ok(DaemonEvent::UpdateApplying {
                 version: manifest.version.clone(),
-                mode: "manual_finder".into(),
-                detail: format!(
-                    "{reason} (DB backup: {}; opened {})",
-                    backup_path.display(),
-                    artifact_path.display()
-                ),
-            }),
+                mode: "android_apk".into(),
+                detail: staged.display().to_string(),
+            });
+        }
+
+        // 2. Launch detached helper (or Finder fallback on App Translocation / read-only volume)
+        #[cfg(not(target_os = "android"))]
+        {
+            let outcome = spawn_detached_updater(&staged, &artifact.blake3, &artifact.sha256)
+                .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+
+            match outcome {
+                ApplyLaunchOutcome::HelperSpawned {
+                    helper_pid,
+                    target_path,
+                } => {
+                    if let Some(tx) = &self.apply_shutdown_tx {
+                        let _ = tx.try_send(manifest.version.clone());
+                    }
+                    Ok(DaemonEvent::UpdateApplying {
+                        version: manifest.version.clone(),
+                        mode: "atomic_swap".into(),
+                        detail: format!(
+                            "DB backup saved at {}; updater helper (PID {helper_pid}) replacing {}",
+                            backup_path.display(),
+                            target_path.display()
+                        ),
+                    })
+                }
+                ApplyLaunchOutcome::ManualFallbackOpened {
+                    artifact_path,
+                    reason,
+                } => Ok(DaemonEvent::UpdateApplying {
+                    version: manifest.version.clone(),
+                    mode: "manual_finder".into(),
+                    detail: format!(
+                        "{reason} (DB backup: {}; opened {})",
+                        backup_path.display(),
+                        artifact_path.display()
+                    ),
+                }),
+            }
         }
     }
 }

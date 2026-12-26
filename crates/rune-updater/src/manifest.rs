@@ -302,12 +302,22 @@ pub fn current_platform_artifact_keys() -> &'static [&'static str] {
     {
         &["windows-x86_64-zip"]
     }
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        &["android-arm64-apk", "android-universal-apk"]
+    }
+    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
+    {
+        &["android-x86_64-apk", "android-universal-apk"]
+    }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "aarch64"),
         all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "android", target_arch = "aarch64"),
+        all(target_os = "android", target_arch = "x86_64"),
     )))]
     {
         &["universal-tar"]
@@ -580,6 +590,12 @@ pub fn infer_artifact_key(filename: &str) -> Option<&'static str> {
         Some("linux-aarch64-tar")
     } else if lower.ends_with("-windows-x86_64.zip") {
         Some("windows-x86_64-zip")
+    } else if lower.ends_with("-android-arm64.apk") || lower.ends_with("-android-aarch64.apk") {
+        Some("android-arm64-apk")
+    } else if lower.ends_with("-android-x86_64.apk") {
+        Some("android-x86_64-apk")
+    } else if lower.ends_with("-android-universal.apk") || lower.ends_with("-android.apk") {
+        Some("android-universal-apk")
     } else if lower.ends_with("-universal.tar.gz") {
         Some("universal-tar")
     } else {

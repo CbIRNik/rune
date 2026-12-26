@@ -1,16 +1,23 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   HeadphoneOff,
   Headphones,
+  LayoutGrid,
   Maximize2,
   MessageSquare,
   Mic,
   MicOff,
+  Minimize2,
   MonitorUp,
   PhoneOff,
   Radio,
   Shield,
+  SlidersHorizontal,
+  Square,
   UserPlus,
+  Video,
+  VideoOff,
   Volume2,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -27,6 +34,7 @@ export interface VoiceStageParticipant {
   muted: boolean;
   deafened: boolean;
   screenSharing: boolean;
+  cameraOn: boolean;
   speaking: boolean;
   connectionState?: RTCPeerConnectionState;
 }
@@ -42,6 +50,17 @@ export interface OutgoingCallInfo {
   startedAt: number;
 }
 
+interface StageFeed {
+  key: string;
+  kind: 'screen' | 'camera';
+  isSelf: boolean;
+  peerId: string;
+  label: string;
+  shortLabel: string;
+  stream: MediaStream;
+  mirror?: boolean;
+}
+
 interface VoiceRoomStageProps {
   roomLabel: string;
   isGuildVoiceChannel: boolean;
@@ -49,69 +68,59 @@ interface VoiceRoomStageProps {
   participants: VoiceStageParticipant[];
   remoteMedia: Record<string, RemotePeerMedia>;
   localScreenStream: MediaStream | null;
+  localCameraStream: MediaStream | null;
   micMuted: boolean;
   deafened: boolean;
+  micAvailable: boolean;
+  micError: string | null;
   screenSharing: boolean;
+  cameraEnabled: boolean;
   peerVolumes: Record<string, number>;
   invitableContacts: Contact[];
   onShowChat: () => void;
   onToggleMic: () => void;
+  onRetryMic: () => void;
   onToggleDeafen: () => void;
+  onToggleCamera: () => void;
   onOpenScreenShare: () => void;
+  onStopScreenShare: () => void;
+  onUnlockAudio: () => void;
   onLeaveVoice: () => void;
   onCancelOutgoingCall: () => void;
   onSetPeerVolume: (peerId: string, volume: number) => void;
   onInviteToCall: (contact: Contact) => void;
 }
 
-const StageVideoTile: React.FC<{
+const LiveVideoElement: React.FC<{
   stream: MediaStream;
-  label: string;
+  className?: string;
   muted?: boolean;
-}> = ({ stream, label, muted = false }) => {
-  const { locale } = useI18n();
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  mirror?: boolean;
+  videoRefOut?: React.MutableRefObject<HTMLVideoElement | null>;
+}> = ({ stream, className, muted = true, mirror = false, videoRefOut }) => {
+  const internalRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
-    const el = videoRef.current;
+    const el = internalRef.current;
+    if (videoRefOut) videoRefOut.current = el;
     if (!el) return;
     el.srcObject = stream;
     void el.play().catch(() => {});
     return () => {
       if (el.srcObject === stream) el.srcObject = null;
+      if (videoRefOut && videoRefOut.current === el) videoRefOut.current = null;
     };
-  }, [stream]);
+  }, [stream, videoRefOut]);
 
   return (
-    <div className="voice-full-video-card">
-      <div className="voice-full-video-head">
-        <span className="stream-live-pill">
-          <span className="stream-live-dot" />
-          <span>{label}</span>
-        </span>
-        <button
-          type="button"
-          className="icon-btn"
-          style={{ width: 28, height: 28 }}
-          onClick={() => {
-            const el = videoRef.current;
-            if (el && typeof el.requestFullscreen === 'function') {
-              void el.requestFullscreen().catch(() => {});
-            }
-          }}
-          title={locale === 'en' ? 'Fullscreen' : 'На весь экран'}
-        >
-          <Maximize2 size={13.5} />
-        </button>
-      </div>
-      <video
-        ref={videoRef}
-        className="voice-full-video-el"
-        autoPlay
-        playsInline
-        muted={muted}
-      />
-    </div>
+    <video
+      ref={internalRef}
+      className={className}
+      style={mirror ? { transform: 'scaleX(-1)' } : undefined}
+      autoPlay
+      playsInline
+      muted={muted}
+    />
   );
 };
 
@@ -129,15 +138,23 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   participants,
   remoteMedia,
   localScreenStream,
+  localCameraStream,
   micMuted,
   deafened,
+  micAvailable,
+  micError,
   screenSharing,
+  cameraEnabled,
   peerVolumes,
   invitableContacts,
   onShowChat,
   onToggleMic,
+  onRetryMic,
   onToggleDeafen,
+  onToggleCamera,
   onOpenScreenShare,
+  onStopScreenShare,
+  onUnlockAudio,
   onLeaveVoice,
   onCancelOutgoingCall,
   onSetPeerVolume,
@@ -146,8 +163,11 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const { locale } = useI18n();
   const [showInvitePopover, setShowInvitePopover] = useState(false);
   const [volumeOpenId, setVolumeOpenId] = useState<string | null>(null);
+  const [focusedFeedKey, setFocusedFeedKey] = useState<string | null>(null);
+  const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [ringNow, setRingNow] = useState(() => Date.now());
   const stageRootRef = useRef<HTMLElement | null>(null);
+  const focusedVideoRef = useRef<HTMLVideoElement | null>(null);
   const inviteMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -168,25 +188,205 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     return () => window.removeEventListener('mousedown', onDown);
   }, [showInvitePopover]);
 
-  const remoteVideos = Object.values(remoteMedia).filter(
-    (m): m is RemotePeerMedia & { videoStream: MediaStream } => Boolean(m.videoStream),
+  const peerNameMap = useMemo(
+    () => new Map(participants.map((p) => [p.id, p.displayName])),
+    [participants],
   );
-  const peerNameMap = new Map(participants.map((p) => [p.id, p.displayName]));
-  const hasAnyVideo = remoteVideos.length > 0 || Boolean(localScreenStream);
+  const selfParticipant = participants.find((p) => p.isSelf);
+
+  // Build unified list of ALL live video feeds in the room (screens + cameras, local + remote)
+  const allFeeds = useMemo<StageFeed[]>(() => {
+    const list: StageFeed[] = [];
+
+    for (const rm of Object.values(remoteMedia)) {
+      const name = peerNameMap.get(rm.peerId) ?? `${rm.peerId.slice(0, 8)}…`;
+      if (rm.screenStream) {
+        list.push({
+          key: `remote:${rm.peerId}:screen`,
+          kind: 'screen',
+          isSelf: false,
+          peerId: rm.peerId,
+          label: `${name} · ${locale === 'en' ? 'Screen' : 'Экран'}`,
+          shortLabel: `${name} (${locale === 'en' ? 'Screen' : 'Экран'})`,
+          stream: rm.screenStream,
+        });
+      }
+      if (rm.cameraStream) {
+        list.push({
+          key: `remote:${rm.peerId}:camera`,
+          kind: 'camera',
+          isSelf: false,
+          peerId: rm.peerId,
+          label: `${name} · ${locale === 'en' ? 'Camera' : 'Камера'}`,
+          shortLabel: `${name} (${locale === 'en' ? 'Cam' : 'Камера'})`,
+          stream: rm.cameraStream,
+        });
+      }
+    }
+
+    if (localScreenStream) {
+      list.push({
+        key: 'local:screen',
+        kind: 'screen',
+        isSelf: true,
+        peerId: selfParticipant?.id ?? 'self',
+        label: locale === 'en' ? 'Your Screen · LIVE' : 'Ваш экран · LIVE',
+        shortLabel: locale === 'en' ? 'Your Screen' : 'Ваш экран',
+        stream: localScreenStream,
+      });
+    }
+
+    if (localCameraStream) {
+      list.push({
+        key: 'local:camera',
+        kind: 'camera',
+        isSelf: true,
+        peerId: selfParticipant?.id ?? 'self',
+        label: locale === 'en' ? 'Your Camera' : 'Ваша камера',
+        shortLabel: locale === 'en' ? 'Your Cam' : 'Ваша камера',
+        stream: localCameraStream,
+        mirror: true,
+      });
+    }
+
+    return list;
+  }, [localCameraStream, localScreenStream, locale, peerNameMap, remoteMedia, selfParticipant?.id]);
+
+  // If the currently focused stream stopped, return cleanly to Room Grid
+  useEffect(() => {
+    if (focusedFeedKey && !allFeeds.some((f) => f.key === focusedFeedKey)) {
+      setFocusedFeedKey(null);
+    }
+  }, [allFeeds, focusedFeedKey]);
+
+  const focusedFeed = focusedFeedKey
+    ? (allFeeds.find((f) => f.key === focusedFeedKey) ?? null)
+    : null;
+  const screenFeeds = allFeeds.filter((f) => f.kind === 'screen');
+  const hasAnyVideo = allFeeds.length > 0;
+
+  // Sync native OS/WebKit fullscreen changes & allow Escape to exit stage fullscreen
+  useEffect(() => {
+    const syncFs = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      const nativeActive = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+      if (!nativeActive) {
+        setIsStageFullscreen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isStageFullscreen) {
+        setIsStageFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', syncFs);
+    document.addEventListener('webkitfullscreenchange', syncFs as EventListener);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFs);
+      document.removeEventListener('webkitfullscreenchange', syncFs as EventListener);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [isStageFullscreen]);
+
+  const requestElementFullscreen = (
+    el: (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null,
+  ): Promise<boolean> => {
+    if (!el) return Promise.resolve(false);
+    try {
+      if (typeof el.requestFullscreen === 'function') {
+        const res = el.requestFullscreen();
+        if (res && typeof res.then === 'function') {
+          return res.then(() => true).catch(() => false);
+        }
+        return Promise.resolve(true);
+      }
+      if (typeof el.webkitRequestFullscreen === 'function') {
+        const res = el.webkitRequestFullscreen();
+        if (res && typeof (res as Promise<void>).then === 'function') {
+          return (res as Promise<void>).then(() => true).catch(() => false);
+        }
+        return Promise.resolve(true);
+      }
+    } catch {
+      return Promise.resolve(false);
+    }
+    return Promise.resolve(false);
+  };
 
   const toggleFullscreenStage = () => {
-    const el = stageRootRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => {});
-    } else if (typeof el.requestFullscreen === 'function') {
-      void el.requestFullscreen().catch(() => {});
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const nativeEl = doc.fullscreenElement || doc.webkitFullscreenElement;
+    if (nativeEl) {
+      if (typeof doc.exitFullscreen === 'function') {
+        void doc.exitFullscreen().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === 'function') {
+        void doc.webkitExitFullscreen();
+      }
+      setIsStageFullscreen(false);
+      return;
+    }
+    if (isStageFullscreen) {
+      setIsStageFullscreen(false);
+      return;
+    }
+    // Always engage full-window stage mode immediately, AND also attempt native OS fullscreen
+    setIsStageFullscreen(true);
+    void requestElementFullscreen(
+      stageRootRef.current as
+        | (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+        | null,
+    );
+  };
+
+  const toggleFocusView = () => {
+    if (focusedFeed) {
+      setFocusedFeedKey(null);
+    } else if (allFeeds.length > 0) {
+      setFocusedFeedKey(allFeeds[0].key);
     }
   };
 
+  const getParticipantCameraFeed = (p: VoiceStageParticipant): StageFeed | null => {
+    const key = p.isSelf ? 'local:camera' : `remote:${p.id}:camera`;
+    return allFeeds.find((f) => f.key === key) ?? null;
+  };
+
+  const getParticipantScreenFeed = (p: VoiceStageParticipant): StageFeed | null => {
+    const key = p.isSelf ? 'local:screen' : `remote:${p.id}:screen`;
+    return allFeeds.find((f) => f.key === key) ?? null;
+  };
+
+  const renderConnectionBadge = (p: VoiceStageParticipant) => {
+    if (p.isSelf) return null;
+    const st = p.connectionState;
+    if (!st || st === 'new' || st === 'connecting') {
+      return (
+        <span className="voice-tile-badge" title="WebRTC ICE">
+          {locale === 'en' ? 'Connecting…' : 'Подключение…'}
+        </span>
+      );
+    }
+    if (st === 'failed' || st === 'disconnected') {
+      return (
+        <span className="voice-tile-badge danger" title={`WebRTC: ${st}`}>
+          {locale === 'en' ? 'Reconnecting…' : 'Переподключение…'}
+        </span>
+      );
+    }
+    return null;
+  };
+
   return (
-    <section ref={stageRootRef} className="voice-full-room">
-      {/* Top Bar: channel/call name on left, "Показать чат" toggle on right */}
+    <section
+      ref={stageRootRef}
+      className={`voice-full-room ${isStageFullscreen ? 'stage-fullscreen' : ''}`}
+      onClick={() => onUnlockAudio()}
+    >
+      {/* Top Bar */}
       <header className="voice-full-topbar">
         <div className="voice-full-topbar-left">
           <Volume2 size={16} color="var(--text-secondary)" />
@@ -207,18 +407,55 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                   : 'участников'}
             </span>
           )}
+          {!outgoingCall && !micAvailable && (
+            <button
+              type="button"
+              className="voice-mic-warn-pill"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRetryMic();
+              }}
+              title={
+                micError ||
+                (locale === 'en'
+                  ? 'Microphone unavailable — click to retry permission'
+                  : 'Микрофон недоступен — нажмите, чтобы повторить запрос')
+              }
+            >
+              <AlertTriangle size={11.5} />
+              <span>{locale === 'en' ? 'No mic · Retry' : 'Нет микрофона · Повторить'}</span>
+            </button>
+          )}
         </div>
 
         <div className="voice-full-topbar-right">
-          <button
-            type="button"
-            className="voice-chat-toggle-btn"
-            onClick={onShowChat}
-            title={locale === 'en' ? 'Switch to chat view' : 'Переключиться на чат'}
-          >
-            <MessageSquare size={14} />
-            <span>{locale === 'en' ? 'Show chat' : 'Показать чат'}</span>
-          </button>
+          {!outgoingCall && hasAnyVideo && (
+            <button
+              type="button"
+              className={`voice-chat-toggle-btn ${focusedFeed ? 'active-gold' : ''}`}
+              onClick={toggleFocusView}
+              title={
+                focusedFeed
+                  ? locale === 'en'
+                    ? 'Collapse to room grid'
+                    : 'Свернуть в сетку комнаты'
+                  : locale === 'en'
+                    ? 'Focus video'
+                    : 'Развернуть видео'
+              }
+            >
+              {focusedFeed ? <LayoutGrid size={14} /> : <Maximize2 size={14} />}
+              <span>
+                {focusedFeed
+                  ? locale === 'en'
+                    ? 'Room grid'
+                    : 'Сетка комнаты'
+                  : locale === 'en'
+                    ? 'Focus video'
+                    : 'Развернуть'}
+              </span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -258,60 +495,138 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                 : 'Ожидание ответа собеседника…'}
             </div>
           </div>
-        ) : (
+        ) : focusedFeed ? (
+          /* ==================== FOCUS STAGE VIEW ==================== */
           <>
-            {hasAnyVideo && (
-              <div className="voice-full-video-grid">
-                {remoteVideos.map((rm) => (
-                  <StageVideoTile
-                    key={rm.peerId}
-                    stream={rm.videoStream}
-                    label={`${peerNameMap.get(rm.peerId) ?? rm.peerId.slice(0, 8)} · ${locale === 'en' ? 'Screen' : 'Экран'}`}
-                  />
-                ))}
-                {localScreenStream && (
-                  <StageVideoTile
-                    stream={localScreenStream}
-                    label={locale === 'en' ? 'Your Screen · LIVE' : 'Ваш экран · LIVE'}
-                    muted
-                  />
-                )}
-              </div>
-            )}
+            <div className="voice-focus-shell">
+              <div className="voice-focus-head">
+                <div className="voice-feed-switcher">
+                  {allFeeds.map((feed) => {
+                    const isSelected = feed.key === focusedFeed.key;
+                    return (
+                      <button
+                        key={feed.key}
+                        type="button"
+                        className={`voice-feed-pill ${isSelected ? 'active' : ''}`}
+                        onClick={() => setFocusedFeedKey(feed.key)}
+                      >
+                        {feed.kind === 'screen' ? (
+                          <MonitorUp size={12} />
+                        ) : (
+                          <Video size={12} />
+                        )}
+                        <span>{feed.shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
 
-            <div
-              className={`voice-full-cards-grid ${hasAnyVideo ? 'compact-strip' : ''} ${
-                participants.length === 1 && !isGuildVoiceChannel ? 'single-card' : ''
-              }`}
-            >
+                <div className="voice-focus-actions">
+                  {focusedFeed.key === 'local:screen' && (
+                    <>
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn"
+                        onClick={onOpenScreenShare}
+                        title={locale === 'en' ? 'Stream quality' : 'Настройки стрима'}
+                      >
+                        <SlidersHorizontal size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn danger"
+                        onClick={onStopScreenShare}
+                        title={locale === 'en' ? 'Stop screen share' : 'Остановить стрим'}
+                      >
+                        <Square size={11.5} />
+                        <span>{locale === 'en' ? 'Stop' : 'Стоп'}</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="voice-focus-action-btn"
+                    onClick={() => setFocusedFeedKey(null)}
+                    title={locale === 'en' ? 'Collapse to room grid' : 'Свернуть в комнату'}
+                  >
+                    <Minimize2 size={13} />
+                    <span>{locale === 'en' ? 'Collapse' : 'Свернуть'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="voice-focus-action-btn"
+                    onClick={() => {
+                      void requestElementFullscreen(
+                        focusedVideoRef.current as
+                          | (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+                          | null,
+                      ).then((ok) => {
+                        if (!ok) setIsStageFullscreen((v) => !v);
+                      });
+                    }}
+                    title={locale === 'en' ? 'Fullscreen video' : 'На весь экран'}
+                  >
+                    <Maximize2 size={13} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="voice-focus-video-wrap">
+                <LiveVideoElement
+                  key={focusedFeed.key}
+                  stream={focusedFeed.stream}
+                  className="voice-focus-video-el"
+                  mirror={focusedFeed.mirror}
+                  videoRefOut={focusedVideoRef}
+                />
+              </div>
+            </div>
+
+            {/* Compact strip of participants & additional screens below the focused video */}
+            <div className="voice-full-cards-grid compact-strip">
               {participants.map((p) => {
+                const camFeed = getParticipantCameraFeed(p);
+                const scrFeed = getParticipantScreenFeed(p);
+                const isFocusedCam = camFeed && focusedFeed.key === camFeed.key;
                 const vol = peerVolumes[p.id] ?? 100;
                 const isVolOpen = !p.isSelf && volumeOpenId === p.id;
                 return (
                   <div
                     key={p.id}
-                    className={`voice-full-card ${p.speaking && !p.muted ? 'speaking' : ''} ${
-                      hasAnyVideo ? 'compact' : ''
-                    }`}
+                    className={`voice-full-card compact ${p.speaking && !p.muted ? 'speaking' : ''} ${
+                      camFeed ? 'has-video' : ''
+                    } ${isFocusedCam ? 'focused-tile' : ''}`}
                     onClick={() => {
-                      if (!p.isSelf) {
+                      if (camFeed) {
+                        setFocusedFeedKey(camFeed.key);
+                      } else if (scrFeed) {
+                        setFocusedFeedKey(scrFeed.key);
+                      } else if (!p.isSelf) {
                         setVolumeOpenId((curr) => (curr === p.id ? null : p.id));
                       }
                     }}
                   >
-                    <div
-                      className={`voice-full-card-avatar ${
-                        p.speaking && !p.muted ? 'speaking' : ''
-                      }`}
-                    >
-                      <AvatarMark
-                        name={p.displayName}
-                        crystalSeed={p.crystalSeed}
-                        avatarUrl={p.avatarUrl}
-                        size={hasAnyVideo ? 46 : 78}
-                        ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
+                    {camFeed ? (
+                      <LiveVideoElement
+                        stream={camFeed.stream}
+                        className="voice-card-bg-video"
+                        mirror={camFeed.mirror}
                       />
-                    </div>
+                    ) : (
+                      <div
+                        className={`voice-full-card-avatar ${
+                          p.speaking && !p.muted ? 'speaking' : ''
+                        }`}
+                      >
+                        <AvatarMark
+                          name={p.displayName}
+                          crystalSeed={p.crystalSeed}
+                          avatarUrl={p.avatarUrl}
+                          size={44}
+                          ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
+                        />
+                      </div>
+                    )}
 
                     <div className="voice-full-card-footer">
                       <span className="voice-full-name-pill">
@@ -322,25 +637,46 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                           </span>
                         )}
                       </span>
-
                       <span className="voice-full-status-pills">
-                        {p.screenSharing && (
-                          <span className="voice-tile-badge gold">
+                        {scrFeed && (
+                          <button
+                            type="button"
+                            className={`voice-tile-badge gold clickable ${
+                              focusedFeed.key === scrFeed.key ? 'active' : ''
+                            }`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setFocusedFeedKey(scrFeed.key);
+                            }}
+                            title={locale === 'en' ? 'Switch to screen' : 'Переключить на экран'}
+                          >
                             <MonitorUp size={10.5} />
-                            <span>{locale === 'en' ? 'Live' : 'Стрим'}</span>
-                          </span>
+                          </button>
+                        )}
+                        {!p.isSelf && (
+                          <button
+                            type="button"
+                            className="voice-status-icon-pill"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setVolumeOpenId((curr) => (curr === p.id ? null : p.id));
+                            }}
+                            title={locale === 'en' ? 'Volume' : 'Громкость'}
+                          >
+                            <Volume2 size={11.5} />
+                          </button>
                         )}
                         {p.deafened ? (
                           <span className="voice-status-icon-pill danger">
-                            <HeadphoneOff size={12.5} />
+                            <HeadphoneOff size={12} />
                           </span>
                         ) : p.muted ? (
                           <span className="voice-status-icon-pill muted">
-                            <MicOff size={12.5} />
+                            <MicOff size={12} />
                           </span>
                         ) : (
                           <span className="voice-status-icon-pill live">
-                            <Radio size={11.5} />
+                            <Radio size={11} />
                           </span>
                         )}
                       </span>
@@ -366,34 +702,229 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                   </div>
                 );
               })}
-
-              {/* Companion Invite Card when sitting alone in a Guild Voice Channel (like Discord!) */}
-              {isGuildVoiceChannel && participants.length === 1 && !hasAnyVideo && (
-                <div className="voice-full-card voice-full-invite-card">
-                  <div className="voice-invite-emblem">
-                    <UserPlus size={28} color="var(--gold-hover)" strokeWidth={1.6} />
-                  </div>
-                  <div className="voice-invite-caption">
-                    {locale === 'en'
-                      ? 'You are alone in this voice channel'
-                      : 'В голосовом канале пока никого нет'}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-ghost voice-invite-cta"
-                    onClick={() => setShowInvitePopover(true)}
-                  >
-                    <UserPlus size={14} color="var(--gold-hover)" />
-                    <span>
-                      {locale === 'en'
-                        ? 'Invite to voice chat'
-                        : 'Пригласить в голосовой чат'}
-                    </span>
-                  </button>
-                </div>
-              )}
             </div>
           </>
+        ) : (
+          /* ==================== ROOM GRID VIEW (default, nothing pinned!) ==================== */
+          <div
+            className={`voice-full-cards-grid ${
+              participants.length === 1 && screenFeeds.length === 0 && !isGuildVoiceChannel
+                ? 'single-card'
+                : ''
+            }`}
+          >
+            {/* Active Screen Shares appear as collapsible/expandable cards right in the room grid */}
+            {screenFeeds.map((feed) => (
+              <div
+                key={feed.key}
+                className="voice-full-card has-video screen-grid-card"
+                onClick={() => setFocusedFeedKey(feed.key)}
+                title={locale === 'en' ? 'Click to focus screen' : 'Нажмите, чтобы развернуть экран'}
+              >
+                <LiveVideoElement
+                  stream={feed.stream}
+                  className="voice-card-bg-video contain"
+                />
+                <div className="voice-card-top-overlay">
+                  <span className="stream-live-pill">
+                    <span className="stream-live-dot" />
+                    <span>{feed.label}</span>
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {feed.key === 'local:screen' && (
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn danger"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onStopScreenShare();
+                        }}
+                        title={locale === 'en' ? 'Stop screen share' : 'Остановить стрим'}
+                      >
+                        <Square size={11} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="voice-focus-action-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setFocusedFeedKey(feed.key);
+                      }}
+                      title={locale === 'en' ? 'Focus' : 'Развернуть'}
+                    >
+                      <Maximize2 size={12.5} />
+                    </button>
+                  </div>
+                </div>
+                <div className="voice-full-card-footer">
+                  <span className="voice-full-name-pill">
+                    <MonitorUp size={12} color="var(--gold-hover)" />
+                    <span>{feed.shortLabel}</span>
+                  </span>
+                  <span className="voice-tile-badge gold">
+                    {locale === 'en' ? 'Click to expand' : 'Развернуть'}
+                  </span>
+                </div>
+              </div>
+            ))}
+
+            {/* Participant Cards (show live camera video when camera is ON!) */}
+            {participants.map((p) => {
+              const camFeed = getParticipantCameraFeed(p);
+              const vol = peerVolumes[p.id] ?? 100;
+              const isVolOpen = !p.isSelf && volumeOpenId === p.id;
+              return (
+                <div
+                  key={p.id}
+                  className={`voice-full-card ${p.speaking && !p.muted ? 'speaking' : ''} ${
+                    camFeed ? 'has-video' : ''
+                  }`}
+                  onClick={() => {
+                    if (camFeed) {
+                      setFocusedFeedKey(camFeed.key);
+                    } else if (!p.isSelf) {
+                      setVolumeOpenId((curr) => (curr === p.id ? null : p.id));
+                    }
+                  }}
+                >
+                  {camFeed ? (
+                    <>
+                      <LiveVideoElement
+                        stream={camFeed.stream}
+                        className="voice-card-bg-video"
+                        mirror={camFeed.mirror}
+                      />
+                      <div className="voice-card-top-overlay">
+                        <span className="voice-tile-badge">
+                          <Video size={10.5} />
+                          <span>{locale === 'en' ? 'Camera' : 'Камера'}</span>
+                        </span>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {!p.isSelf && (
+                            <button
+                              type="button"
+                              className="voice-focus-action-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setVolumeOpenId((curr) => (curr === p.id ? null : p.id));
+                              }}
+                              title={locale === 'en' ? 'Volume' : 'Громкость'}
+                            >
+                              <Volume2 size={12.5} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="voice-focus-action-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setFocusedFeedKey(camFeed.key);
+                            }}
+                            title={locale === 'en' ? 'Focus camera' : 'Развернуть камеру'}
+                          >
+                            <Maximize2 size={12.5} />
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div
+                      className={`voice-full-card-avatar ${
+                        p.speaking && !p.muted ? 'speaking' : ''
+                      }`}
+                    >
+                      <AvatarMark
+                        name={p.displayName}
+                        crystalSeed={p.crystalSeed}
+                        avatarUrl={p.avatarUrl}
+                        size={78}
+                        ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
+                      />
+                    </div>
+                  )}
+
+                  <div className="voice-full-card-footer">
+                    <span className="voice-full-name-pill">
+                      <span>{p.displayName}</span>
+                      {p.isSelf && (
+                        <span className="voice-tile-self">
+                          {locale === 'en' ? 'You' : 'Вы'}
+                        </span>
+                      )}
+                    </span>
+
+                    <span className="voice-full-status-pills">
+                      {renderConnectionBadge(p)}
+                      {p.screenSharing && (
+                        <span className="voice-tile-badge gold">
+                          <MonitorUp size={10.5} />
+                          <span>{locale === 'en' ? 'Live' : 'Стрим'}</span>
+                        </span>
+                      )}
+                      {p.deafened ? (
+                        <span className="voice-status-icon-pill danger">
+                          <HeadphoneOff size={12.5} />
+                        </span>
+                      ) : p.muted ? (
+                        <span className="voice-status-icon-pill muted">
+                          <MicOff size={12.5} />
+                        </span>
+                      ) : (
+                        <span className="voice-status-icon-pill live">
+                          <Radio size={11.5} />
+                        </span>
+                      )}
+                    </span>
+                  </div>
+
+                  {isVolOpen && (
+                    <div
+                      className="voice-full-volume-popover"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <span>{vol}%</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={200}
+                        step={5}
+                        value={vol}
+                        onChange={(e) => onSetPeerVolume(p.id, Number(e.target.value))}
+                        className="rune-slider"
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Companion Invite Card when sitting alone in a Guild Voice Channel */}
+            {isGuildVoiceChannel && participants.length === 1 && screenFeeds.length === 0 && (
+              <div className="voice-full-card voice-full-invite-card">
+                <div className="voice-invite-emblem">
+                  <UserPlus size={28} color="var(--gold-hover)" strokeWidth={1.6} />
+                </div>
+                <div className="voice-invite-caption">
+                  {locale === 'en'
+                    ? 'You are alone in this voice channel'
+                    : 'В голосовом канале пока никого нет'}
+                </div>
+                <button
+                  type="button"
+                  className="btn-ghost voice-invite-cta"
+                  onClick={() => setShowInvitePopover(true)}
+                >
+                  <UserPlus size={14} color="var(--gold-hover)" />
+                  <span>
+                    {locale === 'en'
+                      ? 'Invite to voice chat'
+                      : 'Пригласить в голосовой чат'}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
         )}
       </div>
 
@@ -503,12 +1034,46 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
               <div className="voice-dock-pill">
                 <button
                   type="button"
+                  className={`voice-dock-btn ${cameraEnabled ? 'active-gold' : ''}`}
+                  onClick={onToggleCamera}
+                  title={
+                    cameraEnabled
+                      ? locale === 'en'
+                        ? 'Turn off camera'
+                        : 'Выключить камеру'
+                      : locale === 'en'
+                        ? 'Turn on camera'
+                        : 'Включить камеру'
+                  }
+                >
+                  {cameraEnabled ? <Video size={17} /> : <VideoOff size={17} />}
+                </button>
+                <button
+                  type="button"
                   className={`voice-dock-btn ${screenSharing ? 'active-gold' : ''}`}
                   onClick={onOpenScreenShare}
                   title={locale === 'en' ? 'Screen share' : 'Демонстрация экрана'}
                 >
                   <MonitorUp size={17} />
                 </button>
+                {hasAnyVideo && (
+                  <button
+                    type="button"
+                    className={`voice-dock-btn ${focusedFeed ? 'active-gold' : ''}`}
+                    onClick={toggleFocusView}
+                    title={
+                      focusedFeed
+                        ? locale === 'en'
+                          ? 'Room grid view'
+                          : 'Свернуть в сетку комнаты'
+                        : locale === 'en'
+                          ? 'Focus video view'
+                          : 'Развернуть видео'
+                    }
+                  >
+                    {focusedFeed ? <LayoutGrid size={16.5} /> : <Maximize2 size={16.5} />}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="voice-dock-btn"
@@ -543,11 +1108,19 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
           {!outgoingCall && (
             <button
               type="button"
-              className="voice-dock-icon-btn"
+              className={`voice-dock-icon-btn ${isStageFullscreen ? 'active-gold' : ''}`}
               onClick={toggleFullscreenStage}
-              title={locale === 'en' ? 'Fullscreen' : 'На весь экран'}
+              title={
+                isStageFullscreen
+                  ? locale === 'en'
+                    ? 'Exit fullscreen'
+                    : 'Свернуть экран'
+                  : locale === 'en'
+                    ? 'Fullscreen'
+                    : 'На весь экран'
+              }
             >
-              <Maximize2 size={15.5} />
+              {isStageFullscreen ? <Minimize2 size={15.5} /> : <Maximize2 size={15.5} />}
             </button>
           )}
         </div>

@@ -25,7 +25,7 @@ tao = "0.33"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-wry = "0.51"
+wry = { version = "0.51", features = ["fullscreen"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = "0.16"

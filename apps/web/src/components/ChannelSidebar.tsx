@@ -30,6 +30,8 @@ import {
   UserMinus,
   UserPlus,
   Users,
+  Video,
+  VideoOff,
   Volume2,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -65,6 +67,7 @@ interface ChannelSidebarProps {
   activeVoiceLabel?: string;
   micMuted: boolean;
   deafened: boolean;
+  cameraEnabled: boolean;
   screenSharing: boolean;
   audioPreset: AudioQualityPreset;
   streamConfig: ScreenStreamConfig;
@@ -72,6 +75,7 @@ interface ChannelSidebarProps {
   onChangeAudioPreset: (preset: AudioQualityPreset) => void;
   onChangeStreamPreset: (preset: StreamQualityPreset) => void;
   onSetPeerVolume: (peerId: string, volume: number) => void;
+  onToggleCamera: () => void;
   onOpenScreenShareModal: () => void;
   onTransferVoiceToThisDevice: () => void;
   onSelectChannel: (channelId: string) => void;
@@ -119,6 +123,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   activeVoiceLabel,
   micMuted,
   deafened,
+  cameraEnabled,
   screenSharing,
   audioPreset,
   streamConfig,
@@ -126,6 +131,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onChangeAudioPreset,
   onChangeStreamPreset,
   onSetPeerVolume,
+  onToggleCamera,
   onOpenScreenShareModal,
   onTransferVoiceToThisDevice,
   onSelectChannel,
@@ -1334,6 +1340,23 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               title={t('qosButtonTitle')}
             >
               <SlidersHorizontal size={13} />
+            </button>
+            <button
+              type="button"
+              className={`icon-btn ${cameraEnabled ? 'active stream-live-icon' : ''}`}
+              style={{ width: 27, height: 27 }}
+              onClick={onToggleCamera}
+              title={
+                cameraEnabled
+                  ? locale === 'en'
+                    ? 'Turn off camera'
+                    : 'Выключить камеру'
+                  : locale === 'en'
+                    ? 'Turn on camera'
+                    : 'Включить камеру'
+              }
+            >
+              {cameraEnabled ? <Video size={13.5} /> : <VideoOff size={13.5} />}
             </button>
             <button
               type="button"

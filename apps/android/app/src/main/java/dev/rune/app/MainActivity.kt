@@ -1,0 +1,402 @@
+package dev.rune.app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var rootContainer: FrameLayout
+    private var webView: WebView? = null
+    private var allowedUiOrigin: String = ""
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
+    private val notifIdGen = AtomicInteger(2000)
+    private val bootExecutor = Executors.newSingleThreadExecutor()
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val cb = fileChooserCallback
+        fileChooserCallback = null
+        if (cb == null) return@registerForActivityResult
+        if (result.resultCode != RESULT_OK || result.data == null) {
+            cb.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+        val data = result.data!!
+        val uris = mutableListOf<Uri>()
+        data.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { uris.add(it) }
+            }
+        }
+        if (uris.isEmpty()) {
+            data.data?.let { uris.add(it) }
+        }
+        cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
+    private val runtimePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { results ->
+        val req = pendingWebPermissionRequest
+        pendingWebPermissionRequest = null
+        if (req != null) {
+            val grantList = mutableListOf<String>()
+            for (res in req.resources) {
+                when (res) {
+                    PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                        val granted = results[Manifest.permission.RECORD_AUDIO] == true ||
+                            hasPermission(Manifest.permission.RECORD_AUDIO)
+                        if (granted) grantList.add(res)
+                    }
+                    PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                        val granted = results[Manifest.permission.CAMERA] == true ||
+                            hasPermission(Manifest.permission.CAMERA)
+                        if (granted) grantList.add(res)
+                    }
+                }
+            }
+            if (grantList.isNotEmpty()) {
+                req.grant(grantList.toTypedArray())
+            } else {
+                req.deny()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        setContentView(rootContainer)
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    val wv = webView
+                    if (wv == null) {
+                        moveTaskToBack(true)
+                        return
+                    }
+                    wv.evaluateJavascript(
+                        "(function(){ return Boolean(window.__runeHandleAndroidBack && window.__runeHandleAndroidBack()); })()",
+                    ) { result ->
+                        if (result != "true") {
+                            moveTaskToBack(true)
+                        }
+                    }
+                }
+            },
+        )
+
+        requestNotificationPermissionIfNeeded()
+        RuneDaemonService.ensureStarted(this)
+
+        bootExecutor.execute {
+            val res = RuneDaemonService.awaitBootstrap(20)
+            runOnUiThread {
+                res.onSuccess { bootstrap ->
+                    initWebView(bootstrap)
+                }.onFailure { err ->
+                    showBootError(err.message ?: "Failed to start local rune-daemon")
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        webView?.let { wv ->
+            rootContainer.removeView(wv)
+            wv.destroy()
+        }
+        webView = null
+        super.onDestroy()
+    }
+
+    private fun hasPermission(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(this, permission) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            runtimePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        }
+    }
+
+    private fun showBootError(message: String) {
+        val tv = TextView(this).apply {
+            text = "Rune failed to start:\n$message"
+            setTextColor(Color.parseColor("#E47D7D"))
+            textSize = 14f
+            setPadding(48, 96, 48, 48)
+        }
+        rootContainer.removeAllViews()
+        rootContainer.addView(tv)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun initWebView(bootstrap: DaemonBootstrap) {
+        allowedUiOrigin = bootstrap.uiUrl
+        val initScript = "window.__RUNE_DESKTOP_IPC__ = ${bootstrap.toWebBootstrapJson()};"
+
+        val wv = WebView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            overScrollMode = WebView.OVER_SCROLL_NEVER
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                allowFileAccess = false
+                allowContentAccess = true
+                setSupportMultipleWindows(false)
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                cacheMode = WebSettings.LOAD_DEFAULT
+            }
+            addJavascriptInterface(AndroidJsBridge(), "__RUNE_ANDROID__")
+        }
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(wv, initScript, setOf(bootstrap.uiUrl))
+        }
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): Boolean {
+                val url = request?.url?.toString() ?: return false
+                if (url.startsWith(allowedUiOrigin) || url == "about:blank") {
+                    return false
+                }
+                if (url.startsWith("https://") || url.startsWith("http://")) {
+                    openExternalBrowser(url)
+                }
+                return true
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                view?.evaluateJavascript(initScript, null)
+            }
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val origin = request.origin?.toString() ?: ""
+                if (!origin.startsWith("http://127.0.0.1")) {
+                    request.deny()
+                    return
+                }
+                runOnUiThread {
+                    val needed = mutableListOf<String>()
+                    val immediatelyGrantable = mutableListOf<String>()
+                    for (res in request.resources) {
+                        when (res) {
+                            PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                                if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                                    immediatelyGrantable.add(res)
+                                } else {
+                                    needed.add(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                            PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                                if (hasPermission(Manifest.permission.CAMERA)) {
+                                    immediatelyGrantable.add(res)
+                                } else {
+                                    needed.add(Manifest.permission.CAMERA)
+                                }
+                            }
+                        }
+                    }
+                    if (needed.isEmpty()) {
+                        if (immediatelyGrantable.isNotEmpty()) {
+                            request.grant(immediatelyGrantable.toTypedArray())
+                        } else {
+                            request.deny()
+                        }
+                    } else {
+                        pendingWebPermissionRequest?.deny()
+                        pendingWebPermissionRequest = request
+                        runtimePermissionLauncher.launch(needed.toTypedArray())
+                    }
+                }
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                fileChooserCallback?.onReceiveValue(null)
+                fileChooserCallback = filePathCallback
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                return try {
+                    fileChooserLauncher.launch(Intent.createChooser(intent, "Attach file"))
+                    true
+                } catch (_: Throwable) {
+                    fileChooserCallback = null
+                    false
+                }
+            }
+        }
+
+        rootContainer.removeAllViews()
+        rootContainer.addView(wv)
+        webView = wv
+        wv.loadUrl(bootstrap.uiUrl)
+    }
+
+    private fun openExternalBrowser(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Throwable) {
+            // No browser available.
+        }
+    }
+
+    private fun postSystemNotification(title: String, body: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            return
+        }
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pending = PendingIntent.getActivity(this, 1, openIntent, piFlags)
+
+        val notification = NotificationCompat.Builder(this, RuneDaemonService.MSG_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title.ifBlank { "Rune" })
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(pending)
+            .build()
+
+        try {
+            NotificationManagerCompat.from(this).notify(notifIdGen.incrementAndGet(), notification)
+        } catch (_: SecurityException) {
+            // Notification permission revoked by user.
+        }
+    }
+
+    private fun launchApkInstaller(apkPath: String) {
+        val file = File(apkPath)
+        if (!file.isFile) {
+            Toast.makeText(this, "Update APK not found", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            Toast.makeText(
+                this,
+                "Allow Rune to install verified updates, then tap Install again",
+                Toast.LENGTH_LONG,
+            ).show()
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            )
+            startActivity(settingsIntent)
+            return
+        }
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(installIntent)
+    }
+
+    private inner class AndroidJsBridge {
+        @JavascriptInterface
+        fun notify(title: String, body: String) {
+            runOnUiThread { postSystemNotification(title, body) }
+        }
+
+        @JavascriptInterface
+        fun installApk(apkPath: String) {
+            runOnUiThread { launchApkInstaller(apkPath) }
+        }
+
+        @JavascriptInterface
+        fun requestPermissions() {
+            runOnUiThread {
+                val perms = mutableListOf(
+                    Manifest.permission.RECORD_AUDIO,
+                    Manifest.permission.CAMERA,
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                val missing = perms.filter { !hasPermission(it) }
+                if (missing.isNotEmpty()) {
+                    runtimePermissionLauncher.launch(missing.toTypedArray())
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String) {
+            if (url.startsWith("https://") || url.startsWith("http://")) {
+                runOnUiThread { openExternalBrowser(url) }
+            }
+        }
+    }
+}

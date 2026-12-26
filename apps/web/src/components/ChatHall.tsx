@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownRight,
   ArrowLeft,
@@ -124,6 +124,10 @@ interface ChatHallProps {
   voiceInvitableContacts: Contact[];
   micMuted: boolean;
   deafened: boolean;
+  micAvailable: boolean;
+  micError: string | null;
+  cameraEnabled: boolean;
+  localCameraStream: MediaStream | null;
   peerVolumes: Record<string, number>;
   activeScreenStream: ActiveScreenStream | null;
   streamConfig: ScreenStreamConfig;
@@ -133,6 +137,9 @@ interface ChatHallProps {
   onSelectStreamPresetLive: (preset: StreamQualityPreset) => void;
   onOpenStreamSettings: () => void;
   onStopScreenStream: () => void;
+  onToggleCamera: () => void;
+  onRetryMic: () => void;
+  onUnlockAudio: () => void;
   onToggleCall: () => void;
   onToggleMic: () => void;
   onToggleDeafen: () => void;
@@ -192,6 +199,7 @@ interface ChatHallProps {
   onEditMessage: (msgId: string, newBody: string) => void;
   onDeleteMessage: (msgId: string) => void;
   onToggleMembers: () => void;
+  onMobileBack?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -389,7 +397,36 @@ const VoiceNoteCard: React.FC<{
   const [resolvedAudioUrl, setResolvedAudioUrl] = useState<string | undefined>(note.audioDataUrl);
   const waveRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const pendingPlayRef = useRef(false);
+  const resolvingRef = useRef(false);
   const lastTimeSampleRef = useRef<{ time: number; at: number }>({ time: 0, at: 0 });
+
+  const resolveBlobIfNeeded = useCallback(async (): Promise<string | undefined> => {
+    if (note.audioDataUrl) {
+      setResolvedAudioUrl(note.audioDataUrl);
+      return note.audioDataUrl;
+    }
+    if (resolvedAudioUrl) return resolvedAudioUrl;
+    if (!note.audioBlobRefJson || resolvingRef.current) return undefined;
+    resolvingRef.current = true;
+    try {
+      const url = await onResolveUrl(
+        {
+          id: note.id,
+          blobRefJson: note.audioBlobRefJson,
+          mimeType: undefined,
+        },
+        senderId,
+      );
+      if (url) {
+        setResolvedAudioUrl(url);
+        return url;
+      }
+      return undefined;
+    } finally {
+      resolvingRef.current = false;
+    }
+  }, [note.audioBlobRefJson, note.audioDataUrl, note.id, onResolveUrl, resolvedAudioUrl, senderId]);
 
   useEffect(() => {
     if (note.audioDataUrl) {
@@ -398,20 +435,13 @@ const VoiceNoteCard: React.FC<{
     }
     if (!note.audioBlobRefJson) return;
     let cancelled = false;
-    void onResolveUrl(
-      {
-        id: note.id,
-        blobRefJson: note.audioBlobRefJson,
-        mimeType: 'audio/webm',
-      },
-      senderId,
-    ).then((url) => {
+    void resolveBlobIfNeeded().then((url) => {
       if (!cancelled && url) setResolvedAudioUrl(url);
     });
     return () => {
       cancelled = true;
     };
-  }, [note.id, note.audioDataUrl, note.audioBlobRefJson, senderId, onResolveUrl]);
+  }, [note.audioBlobRefJson, note.audioDataUrl, resolveBlobIfNeeded]);
 
   const normalizedBars = useMemo(() => {
     const target = 36;
@@ -424,7 +454,8 @@ const VoiceNoteCard: React.FC<{
     });
   }, [note.bars]);
 
-  const stopAndResetAudio = (audio: HTMLAudioElement | null) => {
+  const stopAndResetAudio = useCallback((audio: HTMLAudioElement | null) => {
+    pendingPlayRef.current = false;
     if (audio) {
       try {
         audio.pause();
@@ -436,73 +467,92 @@ const VoiceNoteCard: React.FC<{
     setPlaying(false);
     setProgress(0);
     lastTimeSampleRef.current = { time: 0, at: 0 };
-  };
+  }, []);
 
-  // Bind real HTMLAudioElement when recorded audio data is present
+  // Pause this note automatically when another voice note starts playing
   useEffect(() => {
-    if (!resolvedAudioUrl) {
-      audioRef.current = null;
-      return;
-    }
-    const audio = new Audio(resolvedAudioUrl);
-    audio.preload = 'metadata';
-    audioRef.current = audio;
-
-    const getEffectiveDuration = (): { dur: number; isFiniteDur: boolean } => {
-      if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        return { dur: audio.duration, isFiniteDur: true };
-      }
-      return { dur: Math.max(note.durationSec, 1), isFiniteDur: false };
-    };
-
-    const onLoaded = () => {
-      if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        setActualDuration(audio.duration);
-      }
-    };
-    const onTimeUpdate = () => {
-      const { dur, isFiniteDur } = getEffectiveDuration();
-      if (audio.ended || (isFiniteDur && audio.currentTime >= dur - 0.05)) {
-        stopAndResetAudio(audio);
-        return;
-      }
-      setProgress(Math.min(1, Math.max(0, audio.currentTime / dur)));
-      setEqTick((tick) => tick + 1);
-    };
-    const onEnded = () => {
-      stopAndResetAudio(audio);
-    };
-    const onPause = () => {
-      if (audio.ended) {
-        stopAndResetAudio(audio);
-      } else {
+    const onOtherPlay = (ev: Event) => {
+      const otherId = (ev as CustomEvent<string>).detail;
+      if (otherId !== note.id && audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
         setPlaying(false);
       }
     };
-    const onError = () => {
-      stopAndResetAudio(audio);
-    };
+    window.addEventListener('rune-voice-note-play', onOtherPlay);
+    return () => window.removeEventListener('rune-voice-note-play', onOtherPlay);
+  }, [note.id]);
 
-    audio.addEventListener('loadedmetadata', onLoaded);
-    audio.addEventListener('durationchange', onLoaded);
-    audio.addEventListener('timeupdate', onTimeUpdate);
-    audio.addEventListener('ended', onEnded);
-    audio.addEventListener('pause', onPause);
-    audio.addEventListener('error', onError);
-    audio.addEventListener('abort', onError);
+  const startAudioElement = useCallback(
+    async (audio: HTMLAudioElement) => {
+      window.dispatchEvent(new CustomEvent('rune-voice-note-play', { detail: note.id }));
+      if (audio.ended || (Number.isFinite(audio.duration) && audio.duration > 0 && audio.currentTime >= audio.duration - 0.08)) {
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        setProgress(0);
+      }
+      audio.playbackRate = speed;
 
-    return () => {
-      audio.pause();
-      audio.removeEventListener('loadedmetadata', onLoaded);
-      audio.removeEventListener('durationchange', onLoaded);
-      audio.removeEventListener('timeupdate', onTimeUpdate);
-      audio.removeEventListener('ended', onEnded);
-      audio.removeEventListener('pause', onPause);
-      audio.removeEventListener('error', onError);
-      audio.removeEventListener('abort', onError);
-      audioRef.current = null;
-    };
-  }, [resolvedAudioUrl, note.durationSec]);
+      const tryPlay = async (): Promise<boolean> => {
+        try {
+          await audio.play();
+          lastTimeSampleRef.current = { time: audio.currentTime, at: Date.now() };
+          setPlaying(true);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      if (await tryPlay()) return;
+
+      // On first click in WKWebView, the blob/data URL may still be decoding metadata —
+      // wait cleanly for `canplay` and start playback once ready.
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          audio.removeEventListener('canplay', finish);
+          audio.removeEventListener('loadeddata', finish);
+          audio.removeEventListener('error', finish);
+          resolve();
+        };
+        audio.addEventListener('canplay', finish, { once: true });
+        audio.addEventListener('loadeddata', finish, { once: true });
+        audio.addEventListener('error', finish, { once: true });
+        if (audio.readyState === 0) {
+          try {
+            audio.load();
+          } catch {
+            // ignore
+          }
+        }
+        window.setTimeout(finish, 1800);
+      });
+
+      if (!(await tryPlay())) {
+        stopAndResetAudio(audio);
+      }
+    },
+    [note.id, speed, stopAndResetAudio],
+  );
+
+  // Sync mounted `<audio>` src & auto-start if the user clicked Play while blob was downloading
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !resolvedAudioUrl) return;
+    if (audio.src !== resolvedAudioUrl) {
+      audio.src = resolvedAudioUrl;
+      audio.load();
+    }
+    if (pendingPlayRef.current) {
+      pendingPlayRef.current = false;
+      void startAudioElement(audio);
+    }
+  }, [resolvedAudioUrl, startAudioElement]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -514,13 +564,13 @@ const VoiceNoteCard: React.FC<{
   useEffect(() => {
     if (!playing || isScrubbing) return;
     const audio = audioRef.current;
-    if (audio) {
+    if (audio && resolvedAudioUrl) {
       lastTimeSampleRef.current = { time: audio.currentTime, at: Date.now() };
       const timer = window.setInterval(() => {
         const isFiniteDur = Number.isFinite(audio.duration) && audio.duration > 0;
         const dur = isFiniteDur ? audio.duration : Math.max(actualDuration || note.durationSec, 1);
 
-        if (audio.ended || audio.paused) {
+        if (audio.ended) {
           stopAndResetAudio(audio);
           return;
         }
@@ -528,16 +578,14 @@ const VoiceNoteCard: React.FC<{
           stopAndResetAudio(audio);
           return;
         }
-        // WebM MediaRecorder blobs often report `duration === Infinity` and can stall at EOF
-        // in WKWebView without firing `ended`. Detect EOF reliably when playback reaches duration
-        // and `currentTime` stops advancing.
+        // WebM MediaRecorder blobs can report `duration === Infinity` and stall at EOF in WKWebView.
         const now = Date.now();
         if (Math.abs(audio.currentTime - lastTimeSampleRef.current.time) > 0.01) {
           lastTimeSampleRef.current = { time: audio.currentTime, at: now };
         } else if (
           !isFiniteDur &&
           audio.currentTime >= Math.max(0.4, dur - 0.35) &&
-          now - lastTimeSampleRef.current.at >= 320
+          now - lastTimeSampleRef.current.at >= 450
         ) {
           stopAndResetAudio(audio);
           return;
@@ -548,50 +596,53 @@ const VoiceNoteCard: React.FC<{
       }, 60);
       return () => window.clearInterval(timer);
     }
-    // Demo fallback when no audioDataUrl is attached
-    const totalMs = Math.max(note.durationSec, 1) * 1000;
-    const stepMs = 60;
-    const timer = window.setInterval(() => {
-      setEqTick((tick) => tick + 1);
-      setProgress((prev) => {
-        const next = prev + (stepMs * speed) / totalMs;
-        if (next >= 1) {
-          setPlaying(false);
-          return 0;
-        }
-        return next;
-      });
-    }, stepMs);
-    return () => window.clearInterval(timer);
-  }, [playing, isScrubbing, note.durationSec, actualDuration, speed]);
+    if (!note.audioBlobRefJson && !note.audioDataUrl) {
+      // Demo-mode synthetic playback fallback ONLY when no real audio payload exists
+      const totalMs = Math.max(note.durationSec, 1) * 1000;
+      const stepMs = 60;
+      const timer = window.setInterval(() => {
+        setEqTick((tick) => tick + 1);
+        setProgress((prev) => {
+          const next = prev + (stepMs * speed) / totalMs;
+          if (next >= 1) {
+            setPlaying(false);
+            return 0;
+          }
+          return next;
+        });
+      }, stepMs);
+      return () => window.clearInterval(timer);
+    }
+  }, [
+    playing,
+    isScrubbing,
+    resolvedAudioUrl,
+    note.audioBlobRefJson,
+    note.audioDataUrl,
+    note.durationSec,
+    actualDuration,
+    speed,
+    stopAndResetAudio,
+  ]);
 
   const togglePlayback = () => {
     const audio = audioRef.current;
-    if (audio) {
-      if (playing) {
-        audio.pause();
-        setPlaying(false);
-      } else {
-        if (audio.ended || progress >= 0.98) {
-          try {
-            audio.currentTime = 0;
-          } catch {
-            // ignore
-          }
-          setProgress(0);
-        }
-        audio.playbackRate = speed;
-        void audio
-          .play()
-          .then(() => {
-            lastTimeSampleRef.current = { time: audio.currentTime, at: Date.now() };
-            setPlaying(true);
-          })
-          .catch(() => stopAndResetAudio(audio));
-      }
-    } else {
-      setPlaying((p) => !p);
+    if (playing) {
+      pendingPlayRef.current = false;
+      audio?.pause();
+      setPlaying(false);
+      return;
     }
+    if (resolvedAudioUrl && audio) {
+      void startAudioElement(audio);
+      return;
+    }
+    if (note.audioBlobRefJson) {
+      pendingPlayRef.current = true;
+      void resolveBlobIfNeeded();
+      return;
+    }
+    setPlaying(true);
   };
 
   const seekToRatio = (ratio: number) => {
@@ -650,6 +701,37 @@ const VoiceNoteCard: React.FC<{
 
   return (
     <div className={`voice-note-card ${playing ? 'playing' : ''}`}>
+      <audio
+        ref={audioRef}
+        src={resolvedAudioUrl}
+        preload="auto"
+        playsInline
+        style={{ display: 'none' }}
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setActualDuration(d);
+        }}
+        onDurationChange={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setActualDuration(d);
+        }}
+        onTimeUpdate={(e) => {
+          const a = e.currentTarget;
+          const isFiniteDur = Number.isFinite(a.duration) && a.duration > 0;
+          const dur = isFiniteDur ? a.duration : Math.max(actualDuration || note.durationSec, 1);
+          if (a.ended || (isFiniteDur && a.currentTime >= dur - 0.05)) {
+            stopAndResetAudio(a);
+            return;
+          }
+          setProgress(Math.min(1, Math.max(0, a.currentTime / dur)));
+        }}
+        onEnded={(e) => stopAndResetAudio(e.currentTarget)}
+        onPause={(e) => {
+          if (e.currentTarget.ended) stopAndResetAudio(e.currentTarget);
+          else setPlaying(false);
+        }}
+        onError={(e) => stopAndResetAudio(e.currentTarget)}
+      />
       <button
         type="button"
         className="voice-play-btn"
@@ -766,6 +848,10 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   voiceInvitableContacts,
   micMuted,
   deafened,
+  micAvailable,
+  micError,
+  cameraEnabled,
+  localCameraStream,
   peerVolumes,
   activeScreenStream,
   streamConfig,
@@ -775,6 +861,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onSelectStreamPresetLive,
   onOpenStreamSettings,
   onStopScreenStream,
+  onToggleCamera,
+  onRetryMic,
+  onUnlockAudio,
   onToggleCall,
   onToggleMic,
   onToggleDeafen,
@@ -807,6 +896,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onEditMessage,
   onDeleteMessage,
   onToggleMembers,
+  onMobileBack,
   onNotify,
 }) => {
   const { locale, t, privacyMeta, statusLabel, ttlOptions, formatBytes, formatRemainingTtl } =
@@ -1249,7 +1339,19 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            sampleRate: 48000,
+          },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       mediaStreamRef.current = stream;
 
       try {
@@ -1270,6 +1372,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
 
       const preferredTypes = [
         'audio/webm;codecs=opus',
+        'audio/mp4;codecs=mp4a.40.2',
         'audio/mp4',
         'audio/ogg;codecs=opus',
         'audio/webm',
@@ -1279,7 +1382,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       );
       const recorder = new MediaRecorder(stream, {
         ...(mimeType ? { mimeType } : {}),
-        audioBitsPerSecond: 24000,
+        audioBitsPerSecond: 96000,
       });
       audioChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
@@ -1290,7 +1393,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       mediaRecorderRef.current = recorder;
       capturedWaveformRef.current = [];
       recordStartedAtRef.current = Date.now();
-      recorder.start(250);
+      // Start WITHOUT a short timeslice so macOS WKWebView MP4 / Chromium WebM produce a
+      // single clean container with valid duration header and instant first-click playback.
+      recorder.start();
       setIsRecording(true);
       setRecordSeconds(1);
       setLiveEqBars(Array.from({ length: 28 }, () => 18));
@@ -1518,15 +1623,23 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           participants={voiceStageParticipants}
           remoteMedia={remoteVoiceMedia}
           localScreenStream={activeScreenStream?.stream ?? null}
+          localCameraStream={localCameraStream}
           micMuted={micMuted}
           deafened={deafened}
+          micAvailable={micAvailable}
+          micError={micError}
           screenSharing={Boolean(activeScreenStream)}
+          cameraEnabled={cameraEnabled}
           peerVolumes={peerVolumes}
           invitableContacts={voiceInvitableContacts}
           onShowChat={() => onSetVoiceViewMode('chat')}
           onToggleMic={onToggleMic}
+          onRetryMic={onRetryMic}
           onToggleDeafen={onToggleDeafen}
+          onToggleCamera={onToggleCamera}
           onOpenScreenShare={onOpenStreamSettings}
+          onStopScreenShare={onStopScreenStream}
+          onUnlockAudio={onUnlockAudio}
           onLeaveVoice={onLeaveVoice}
           onCancelOutgoingCall={onCancelOutgoingCall}
           onSetPeerVolume={onSetPeerVolume}
@@ -1719,6 +1832,16 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         }
       >
         <div className="chat-topbar-left">
+          {onMobileBack && (
+            <button
+              type="button"
+              className="icon-btn mobile-back-btn"
+              onClick={onMobileBack}
+              aria-label={locale === 'en' ? 'Back to chats' : 'Назад к чатам'}
+            >
+              <ArrowLeft size={17} />
+            </button>
+          )}
           {mode === 'guild' && channel ? (
             <>
               {isForumChannel && activeForumThread && (
@@ -1994,7 +2117,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         </div>
       </header>
 
-      {activeScreenStream && (
+      {activeScreenStream && !activeVoiceRoomId && (
         <ScreenStreamStage
           activeStream={activeScreenStream}
           config={streamConfig}

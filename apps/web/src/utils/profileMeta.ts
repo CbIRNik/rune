@@ -311,8 +311,103 @@ export function playNotificationChime(kind: 'message' | 'whisper' | 'call' = 'me
   }
 }
 
+let sharedVoiceSoundCtx: AudioContext | null = null;
+
+function getVoiceSoundCtx(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedVoiceSoundCtx || sharedVoiceSoundCtx.state === 'closed') {
+    sharedVoiceSoundCtx = new AudioCtx();
+  }
+  if (sharedVoiceSoundCtx.state === 'suspended') {
+    void sharedVoiceSoundCtx.resume().catch(() => {});
+  }
+  return sharedVoiceSoundCtx;
+}
+
+/** Plays crisp, zero-latency Discord-style WebAudio cues for voice room lifecycle events. */
+export function playVoiceSound(
+  kind: 'join' | 'leave' | 'peer_join' | 'peer_leave' | 'mute' | 'unmute',
+): void {
+  try {
+    const ctx = getVoiceSoundCtx();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    const specs: Record<
+      typeof kind,
+      Array<{ freq: number; delay: number; dur: number; gain: number; type?: OscillatorType }>
+    > = {
+      join: [
+        { freq: 440, delay: 0, dur: 0.11, gain: 0.09, type: 'triangle' },
+        { freq: 659.25, delay: 0.08, dur: 0.16, gain: 0.1, type: 'sine' },
+      ],
+      leave: [
+        { freq: 523.25, delay: 0, dur: 0.11, gain: 0.09, type: 'triangle' },
+        { freq: 329.63, delay: 0.085, dur: 0.18, gain: 0.09, type: 'sine' },
+      ],
+      peer_join: [
+        { freq: 587.33, delay: 0, dur: 0.09, gain: 0.075, type: 'sine' },
+        { freq: 880, delay: 0.075, dur: 0.13, gain: 0.08, type: 'sine' },
+      ],
+      peer_leave: [
+        { freq: 493.88, delay: 0, dur: 0.09, gain: 0.07, type: 'sine' },
+        { freq: 349.23, delay: 0.075, dur: 0.13, gain: 0.07, type: 'sine' },
+      ],
+      mute: [{ freq: 340, delay: 0, dur: 0.075, gain: 0.065, type: 'sine' }],
+      unmute: [{ freq: 540, delay: 0, dur: 0.075, gain: 0.065, type: 'sine' }],
+    };
+
+    for (const step of specs[kind]) {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = step.type ?? 'sine';
+      osc.frequency.setValueAtTime(step.freq, now + step.delay);
+
+      const startAt = now + step.delay;
+      const endAt = startAt + step.dur;
+      g.gain.setValueAtTime(0.0001, startAt);
+      g.gain.exponentialRampToValueAtTime(step.gain, startAt + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, endAt);
+
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(startAt);
+      osc.stop(endAt + 0.02);
+    }
+  } catch {
+    // Ignore audio context restrictions.
+  }
+}
+
+export interface RuneAndroidBridge {
+  notify?: (title: string, body: string) => void;
+  installApk?: (apkPath: string) => void;
+  requestPermissions?: () => void;
+  openExternalUrl?: (url: string) => void;
+}
+
+export function getAndroidBridge(): RuneAndroidBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { __RUNE_ANDROID__?: RuneAndroidBridge };
+  return w.__RUNE_ANDROID__ ?? null;
+}
+
 export function showOsNotification(title: string, body: string): void {
-  if (typeof window === 'undefined' || typeof Notification === 'undefined') return;
+  if (typeof window === 'undefined') return;
+  const android = getAndroidBridge();
+  if (android?.notify) {
+    try {
+      android.notify(title, body);
+      return;
+    } catch {
+      // Fall through to Web Notification API.
+    }
+  }
+  if (typeof Notification === 'undefined') return;
   if (Notification.permission === 'granted') {
     try {
       new Notification(title, { body, silent: true });
@@ -323,7 +418,17 @@ export function showOsNotification(title: string, body: string): void {
 }
 
 export async function requestOsNotificationPermission(): Promise<boolean> {
-  if (typeof window === 'undefined' || typeof Notification === 'undefined') return false;
+  if (typeof window === 'undefined') return false;
+  const android = getAndroidBridge();
+  if (android) {
+    try {
+      android.requestPermissions?.();
+    } catch {
+      // Ignore bridge error.
+    }
+    return true;
+  }
+  if (typeof Notification === 'undefined') return false;
   if (Notification.permission === 'granted') return true;
   if (Notification.permission === 'denied') return false;
   try {

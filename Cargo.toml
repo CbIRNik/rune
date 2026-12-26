@@ -7,10 +7,11 @@ members = [
     "crates/rune-node",
     "crates/rune-daemon",
     "apps/desktop",
+    "apps/android-core",
 ]
 
 [workspace.package]
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/CbIRNik/rune"

@@ -672,6 +672,7 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
     let allowed_ui_origin = backend.ui_url.clone();
     let webview_builder = WebViewBuilder::new()
         .with_background_color((0, 0, 0, 255))
+        .with_autoplay(true)
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(&init_script)

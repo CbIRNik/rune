@@ -4728,6 +4728,21 @@
   overflow: hidden;
 }
 
+.voice-full-room.stage-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 85;
+  width: 100vw;
+  height: 100dvh;
+  background: #000;
+}
+
+.voice-dock-icon-btn.active-gold {
+  border-color: var(--gold-border);
+  background: rgba(160, 132, 71, 0.2);
+  color: var(--gold-hover);
+}
+
 .voice-full-topbar {
   height: 54px;
   padding: 0 18px;
@@ -4781,6 +4796,203 @@
 .voice-chat-toggle-btn:hover {
   background: #14161c;
   border-color: var(--gold-border);
+}
+
+.voice-chat-toggle-btn.active-gold {
+  border-color: var(--gold-border);
+  background: rgba(160, 132, 71, 0.14);
+  color: var(--gold-hover);
+}
+
+.voice-mic-warn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid rgba(201, 59, 59, 0.55);
+  background: rgba(201, 59, 59, 0.14);
+  color: #f08a8a;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.voice-mic-warn-pill:hover {
+  background: rgba(201, 59, 59, 0.24);
+}
+
+.voice-focus-shell {
+  width: 100%;
+  max-width: 1180px;
+  flex: 1;
+  min-height: 260px;
+  border-radius: 16px;
+  border: 1px solid var(--border-strong);
+  background: #06070a;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.voice-focus-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: #0a0b0f;
+  flex-wrap: wrap;
+}
+
+.voice-feed-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.voice-feed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-strong);
+  background: #101218;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.voice-feed-pill:hover {
+  background: #171a22;
+  color: var(--text-strong);
+}
+
+.voice-feed-pill.active {
+  border-color: var(--gold-border);
+  background: rgba(160, 132, 71, 0.18);
+  color: var(--gold-hover);
+}
+
+.voice-focus-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.voice-focus-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: rgba(10, 11, 16, 0.85);
+  color: var(--text-strong);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.voice-focus-action-btn:hover {
+  background: #181a22;
+  border-color: var(--gold-border);
+}
+
+.voice-focus-action-btn.danger {
+  border-color: rgba(201, 59, 59, 0.5);
+  background: rgba(201, 59, 59, 0.18);
+  color: #f08a8a;
+}
+
+.voice-focus-action-btn.danger:hover {
+  background: rgba(201, 59, 59, 0.32);
+}
+
+.voice-focus-video-wrap {
+  flex: 1;
+  min-height: 0;
+  background: #000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.voice-focus-video-el {
+  width: 100%;
+  height: 100%;
+  max-height: 58vh;
+  object-fit: contain;
+  display: block;
+  background: #000;
+}
+
+.voice-full-card.has-video {
+  padding: 0;
+  overflow: hidden;
+  background: #050608;
+}
+
+.voice-full-card.focused-tile {
+  border-color: var(--gold-hover);
+  box-shadow: 0 0 0 2px rgba(196, 162, 92, 0.28);
+}
+
+.voice-card-bg-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  background: #000;
+}
+
+.voice-card-bg-video.contain {
+  object-fit: contain;
+}
+
+.voice-card-top-overlay {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  z-index: 2;
+}
+
+.voice-full-card-footer {
+  z-index: 2;
+}
+
+.voice-tile-badge.danger {
+  border-color: rgba(201, 59, 59, 0.5);
+  background: rgba(201, 59, 59, 0.16);
+  color: #f08a8a;
+}
+
+.voice-tile-badge.clickable {
+  cursor: pointer;
+}
+
+.voice-tile-badge.clickable.active {
+  background: rgba(196, 162, 92, 0.3);
+  border-color: var(--gold-hover);
 }
 
 .voice-return-room-pill {
@@ -5646,4 +5858,152 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 6px 12px;
+}
+
+/* ============================================================================
+   Mobile & Android Responsive Layout (<= 820px)
+   ============================================================================ */
+
+.mobile-back-btn {
+  display: none;
+}
+
+@media (max-width: 820px) {
+  html,
+  body,
+  #root {
+    height: 100dvh;
+    overflow: hidden;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .mobile-back-btn {
+    display: inline-flex;
+    flex-shrink: 0;
+    margin-right: 2px;
+  }
+
+  .rune-shell {
+    height: 100dvh;
+    width: 100vw;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    position: relative;
+  }
+
+  .rune-shell.mobile-pane-nav .guild-rail {
+    width: 60px;
+    min-width: 60px;
+    flex-shrink: 0;
+  }
+
+  .rune-shell.mobile-pane-nav .channel-sidebar {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+    border-right: none;
+  }
+
+  .rune-shell.mobile-pane-nav .chat-main,
+  .rune-shell.mobile-pane-nav .inspector-drawer {
+    display: none;
+  }
+
+  .rune-shell.mobile-pane-chat .guild-rail,
+  .rune-shell.mobile-pane-chat .channel-sidebar {
+    display: none;
+  }
+
+  .rune-shell.mobile-pane-chat .chat-main {
+    flex: 1;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .inspector-drawer {
+    position: fixed;
+    top: env(safe-area-inset-top, 0px);
+    right: 0;
+    bottom: env(safe-area-inset-bottom, 0px);
+    width: min(300px, 84vw);
+    z-index: 45;
+    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.72);
+  }
+
+  .chat-topbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+
+  .chat-messages {
+    padding: 12px 12px 16px;
+  }
+
+  .chat-composer-wrap {
+    padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .voice-full-topbar {
+    padding: 0 10px;
+    height: auto;
+    min-height: 50px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+
+  .voice-full-canvas {
+    padding: 12px 10px;
+    gap: 12px;
+  }
+
+  .voice-full-cards-grid {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+  }
+
+  .voice-full-card {
+    min-height: 180px;
+    padding: 12px;
+  }
+
+  .voice-full-dock {
+    padding: 10px 10px calc(12px + env(safe-area-inset-bottom, 0px));
+    gap: 8px;
+  }
+
+  .modal-card {
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+    max-height: 88dvh;
+    padding: 16px;
+  }
+
+  .lock-screen {
+    padding: calc(16px + env(safe-area-inset-top, 0px)) 12px calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .lock-card {
+    width: 100%;
+    max-width: 100%;
+    padding: 20px 16px;
+  }
+
+  .profile-overlay-body,
+  .profile-shell,
+  .guild-settings-layout {
+    flex-direction: column;
+  }
+
+  .profile-nav,
+  .guild-settings-nav {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 8px;
+  }
 }

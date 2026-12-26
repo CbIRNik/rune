@@ -1,0 +1,207 @@
+package dev.rune.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+class RuneDaemonService : Service() {
+
+    companion object {
+        const val FG_CHANNEL_ID = "rune_daemon_fg"
+        const val MSG_CHANNEL_ID = "rune_messages"
+        private const val FG_NOTIFICATION_ID = 1001
+
+        private val executor = Executors.newSingleThreadExecutor()
+
+        @Volatile
+        var bootstrap: DaemonBootstrap? = null
+            private set
+
+        @Volatile
+        var startupError: String? = null
+            private set
+
+        @Volatile
+        private var readyLatch = CountDownLatch(1)
+
+        fun ensureStarted(context: Context) {
+            val intent = Intent(context, RuneDaemonService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun awaitBootstrap(timeoutSec: Long = 15): Result<DaemonBootstrap> {
+            bootstrap?.let { return Result.success(it) }
+            readyLatch.await(timeoutSec, TimeUnit.SECONDS)
+            bootstrap?.let { return Result.success(it) }
+            return Result.failure(
+                IllegalStateException(startupError ?: "Timed out waiting for rune-daemon"),
+            )
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannels()
+        startForegroundSafe()
+        bootDaemonAsync()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundSafe()
+        if (bootstrap == null) {
+            bootDaemonAsync()
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        NativeDaemon.stop()
+        bootstrap = null
+        readyLatch = CountDownLatch(1)
+        super.onDestroy()
+    }
+
+    private fun startForegroundSafe() {
+        val notif = buildForegroundNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                FG_NOTIFICATION_ID,
+                notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            startForeground(FG_NOTIFICATION_ID, notif)
+        }
+    }
+
+    private fun createNotificationChannels() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+
+        val fgChannel = NotificationChannel(
+            FG_CHANNEL_ID,
+            "Rune Background Node",
+            NotificationManager.IMPORTANCE_MIN,
+        ).apply {
+            description = "Keeps local E2EE daemon and P2P calls connected without Google servers"
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(fgChannel)
+
+        val msgChannel = NotificationChannel(
+            MSG_CHANNEL_ID,
+            "Rune Messages & Calls",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Encrypted messages, whispers, and incoming calls"
+            enableVibration(true)
+        }
+        nm.createNotificationChannel(msgChannel)
+    }
+
+    private fun buildForegroundNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pending = PendingIntent.getActivity(this, 0, openIntent, piFlags)
+
+        return NotificationCompat.Builder(this, FG_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Rune")
+            .setContentText("E2EE P2P daemon active")
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setContentIntent(pending)
+            .build()
+    }
+
+    private fun bootDaemonAsync() {
+        executor.execute {
+            if (bootstrap != null) {
+                readyLatch.countDown()
+                return@execute
+            }
+            try {
+                val webDir = extractWebAssetsIfNeeded()
+                val res = NativeDaemon.start(filesDir.absolutePath, webDir.absolutePath)
+                res.onSuccess { boot ->
+                    bootstrap = boot
+                    startupError = null
+                }.onFailure { err ->
+                    startupError = err.message ?: err.toString()
+                }
+            } catch (t: Throwable) {
+                startupError = t.message ?: t.toString()
+            } finally {
+                readyLatch.countDown()
+            }
+        }
+    }
+
+    private fun extractWebAssetsIfNeeded(): File {
+        val targetDir = File(filesDir, "web-dist")
+        val stampFile = File(targetDir, ".version-stamp")
+        val pkgInfo = packageManager.getPackageInfo(packageName, 0)
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.versionCode.toLong()
+        }
+        val expectedStamp = "${pkgInfo.versionName}-$versionCode"
+
+        if (
+            targetDir.isDirectory &&
+            File(targetDir, "index.html").isFile &&
+            stampFile.isFile &&
+            stampFile.readText().trim() == expectedStamp
+        ) {
+            return targetDir
+        }
+
+        if (targetDir.exists()) {
+            targetDir.deleteRecursively()
+        }
+        targetDir.mkdirs()
+        copyAssetTree("web", targetDir)
+        stampFile.writeText(expectedStamp)
+        return targetDir
+    }
+
+    private fun copyAssetTree(assetPath: String, destDir: File) {
+        val children = assets.list(assetPath) ?: return
+        if (children.isEmpty()) {
+            destDir.parentFile?.mkdirs()
+            assets.open(assetPath).use { input ->
+                destDir.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        } else {
+            destDir.mkdirs()
+            for (child in children) {
+                copyAssetTree("$assetPath/$child", File(destDir, child))
+            }
+        }
+    }
+}

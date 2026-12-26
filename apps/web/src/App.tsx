@@ -140,9 +140,11 @@ import {
   encodeBioWithAvatar,
   encodeGuildMeta,
   EncryptedClientPrefs,
+  getAndroidBridge,
   NotificationSettings,
   parseEncryptedClientPrefs,
   playNotificationChime,
+  playVoiceSound,
   purgeLegacyUnscopedLocalStorage,
   showOsNotification,
 } from './utils/profileMeta';
@@ -327,6 +329,10 @@ export const App: React.FC = () => {
   );
   const [activeScreenStream, setActiveScreenStream] = useState<ActiveScreenStream | null>(null);
   const activeScreenStreamRef = useRef<ActiveScreenStream | null>(null);
+  const [localCameraStream, setLocalCameraStream] = useState<MediaStream | null>(null);
+  const localCameraStreamRef = useRef<MediaStream | null>(null);
+  const [micAvailable, setMicAvailable] = useState(true);
+  const [micError, setMicError] = useState<string | null>(null);
   const [showScreenShareModal, setShowScreenShareModal] = useState(false);
   const [isStartingStream, setIsStartingStream] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -368,6 +374,7 @@ export const App: React.FC = () => {
     outgoingCallRef.current = outgoingCall;
   }, [outgoingCall]);
   const [voiceViewMode, setVoiceViewMode] = useState<'room' | 'chat'>('chat');
+  const [mobilePane, setMobilePane] = useState<'nav' | 'chat'>('nav');
   const [confirmDeleteChat, setConfirmDeleteChat] = useState<DirectChat | null>(null);
   const [settingsChannelTarget, setSettingsChannelTarget] = useState<GuildChannel | null>(null);
   const activeDmCallMetaRef = useRef<{
@@ -379,7 +386,9 @@ export const App: React.FC = () => {
     logged: boolean;
   } | null>(null);
   const voiceRtcRef = useRef<VoiceRtcManager | null>(null);
-  const joinVoiceRoomKeyRef = useRef<(roomKey: string) => Promise<void>>(async () => {});
+  const joinVoiceRoomKeyRef = useRef<(roomKey: string, initialPeerIds?: string[]) => Promise<void>>(
+    async () => {},
+  );
   const joinedVoiceChannelIdRef = useRef<string | null>(joinedVoiceChannelId);
   useEffect(() => {
     joinedVoiceChannelIdRef.current = joinedVoiceChannelId;
@@ -561,6 +570,11 @@ export const App: React.FC = () => {
       stopActiveScreenStream(activeStream);
       activeScreenStreamRef.current = null;
     }
+    const activeCam = localCameraStreamRef.current;
+    if (activeCam) {
+      for (const tr of activeCam.getTracks()) tr.stop();
+      localCameraStreamRef.current = null;
+    }
     voiceRtcRef.current?.leaveRoom();
     for (const url of resolvedMediaCacheRef.current.values()) {
       URL.revokeObjectURL(url);
@@ -604,6 +618,9 @@ export const App: React.FC = () => {
     setActiveGroupId(null);
 
     setActiveScreenStream(null);
+    setLocalCameraStream(null);
+    setMicAvailable(true);
+    setMicError(null);
     setStreamError(null);
     setVoiceStatesByRoom({});
     setLocalVoiceSpeaking(false);
@@ -1291,8 +1308,10 @@ export const App: React.FC = () => {
           )
           .catch(() => {});
       },
-      onUpdate: ({ localSpeaking, remotePeers }) => {
+      onUpdate: ({ localSpeaking, micAvailable: hasMic, micError: nextMicErr, remotePeers }) => {
         setLocalVoiceSpeaking(localSpeaking);
+        setMicAvailable(hasMic);
+        setMicError(nextMicErr);
         setRemoteVoiceMedia(remotePeers);
       },
       onCallInvite: (invite) => {
@@ -1323,7 +1342,8 @@ export const App: React.FC = () => {
         }
         setOutgoingCall(null);
         setVoiceViewMode('room');
-        void joinVoiceRoomKeyRef.current(pending.roomKey);
+        setMobilePane('chat');
+        void joinVoiceRoomKeyRef.current(pending.roomKey, [sig.senderId]);
         notify(
           locale === 'en'
             ? `${sig.senderName} joined the call`
@@ -1527,11 +1547,11 @@ export const App: React.FC = () => {
             { type: 'poll_call_signals', room_id: null, node: null },
             { silent: true, timeoutMs: 6000 },
           )
-          .then((evs) => {
+          .then(async (evs) => {
             const sigEv = evs.find((e) => e.type === 'call_signals');
             if (sigEv && sigEv.type === 'call_signals') {
               for (const pkt of sigEv.signals) {
-                void voiceRtcRef.current?.handleSignalPacket(pkt);
+                await voiceRtcRef.current?.handleSignalPacket(pkt);
               }
             }
           })
@@ -1554,6 +1574,38 @@ export const App: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [locked, mode, activeGuild, daemonStatus, joinedVoiceChannelId, outgoingCall, micMuted, deafened, applyGuildVoiceStates, toWireVoiceRoomId, queryPresenceNow]);
+
+  // Dedicated low-latency (450ms) sequential WebRTC signaling poller while in a call or ringing
+  useEffect(() => {
+    if (locked || !daemonClient.isConnected() || (!joinedVoiceChannelId && !outgoingCall)) return;
+    let inFlight = false;
+    let cancelled = false;
+    const pollFast = async () => {
+      if (cancelled || inFlight || !daemonClient.isConnected()) return;
+      inFlight = true;
+      try {
+        const evs = await daemonClient.sendCommand(
+          { type: 'poll_call_signals', room_id: null, node: null },
+          { silent: true, timeoutMs: 4000 },
+        );
+        const sigEv = evs.find((e) => e.type === 'call_signals');
+        if (sigEv && sigEv.type === 'call_signals') {
+          for (const pkt of sigEv.signals) {
+            await voiceRtcRef.current?.handleSignalPacket(pkt);
+          }
+        }
+      } catch {
+        // Ignore transient network errors.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const fastTimer = window.setInterval(() => void pollFast(), 450);
+    return () => {
+      cancelled = true;
+      window.clearInterval(fastTimer);
+    };
+  }, [locked, daemonStatus, joinedVoiceChannelId, outgoingCall]);
 
   // Strict Read Receipts: send `MarkRead` ONLY when the user actually has this DM chat open AND focused!
   useEffect(() => {
@@ -1666,10 +1718,91 @@ export const App: React.FC = () => {
   }, [activeScreenStream]);
 
   useEffect(() => {
+    localCameraStreamRef.current = localCameraStream;
+  }, [localCameraStream]);
+
+  useEffect(() => {
     return () => {
       stopActiveScreenStream(activeScreenStreamRef.current);
+      if (localCameraStreamRef.current) {
+        for (const tr of localCameraStreamRef.current.getTracks()) tr.stop();
+        localCameraStreamRef.current = null;
+      }
     };
   }, []);
+
+  const stopCamera = useCallback(() => {
+    const cur = localCameraStreamRef.current;
+    if (cur) {
+      for (const tr of cur.getTracks()) tr.stop();
+      localCameraStreamRef.current = null;
+    }
+    setLocalCameraStream(null);
+    voiceRtcRef.current?.setCameraStream(null);
+  }, []);
+
+  const handleToggleCamera = useCallback(async () => {
+    voiceRtcRef.current?.unlockAudioPlayback();
+    if (localCameraStreamRef.current) {
+      stopCamera();
+      notify(locale === 'en' ? 'Camera turned off' : 'Камера выключена');
+      return;
+    }
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      notify(locale === 'en' ? 'Camera API unavailable' : 'Камера недоступна в этой среде');
+      return;
+    }
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30, max: 30 },
+            facingMode: 'user',
+          },
+          audio: false,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          stopCamera();
+        };
+      }
+      localCameraStreamRef.current = stream;
+      setLocalCameraStream(stream);
+      voiceRtcRef.current?.setCameraStream(stream);
+      notify(locale === 'en' ? 'Camera turned on' : 'Камера включена');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      notify(
+        locale === 'en'
+          ? `Camera access denied${msg ? `: ${msg}` : ''}`
+          : `Нет доступа к камере${msg ? `: ${msg}` : ''}`,
+      );
+    }
+  }, [locale, notify, stopCamera]);
+
+  const handleRetryMic = useCallback(async () => {
+    const res = await voiceRtcRef.current?.retryMicrophone();
+    if (res?.micOk) {
+      notify(locale === 'en' ? 'Microphone connected' : 'Микрофон подключён');
+    } else {
+      notify(
+        locale === 'en'
+          ? `Microphone unavailable${res?.micError ? `: ${res.micError}` : ''}`
+          : `Микрофон недоступен${res?.micError ? `: ${res.micError}` : ''}`,
+      );
+    }
+  }, [locale, notify]);
 
   const syncDaemonVoiceState = useCallback(
     (nextMuted: boolean, nextDeafened: boolean, nextScreenSharing: boolean) => {
@@ -1909,6 +2042,20 @@ export const App: React.FC = () => {
           break;
         }
         case 'update_applying': {
+          if (ev.mode === 'android_apk') {
+            const bridge = getAndroidBridge();
+            if (bridge?.installApk) {
+              bridge.installApk(ev.detail);
+              notify(
+                locale === 'en'
+                  ? `Opening verified Rune v${ev.version} installer…`
+                  : `Открытие установщика Rune v${ev.version}…`,
+              );
+            } else {
+              notify(`APK v${ev.version}: ${ev.detail}`);
+            }
+            break;
+          }
           notify(
             ev.mode === 'manual_finder'
               ? locale === 'en'
@@ -2345,39 +2492,54 @@ export const App: React.FC = () => {
       muted: micMuted || deafened,
       deafened,
       screenSharing,
+      cameraOn: Boolean(localCameraStream),
       speaking: localVoiceSpeaking,
       connectionState: 'connected',
     });
 
-    const states = voiceStatesByRoom[activeWireVoiceRoomId] ?? [];
-    for (const st of states) {
-      if (!st.active || st.rune_id === selfId) continue;
-      const contact = contacts.find((c) => c.runeId === st.rune_id || c.id === st.rune_id);
+    const addOrUpdateRemote = (
+      peerId: string,
+      st?: { muted: boolean; deafened: boolean; screen_sharing: boolean },
+    ) => {
+      if (!peerId || peerId === selfId) return;
+      const contact = contacts.find((c) => c.runeId === peerId || c.id === peerId);
       let member: GuildMember | undefined;
       for (const g of guilds) {
-        const found = g.members.find((m) => m.id === st.rune_id);
+        const found = g.members.find((m) => m.id === peerId);
         if (found) {
           member = found;
           break;
         }
       }
-      const media = remoteVoiceMedia[st.rune_id];
-      byId.set(st.rune_id, {
-        id: st.rune_id,
+      const media = remoteVoiceMedia[peerId];
+      byId.set(peerId, {
+        id: peerId,
         displayName:
           contact?.petname ||
           contact?.displayName ||
           member?.displayName ||
-          `${st.rune_id.slice(0, 8)}…`,
-        crystalSeed: st.rune_id,
+          `${peerId.slice(0, 8)}…`,
+        crystalSeed: peerId,
         avatarUrl: contact?.avatarUrl ?? member?.avatarUrl,
         isSelf: false,
-        muted: st.muted,
-        deafened: st.deafened,
-        screenSharing: st.screen_sharing || Boolean(media?.videoStream),
-        speaking: Boolean(media?.speaking) && !st.muted,
+        muted: st?.muted ?? false,
+        deafened: st?.deafened ?? false,
+        screenSharing: Boolean(media?.screenStream) || Boolean(st?.screen_sharing),
+        cameraOn: Boolean(media?.cameraStream),
+        speaking: Boolean(media?.speaking) && !(st?.muted ?? false),
         connectionState: media?.connectionState,
       });
+    };
+
+    const states = voiceStatesByRoom[activeWireVoiceRoomId] ?? [];
+    for (const st of states) {
+      if (!st.active || st.rune_id === selfId) continue;
+      addOrUpdateRemote(st.rune_id, st);
+    }
+    for (const peerId of Object.keys(remoteVoiceMedia)) {
+      if (!byId.has(peerId)) {
+        addOrUpdateRemote(peerId);
+      }
     }
     return Array.from(byId.values());
   }, [
@@ -2387,6 +2549,7 @@ export const App: React.FC = () => {
     micMuted,
     deafened,
     screenSharing,
+    localCameraStream,
     localVoiceSpeaking,
     voiceStatesByRoom,
     contacts,
@@ -2479,7 +2642,7 @@ export const App: React.FC = () => {
   );
 
   const joinVoiceRoomKey = useCallback(
-    async (roomKey: string) => {
+    async (roomKey: string, initialPeerIds: string[] = []) => {
       const wireRoom = toWireVoiceRoomId(roomKey);
       if (joinedVoiceChannelId && joinedVoiceChannelId !== roomKey) {
         if (daemonClient.isConnected()) {
@@ -2493,11 +2656,23 @@ export const App: React.FC = () => {
         }
       }
       setJoinedVoiceChannelId(roomKey);
-      await voiceRtcRef.current?.joinRoom(wireRoom, currentUserRef.current.runeId, {
+      playVoiceSound('join');
+      const micRes = await voiceRtcRef.current?.joinRoom(wireRoom, currentUserRef.current.runeId, {
         muted: micMuted,
         deafened,
         screenStream: activeScreenStreamRef.current?.stream ?? null,
+        cameraStream: localCameraStreamRef.current ?? null,
       });
+      if (micRes && !micRes.micOk) {
+        notify(
+          locale === 'en'
+            ? `Joined listen-only — check microphone permission (${micRes.micError ?? 'denied'})`
+            : `Подключено без микрофона — проверьте доступ к микрофону в настройках системы`,
+        );
+      }
+      if (initialPeerIds.length > 0) {
+        voiceRtcRef.current?.syncPeers(initialPeerIds);
+      }
       if (daemonClient.isConnected()) {
         await daemonClient
           .sendCommand(
@@ -2519,11 +2694,17 @@ export const App: React.FC = () => {
         const rs = evs.find((e) => e.type === 'room_voice_states');
         if (rs && rs.type === 'room_voice_states') {
           setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
-          voiceRtcRef.current?.syncPeers(rs.states.filter((s) => s.active).map((s) => s.rune_id));
+          const mergedPeers = Array.from(
+            new Set([
+              ...initialPeerIds,
+              ...rs.states.filter((s) => s.active).map((s) => s.rune_id),
+            ]),
+          );
+          voiceRtcRef.current?.syncPeers(mergedPeers);
         }
       }
     },
-    [deafened, joinedVoiceChannelId, micMuted, toWireVoiceRoomId],
+    [deafened, joinedVoiceChannelId, locale, micMuted, notify, toWireVoiceRoomId],
   );
 
   useEffect(() => {
@@ -2542,7 +2723,9 @@ export const App: React.FC = () => {
       });
     }
     activeDmCallMetaRef.current = null;
+    playVoiceSound('leave');
     stopScreenShare(false);
+    stopCamera();
     voiceRtcRef.current?.leaveRoom();
     if (daemonClient.isConnected() && joinedVoiceChannelId) {
       void daemonClient.sendCommand(
@@ -2555,7 +2738,7 @@ export const App: React.FC = () => {
     }
     setJoinedVoiceChannelId(null);
     setVoiceViewMode('chat');
-  }, [emitDmCallLog, joinedVoiceChannelId, stopScreenShare, toWireVoiceRoomId]);
+  }, [emitDmCallLog, joinedVoiceChannelId, stopCamera, stopScreenShare, toWireVoiceRoomId]);
 
   const cancelOutgoingCall = useCallback(
     (reason: 'cancelled' | 'missed' = 'cancelled') => {
@@ -2624,6 +2807,7 @@ export const App: React.FC = () => {
       };
       setOutgoingCall(nextCall);
       setVoiceViewMode('room');
+      setMobilePane('chat');
 
       for (const tid of params.targetIds) {
         if (isHex64(tid)) {
@@ -2727,15 +2911,40 @@ export const App: React.FC = () => {
     );
   };
 
+  const prevVoicePeerIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!joinedVoiceChannelId) {
+      prevVoicePeerIdsRef.current = new Set();
+      return;
+    }
+    const currentRemoteIds = new Set(
+      voiceStageParticipants.filter((p) => !p.isSelf).map((p) => p.id),
+    );
+    const prev = prevVoicePeerIdsRef.current;
+    let joined = false;
+    let left = false;
+    for (const id of currentRemoteIds) {
+      if (!prev.has(id)) joined = true;
+    }
+    for (const id of prev) {
+      if (!currentRemoteIds.has(id)) left = true;
+    }
+    if (joined) playVoiceSound('peer_join');
+    else if (left) playVoiceSound('peer_leave');
+    prevVoicePeerIdsRef.current = currentRemoteIds;
+  }, [joinedVoiceChannelId, voiceStageParticipants]);
+
   const handleToggleDeafen = () => {
     if (!deafened) {
       setMicWasMutedBeforeDeafen(micMuted);
       setDeafened(true);
       setMicMuted(true);
+      playVoiceSound('mute');
       syncDaemonVoiceState(true, true, screenSharing);
     } else {
       setDeafened(false);
       setMicMuted(micWasMutedBeforeDeafen);
+      playVoiceSound('unmute');
       syncDaemonVoiceState(micWasMutedBeforeDeafen, false, screenSharing);
     }
   };
@@ -2744,10 +2953,12 @@ export const App: React.FC = () => {
     if (deafened) {
       setDeafened(false);
       setMicMuted(false);
+      playVoiceSound('unmute');
       syncDaemonVoiceState(false, false, screenSharing);
     } else {
       const next = !micMuted;
       setMicMuted(next);
+      playVoiceSound(next ? 'mute' : 'unmute');
       syncDaemonVoiceState(next, deafened, screenSharing);
     }
   };
@@ -2872,14 +3083,21 @@ export const App: React.FC = () => {
       daemonClient.isConnected()
     ) {
       try {
+        const mimeMatch = /^data:([^;,]+)/i.exec(note.audioDataUrl);
+        const actualMime = mimeMatch?.[1]?.toLowerCase() || 'audio/mp4';
+        const ext = actualMime.includes('mp4')
+          ? 'm4a'
+          : actualMime.includes('ogg')
+            ? 'ogg'
+            : 'webm';
         const b64 = dataUrlToBase64(note.audioDataUrl);
         const evs = await daemonClient.sendCommand({
           type: 'upload_file_blob',
           node: getPrimaryNodeEndpoint(),
           guild_id:
             mode === 'guild' && activeGuild && isHex64(activeGuild.id) ? activeGuild.id : null,
-          filename: `${note.id}.webm`,
-          mime_type: 'audio/webm',
+          filename: `${note.id}.${ext}`,
+          mime_type: actualMime,
           data_b64: b64,
           p2p_only: false,
         });
@@ -2921,9 +3139,39 @@ export const App: React.FC = () => {
         const binary = window.atob(dl.data_b64);
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-        const blob = new Blob([bytes], {
-          type: dl.mime_type || attachment.mimeType || 'application/octet-stream',
-        });
+        // Sniff audio container magic bytes so MP4/AAC recordings from macOS WKWebView
+        // never fail decoding if metadata previously labeled them `audio/webm`.
+        let resolvedMime = dl.mime_type || attachment.mimeType || 'application/octet-stream';
+        if (bytes.length >= 12) {
+          if (
+            bytes[4] === 0x66 &&
+            bytes[5] === 0x74 &&
+            bytes[6] === 0x79 &&
+            bytes[7] === 0x70
+          ) {
+            // ISO BMFF (`ftyp`): MP4 / M4A container
+            if (resolvedMime.startsWith('audio/') || resolvedMime === 'application/octet-stream') {
+              resolvedMime = 'audio/mp4';
+            }
+          } else if (
+            bytes[0] === 0x1a &&
+            bytes[1] === 0x45 &&
+            bytes[2] === 0xdf &&
+            bytes[3] === 0xa3
+          ) {
+            if (resolvedMime.startsWith('audio/') || resolvedMime === 'application/octet-stream') {
+              resolvedMime = 'audio/webm';
+            }
+          } else if (
+            bytes[0] === 0x4f &&
+            bytes[1] === 0x67 &&
+            bytes[2] === 0x67 &&
+            bytes[3] === 0x53
+          ) {
+            resolvedMime = 'audio/ogg';
+          }
+        }
+        const blob = new Blob([bytes], { type: resolvedMime });
         const objectUrl = URL.createObjectURL(blob);
         resolvedMediaCacheRef.current.set(cacheKey, objectUrl);
         return objectUrl;
@@ -3503,9 +3751,39 @@ export const App: React.FC = () => {
         const binary = window.atob(dl.data_b64);
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-        const blob = new Blob([bytes], {
-          type: dl.mime_type || attachment.mimeType || 'application/octet-stream',
-        });
+        // Sniff audio container magic bytes so MP4/AAC recordings from macOS WKWebView
+        // never fail decoding if metadata previously labeled them `audio/webm`.
+        let resolvedMime = dl.mime_type || attachment.mimeType || 'application/octet-stream';
+        if (bytes.length >= 12) {
+          if (
+            bytes[4] === 0x66 &&
+            bytes[5] === 0x74 &&
+            bytes[6] === 0x79 &&
+            bytes[7] === 0x70
+          ) {
+            // ISO BMFF (`ftyp`): MP4 / M4A container
+            if (resolvedMime.startsWith('audio/') || resolvedMime === 'application/octet-stream') {
+              resolvedMime = 'audio/mp4';
+            }
+          } else if (
+            bytes[0] === 0x1a &&
+            bytes[1] === 0x45 &&
+            bytes[2] === 0xdf &&
+            bytes[3] === 0xa3
+          ) {
+            if (resolvedMime.startsWith('audio/') || resolvedMime === 'application/octet-stream') {
+              resolvedMime = 'audio/webm';
+            }
+          } else if (
+            bytes[0] === 0x4f &&
+            bytes[1] === 0x67 &&
+            bytes[2] === 0x67 &&
+            bytes[3] === 0x53
+          ) {
+            resolvedMime = 'audio/ogg';
+          }
+        }
+        const blob = new Blob([bytes], { type: resolvedMime });
         const url = URL.createObjectURL(blob);
         triggerBrowserDownload(dl.filename || attachment.filename, url, true);
       }
@@ -3980,6 +4258,7 @@ export const App: React.FC = () => {
         setMode('dm');
         setActiveDmId(tempId);
         setVoiceViewMode('chat');
+        setMobilePane('chat');
 
         const promise = daemonClient
           .sendCommand({
@@ -4838,7 +5117,7 @@ export const App: React.FC = () => {
       return;
     }
     setUpdateBusy('checking');
-    const currentAppVer = getDesktopBootstrap()?.appVersion ?? '0.1.10';
+    const currentAppVer = getDesktopBootstrap()?.appVersion ?? '0.1.11';
     try {
       const evs = await daemonClient.sendCommand(
         { type: 'check_for_updates' },
@@ -4954,6 +5233,92 @@ export const App: React.FC = () => {
     }
   };
 
+  // Android hardware back-button handler exposed to the native Kotlin shell
+  useEffect(() => {
+    const w = window as unknown as { __runeHandleAndroidBack?: () => boolean };
+    w.__runeHandleAndroidBack = () => {
+      if (promptModal) {
+        setPromptModal(null);
+        return true;
+      }
+      if (confirmDeleteChat) {
+        setConfirmDeleteChat(null);
+        return true;
+      }
+      if (
+        showAddServer ||
+        newChatPeerId !== undefined ||
+        showCreateGroup ||
+        showSearchModal ||
+        forwardMessage ||
+        showNodesModal ||
+        showGuildManage ||
+        createChannelKind ||
+        inspectedMember ||
+        inspectedFriend ||
+        messageTargetMember ||
+        addFriendToGroupTarget ||
+        settingsChannelTarget ||
+        pendingLargeFile ||
+        showScreenShareModal
+      ) {
+        setShowAddServer(false);
+        setNewChatPeerId(undefined);
+        setShowCreateGroup(false);
+        setShowSearchModal(false);
+        setForwardMessage(null);
+        setShowNodesModal(false);
+        setShowGuildManage(false);
+        setCreateChannelKind(null);
+        setInspectedMember(null);
+        setInspectedFriend(null);
+        setMessageTargetMember(null);
+        setAddFriendToGroupTarget(null);
+        setSettingsChannelTarget(null);
+        setPendingLargeFile(null);
+        setShowScreenShareModal(false);
+        return true;
+      }
+      if (profileOverlaySection) {
+        setProfileOverlaySection(null);
+        return true;
+      }
+      if (voiceViewMode === 'room') {
+        setVoiceViewMode('chat');
+        return true;
+      }
+      if (mobilePane === 'chat') {
+        setMobilePane('nav');
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete w.__runeHandleAndroidBack;
+    };
+  }, [
+    promptModal,
+    confirmDeleteChat,
+    showAddServer,
+    newChatPeerId,
+    showCreateGroup,
+    showSearchModal,
+    forwardMessage,
+    showNodesModal,
+    showGuildManage,
+    createChannelKind,
+    inspectedMember,
+    inspectedFriend,
+    messageTargetMember,
+    addFriendToGroupTarget,
+    settingsChannelTarget,
+    pendingLargeFile,
+    showScreenShareModal,
+    profileOverlaySection,
+    voiceViewMode,
+    mobilePane,
+  ]);
+
   if (locked) {
     return (
       <LockScreen
@@ -4973,7 +5338,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="rune-shell">
+    <div className={`rune-shell mobile-pane-${mobilePane}`}>
       <GuildRail
         mode={mode}
         guilds={guilds}
@@ -5030,6 +5395,7 @@ export const App: React.FC = () => {
         activeVoiceLabel={activeVoiceChannelName}
         micMuted={micMuted}
         deafened={deafened}
+        cameraEnabled={Boolean(localCameraStream)}
         screenSharing={screenSharing}
         audioPreset={audioPreset}
         streamConfig={streamConfig}
@@ -5041,6 +5407,7 @@ export const App: React.FC = () => {
         }}
         onChangeStreamPreset={handleSelectStreamPreset}
         onSetPeerVolume={handleSetPeerVolume}
+        onToggleCamera={() => void handleToggleCamera()}
         onOpenScreenShareModal={() => {
           setStreamError(null);
           setShowScreenShareModal(true);
@@ -5050,6 +5417,7 @@ export const App: React.FC = () => {
           if (!activeGuild) return;
           setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }));
           setVoiceViewMode('chat');
+          setMobilePane('chat');
         }}
         onToggleVoiceChannel={(chId) => {
           if (activeGuild) {
@@ -5057,9 +5425,11 @@ export const App: React.FC = () => {
           }
           if (joinedVoiceChannelId === chId) {
             setVoiceViewMode('room');
+            setMobilePane('chat');
           } else {
             if (outgoingCall) cancelOutgoingCall('cancelled');
             setVoiceViewMode('room');
+            setMobilePane('chat');
             void joinVoiceRoomKey(chId);
           }
         }}
@@ -5067,6 +5437,7 @@ export const App: React.FC = () => {
           if (!activeGuild) return;
           setActiveChannelByGuild((prev) => ({ ...prev, [activeGuild.id]: chId }));
           setVoiceViewMode('chat');
+          setMobilePane('chat');
         }}
         onInviteToChannel={(ch) => {
           if (!activeGuild) return;
@@ -5080,7 +5451,10 @@ export const App: React.FC = () => {
           setShowGuildManage(true);
         }}
         onOpenChannelSettings={(ch) => setSettingsChannelTarget(ch)}
-        onOpenVoiceRoom={() => setVoiceViewMode('room')}
+        onOpenVoiceRoom={() => {
+          setVoiceViewMode('room');
+          setMobilePane('chat');
+        }}
         onLeaveVoice={leaveActiveVoiceRoom}
         onToggleMic={handleToggleMic}
         onToggleDeafen={handleToggleDeafen}
@@ -5088,11 +5462,15 @@ export const App: React.FC = () => {
           setMode('dm');
           setActiveDmId(dmId);
           setVoiceViewMode('chat');
+          setMobilePane('chat');
           setDmChats((prev) =>
             prev.map((c) => (c.id === dmId ? { ...c, unreadCount: 0 } : c)),
           );
         }}
-        onOpenFlatFriendDm={handleOpenFlatFriendDm}
+        onOpenFlatFriendDm={(contact) => {
+          handleOpenFlatFriendDm(contact);
+          setMobilePane('chat');
+        }}
         onRenameDmChat={handleRenameDmChat}
         onDeleteDmChat={(chat) => setConfirmDeleteChat(chat)}
         onInspectFriend={(contact) => setInspectedFriend(contact)}
@@ -5100,6 +5478,7 @@ export const App: React.FC = () => {
           setMode('group');
           setActiveGroupId(groupId);
           setVoiceViewMode('chat');
+          setMobilePane('chat');
           setGroups((prev) =>
             prev.map((g) => (g.id === groupId ? { ...g, unreadCount: 0 } : g)),
           );
@@ -5214,6 +5593,10 @@ export const App: React.FC = () => {
         voiceInvitableContacts={contacts.filter((c) => !c.blocked)}
         micMuted={micMuted}
         deafened={deafened}
+        micAvailable={micAvailable}
+        micError={micError}
+        cameraEnabled={Boolean(localCameraStream)}
+        localCameraStream={localCameraStream}
         peerVolumes={currentUser.privacySettings.peer_volumes}
         activeScreenStream={activeScreenStream}
         streamConfig={streamConfig}
@@ -5226,6 +5609,9 @@ export const App: React.FC = () => {
           setShowScreenShareModal(true);
         }}
         onStopScreenStream={() => stopScreenShare(false)}
+        onToggleCamera={() => void handleToggleCamera()}
+        onRetryMic={() => void handleRetryMic()}
+        onUnlockAudio={() => voiceRtcRef.current?.unlockAudioPlayback()}
         onToggleCall={handleToggleChatCall}
         onToggleMic={handleToggleMic}
         onToggleDeafen={handleToggleDeafen}
@@ -5371,6 +5757,7 @@ export const App: React.FC = () => {
             return next;
           })
         }
+        onMobileBack={() => setMobilePane('nav')}
         onNotify={notify}
       />
 
@@ -6602,12 +6989,14 @@ export const App: React.FC = () => {
                   );
                 }
                 setVoiceViewMode('room');
+                setMobilePane('chat');
+                const callerPeers = isHex64(inv.senderId) ? [inv.senderId] : [];
                 if (inv.guildId && inv.channelId) {
                   setMode('guild');
                   setActiveGuildId(inv.guildId);
-                  void joinVoiceRoomKey(inv.channelId);
+                  void joinVoiceRoomKey(inv.channelId, callerPeers);
                 } else {
-                  void joinVoiceRoomKey(inv.roomId);
+                  void joinVoiceRoomKey(inv.roomId, callerPeers);
                 }
               }}
             >

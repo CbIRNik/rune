@@ -22,7 +22,7 @@ fi
 
 echo "==> Downloading release assets for $TAG from $REPO..."
 gh release download "$TAG" --repo "$REPO" --dir "$WORKDIR/assets" \
-  --pattern "*.dmg" --pattern "*.deb" --pattern "*.tar.gz" --pattern "*.zip"
+  --pattern "*.dmg" --pattern "*.deb" --pattern "*.tar.gz" --pattern "*.zip" --pattern "*.apk"
 
 echo "==> Building/running local 'rune sign-release'..."
 RUNE_BIN="${RUNE_BIN:-}"
