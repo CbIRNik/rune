@@ -289,6 +289,30 @@ impl DaemonEngine {
         self.profiles.load_client_prefs_json().await
     }
 
+    pub async fn set_biometric_enabled(
+        &self,
+        profile_id: Uuid,
+        enabled: bool,
+    ) -> Result<(), DaemonError> {
+        self.profiles
+            .set_biometric_enabled(profile_id, enabled)
+            .await
+    }
+
+    pub async fn is_biometric_enabled(&self, profile_id: Uuid) -> Result<bool, DaemonError> {
+        self.profiles.is_biometric_enabled(profile_id).await
+    }
+
+    pub async fn verify_profile_password(
+        &self,
+        profile_id: Uuid,
+        password: &str,
+    ) -> Result<bool, DaemonError> {
+        self.profiles
+            .verify_profile_password(profile_id, password)
+            .await
+    }
+
     pub async fn update_update_settings(
         &mut self,
         mode: &str,

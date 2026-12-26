@@ -556,6 +556,41 @@ impl ProfileManager {
         }
     }
 
+    /// Persists whether OS biometric unlock (e.g. macOS Touch ID) is enabled for `profile_id`.
+    pub async fn set_biometric_enabled(
+        &self,
+        profile_id: Uuid,
+        enabled: bool,
+    ) -> Result<(), DaemonError> {
+        if self.storage.get_profile(profile_id).await?.is_none() {
+            return Err(DaemonError::ProfileNotFound);
+        }
+        self.storage.set_profile_biometric(profile_id, enabled).await
+    }
+
+    /// Returns whether OS biometric unlock is marked enabled in local storage for `profile_id`.
+    pub async fn is_biometric_enabled(&self, profile_id: Uuid) -> Result<bool, DaemonError> {
+        let Some(row) = self.storage.get_profile(profile_id).await? else {
+            return Ok(false);
+        };
+        Ok(row.biometric_enabled)
+    }
+
+    /// Verifies `password` against `profile_id`'s primary DEK slot without mutating unlock
+    /// attempt counters or changing the active session.
+    pub async fn verify_profile_password(
+        &self,
+        profile_id: Uuid,
+        password: &str,
+    ) -> Result<bool, DaemonError> {
+        let row = self
+            .storage
+            .get_profile(profile_id)
+            .await?
+            .ok_or(DaemonError::ProfileNotFound)?;
+        Ok(row.lock_record.primary_slot.unwrap(password).is_ok())
+    }
+
     /// Encrypts and persists the active session's mutated `SocialGraph` to SQLite.
     pub async fn save_active_social_graph(&mut self, now: i64) -> Result<(), DaemonError> {
         let session = self.active.as_mut().ok_or(DaemonError::ProfileLocked)?;

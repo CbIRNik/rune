@@ -121,6 +121,22 @@ impl IpcState {
     pub fn engine(&self) -> &Arc<Mutex<DaemonEngine>> {
         &self.engine
     }
+
+    /// Verifies Host (DNS-rebinding), Origin (CSRF), and constant-time Bearer token for
+    /// auxiliary desktop-native loopback HTTP endpoints mounted alongside `/v1/command`.
+    pub fn verify_http_security(&self, headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
+        verify_request_security(self, headers, false)
+    }
+}
+
+/// Attaches the strict CORS headers matching `build_ipc_router` to an auxiliary response.
+pub fn attach_cors_headers(resp: Response, origin: Option<String>) -> Response {
+    attach_cors(resp, origin)
+}
+
+/// Public CORS preflight handler for auxiliary desktop-native loopback endpoints.
+pub async fn cors_preflight_handler(State(state): State<IpcState>, headers: HeaderMap) -> Response {
+    cors_preflight(State(state), headers).await
 }
 
 /// Generates a fresh 32-byte cryptographically random Bearer token and writes it atomically

@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Eye,
+  EyeOff,
   HeadphoneOff,
   Headphones,
   LayoutGrid,
@@ -77,6 +79,9 @@ interface VoiceRoomStageProps {
   cameraEnabled: boolean;
   peerVolumes: Record<string, number>;
   invitableContacts: Contact[];
+  watchedStreamPeerIds: string[];
+  onWatchStream: (peerId: string) => void;
+  onStopWatchingStream: (peerId: string) => void;
   onShowChat: () => void;
   onToggleMic: () => void;
   onRetryMic: () => void;
@@ -105,8 +110,20 @@ const LiveVideoElement: React.FC<{
     if (videoRefOut) videoRefOut.current = el;
     if (!el) return;
     el.srcObject = stream;
-    void el.play().catch(() => {});
+    const tryPlay = () => {
+      void el.play().catch(() => {});
+    };
+    tryPlay();
+    const tracks = stream.getVideoTracks();
+    for (const tr of tracks) {
+      tr.addEventListener('unmute', tryPlay);
+    }
+    el.addEventListener('loadedmetadata', tryPlay);
     return () => {
+      for (const tr of tracks) {
+        tr.removeEventListener('unmute', tryPlay);
+      }
+      el.removeEventListener('loadedmetadata', tryPlay);
       if (el.srcObject === stream) el.srcObject = null;
       if (videoRefOut && videoRefOut.current === el) videoRefOut.current = null;
     };
@@ -147,6 +164,9 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   cameraEnabled,
   peerVolumes,
   invitableContacts,
+  watchedStreamPeerIds,
+  onWatchStream,
+  onStopWatchingStream,
   onShowChat,
   onToggleMic,
   onRetryMic,
@@ -164,6 +184,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const [showInvitePopover, setShowInvitePopover] = useState(false);
   const [volumeOpenId, setVolumeOpenId] = useState<string | null>(null);
   const [focusedFeedKey, setFocusedFeedKey] = useState<string | null>(null);
+  const [hideLocalScreenPreview, setHideLocalScreenPreview] = useState(false);
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [ringNow, setRingNow] = useState(() => Date.now());
   const stageRootRef = useRef<HTMLElement | null>(null);
@@ -194,13 +215,60 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   );
   const selfParticipant = participants.find((p) => p.isSelf);
 
-  // Build unified list of ALL live video feeds in the room (screens + cameras, local + remote)
+  const watchedSet = useMemo(() => new Set(watchedStreamPeerIds), [watchedStreamPeerIds]);
+
+  // Remote peers who currently have an active screen share (whether we opted in to watch or not)
+  const remoteScreenBroadcasters = useMemo(() => {
+    const out: Array<{
+      peerId: string;
+      displayName: string;
+      crystalSeed: string;
+      avatarUrl?: string;
+      watching: boolean;
+      stream: MediaStream | null;
+    }> = [];
+    const seen = new Set<string>();
+    for (const p of participants) {
+      if (p.isSelf) continue;
+      const rm = remoteMedia[p.id];
+      const live = Boolean(p.screenSharing || rm?.remoteScreenAvailable || rm?.screenStream);
+      if (!live) continue;
+      seen.add(p.id);
+      out.push({
+        peerId: p.id,
+        displayName: p.displayName,
+        crystalSeed: p.crystalSeed,
+        avatarUrl: p.avatarUrl,
+        watching: watchedSet.has(p.id),
+        stream: rm?.screenStream ?? null,
+      });
+    }
+    for (const rm of Object.values(remoteMedia)) {
+      if (seen.has(rm.peerId)) continue;
+      if (!rm.remoteScreenAvailable && !rm.screenStream) continue;
+      out.push({
+        peerId: rm.peerId,
+        displayName: peerNameMap.get(rm.peerId) ?? `${rm.peerId.slice(0, 8)}…`,
+        crystalSeed: rm.peerId,
+        watching: watchedSet.has(rm.peerId),
+        stream: rm.screenStream ?? null,
+      });
+    }
+    return out;
+  }, [participants, peerNameMap, remoteMedia, watchedSet]);
+
+  const localWatcherCount = useMemo(
+    () => Object.values(remoteMedia).filter((m) => m.watchingMyScreen).length,
+    [remoteMedia],
+  );
+
+  // Build unified list of ALL live video feeds currently being watched/displayed (screens + cameras)
   const allFeeds = useMemo<StageFeed[]>(() => {
     const list: StageFeed[] = [];
 
     for (const rm of Object.values(remoteMedia)) {
       const name = peerNameMap.get(rm.peerId) ?? `${rm.peerId.slice(0, 8)}…`;
-      if (rm.screenStream) {
+      if (rm.screenStream && watchedSet.has(rm.peerId)) {
         list.push({
           key: `remote:${rm.peerId}:screen`,
           kind: 'screen',
@@ -250,7 +318,15 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     }
 
     return list;
-  }, [localCameraStream, localScreenStream, locale, peerNameMap, remoteMedia, selfParticipant?.id]);
+  }, [
+    localCameraStream,
+    localScreenStream,
+    locale,
+    peerNameMap,
+    remoteMedia,
+    selfParticipant?.id,
+    watchedSet,
+  ]);
 
   // If the currently focused stream stopped, return cleanly to Room Grid
   useEffect(() => {
@@ -262,7 +338,6 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const focusedFeed = focusedFeedKey
     ? (allFeeds.find((f) => f.key === focusedFeedKey) ?? null)
     : null;
-  const screenFeeds = allFeeds.filter((f) => f.kind === 'screen');
   const hasAnyVideo = allFeeds.length > 0;
 
   // Sync native OS/WebKit fullscreen changes & allow Escape to exit stage fullscreen
@@ -543,6 +618,20 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                       </button>
                     </>
                   )}
+                  {!focusedFeed.isSelf && focusedFeed.kind === 'screen' && (
+                    <button
+                      type="button"
+                      className="voice-focus-action-btn danger"
+                      onClick={() => {
+                        onStopWatchingStream(focusedFeed.peerId);
+                        setFocusedFeedKey(null);
+                      }}
+                      title={locale === 'en' ? 'Stop watching stream' : 'Отключиться от стрима'}
+                    >
+                      <EyeOff size={13} />
+                      <span>{locale === 'en' ? 'Leave stream' : 'Не смотреть'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="voice-focus-action-btn"
@@ -705,69 +794,252 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
             </div>
           </>
         ) : (
-          /* ==================== ROOM GRID VIEW (default, nothing pinned!) ==================== */
+          /* ==================== ROOM GRID VIEW (Discord-style separate Stream Cards!) ==================== */
           <div
             className={`voice-full-cards-grid ${
-              participants.length === 1 && screenFeeds.length === 0 && !isGuildVoiceChannel
+              participants.length === 1 &&
+              remoteScreenBroadcasters.length === 0 &&
+              !localScreenStream &&
+              !isGuildVoiceChannel
                 ? 'single-card'
                 : ''
             }`}
           >
-            {/* Active Screen Shares appear as collapsible/expandable cards right in the room grid */}
-            {screenFeeds.map((feed) => (
-              <div
-                key={feed.key}
-                className="voice-full-card has-video screen-grid-card"
-                onClick={() => setFocusedFeedKey(feed.key)}
-                title={locale === 'en' ? 'Click to focus screen' : 'Нажмите, чтобы развернуть экран'}
-              >
-                <LiveVideoElement
-                  stream={feed.stream}
-                  className="voice-card-bg-video contain"
-                />
-                <div className="voice-card-top-overlay">
-                  <span className="stream-live-pill">
-                    <span className="stream-live-dot" />
-                    <span>{feed.label}</span>
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    {feed.key === 'local:screen' && (
+            {/* Remote Screen Shares: Separate Discord-style opt-in window in the room grid */}
+            {remoteScreenBroadcasters.map((br) => {
+              const feedKey = `remote:${br.peerId}:screen`;
+              if (!br.watching) {
+                return (
+                  <div
+                    key={feedKey}
+                    className="voice-full-card screen-optin-card"
+                    onClick={() => onWatchStream(br.peerId)}
+                  >
+                    <div className="voice-card-top-overlay">
+                      <span className="stream-live-pill">
+                        <span className="stream-live-dot" />
+                        <span>LIVE · {locale === 'en' ? 'Screen' : 'Стрим экрана'}</span>
+                      </span>
+                    </div>
+                    <div className="screen-optin-center">
+                      <AvatarMark
+                        name={br.displayName}
+                        crystalSeed={br.crystalSeed}
+                        avatarUrl={br.avatarUrl}
+                        size={54}
+                        ringColor="var(--gold-hover)"
+                      />
+                      <div className="screen-optin-title">
+                        {br.displayName}{' '}
+                        {locale === 'en' ? 'is sharing their screen' : 'ведёт стрим экрана'}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-primary screen-watch-cta"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onWatchStream(br.peerId);
+                        }}
+                      >
+                        <Eye size={14} />
+                        <span>{locale === 'en' ? 'Watch Stream' : 'Смотреть стрим'}</span>
+                      </button>
+                    </div>
+                    <div className="voice-full-card-footer">
+                      <span className="voice-full-name-pill">
+                        <MonitorUp size={12} color="var(--gold-hover)" />
+                        <span>{br.displayName}</span>
+                      </span>
+                      <span className="voice-tile-badge">
+                        {locale === 'en' ? 'Click to join stream' : 'Отдельное окно'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={feedKey}
+                  className={`voice-full-card screen-grid-card ${br.stream ? 'has-video' : ''}`}
+                  onClick={() => {
+                    if (br.stream) setFocusedFeedKey(feedKey);
+                  }}
+                >
+                  {br.stream ? (
+                    <LiveVideoElement
+                      stream={br.stream}
+                      className="voice-card-bg-video contain"
+                    />
+                  ) : (
+                    <div className="screen-optin-center">
+                      <MonitorUp size={30} color="var(--gold-hover)" />
+                      <div className="screen-optin-title">
+                        {locale === 'en'
+                          ? `Connecting to ${br.displayName}'s stream…`
+                          : `Подключение к стриму ${br.displayName}…`}
+                      </div>
+                    </div>
+                  )}
+                  <div className="voice-card-top-overlay">
+                    <span className="stream-live-pill">
+                      <span className="stream-live-dot" />
+                      <span>
+                        {br.displayName} · {locale === 'en' ? 'Screen' : 'Экран'}
+                      </span>
+                    </span>
+                    <div style={{ display: 'flex', gap: 6 }}>
                       <button
                         type="button"
                         className="voice-focus-action-btn danger"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onStopScreenShare();
+                          onStopWatchingStream(br.peerId);
                         }}
-                        title={locale === 'en' ? 'Stop screen share' : 'Остановить стрим'}
+                        title={locale === 'en' ? 'Stop watching' : 'Закрыть просмотр'}
                       >
-                        <Square size={11} />
+                        <EyeOff size={12} />
                       </button>
+                      {br.stream && (
+                        <button
+                          type="button"
+                          className="voice-focus-action-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setFocusedFeedKey(feedKey);
+                          }}
+                          title={locale === 'en' ? 'Focus' : 'Развернуть'}
+                        >
+                          <Maximize2 size={12.5} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="voice-full-card-footer">
+                    <span className="voice-full-name-pill">
+                      <MonitorUp size={12} color="var(--gold-hover)" />
+                      <span>{br.displayName}</span>
+                    </span>
+                    {br.stream && (
+                      <span className="voice-tile-badge gold">
+                        {locale === 'en' ? 'Click to expand' : 'Развернуть'}
+                      </span>
                     )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Local Screen Share: Separate window in the room grid with viewer count & preview toggle */}
+            {localScreenStream && (
+              <div
+                key="local:screen"
+                className={`voice-full-card screen-grid-card ${!hideLocalScreenPreview ? 'has-video' : ''}`}
+                onClick={() => {
+                  if (!hideLocalScreenPreview) setFocusedFeedKey('local:screen');
+                }}
+              >
+                {!hideLocalScreenPreview ? (
+                  <LiveVideoElement
+                    stream={localScreenStream}
+                    className="voice-card-bg-video contain"
+                  />
+                ) : (
+                  <div className="screen-optin-center">
+                    <MonitorUp size={28} color="var(--gold-hover)" />
+                    <div className="screen-optin-title">
+                      {locale === 'en'
+                        ? 'Your screen is live (preview hidden)'
+                        : 'Ваш экран транслируется (превью скрыто)'}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 32, fontSize: 12 }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setHideLocalScreenPreview(false);
+                      }}
+                    >
+                      <Eye size={13} />
+                      <span>{locale === 'en' ? 'Show preview' : 'Показать превью'}</span>
+                    </button>
+                  </div>
+                )}
+                <div className="voice-card-top-overlay">
+                  <span className="stream-live-pill">
+                    <span className="stream-live-dot" />
+                    <span>{locale === 'en' ? 'Your Screen · LIVE' : 'Ваш экран · LIVE'}</span>
+                  </span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <span className="voice-tile-badge" title={locale === 'en' ? 'Viewers' : 'Зрители'}>
+                      <Eye size={10.5} />
+                      <span>{localWatcherCount}</span>
+                    </span>
                     <button
                       type="button"
                       className="voice-focus-action-btn"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setFocusedFeedKey(feed.key);
+                        setHideLocalScreenPreview((v) => !v);
                       }}
-                      title={locale === 'en' ? 'Focus' : 'Развернуть'}
+                      title={
+                        hideLocalScreenPreview
+                          ? locale === 'en'
+                            ? 'Show preview'
+                            : 'Показать превью'
+                          : locale === 'en'
+                            ? 'Hide preview'
+                            : 'Скрыть превью'
+                      }
                     >
-                      <Maximize2 size={12.5} />
+                      {hideLocalScreenPreview ? <Eye size={12} /> : <EyeOff size={12} />}
                     </button>
+                    <button
+                      type="button"
+                      className="voice-focus-action-btn danger"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onStopScreenShare();
+                      }}
+                      title={locale === 'en' ? 'Stop screen share' : 'Остановить стрим'}
+                    >
+                      <Square size={11} />
+                    </button>
+                    {!hideLocalScreenPreview && (
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setFocusedFeedKey('local:screen');
+                        }}
+                        title={locale === 'en' ? 'Focus' : 'Развернуть'}
+                      >
+                        <Maximize2 size={12.5} />
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="voice-full-card-footer">
                   <span className="voice-full-name-pill">
                     <MonitorUp size={12} color="var(--gold-hover)" />
-                    <span>{feed.shortLabel}</span>
+                    <span>{locale === 'en' ? 'Your Screen' : 'Ваш экран'}</span>
                   </span>
-                  <span className="voice-tile-badge gold">
-                    {locale === 'en' ? 'Click to expand' : 'Развернуть'}
-                  </span>
+                  <button
+                    type="button"
+                    className="voice-tile-badge gold clickable"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenScreenShare();
+                    }}
+                  >
+                    <SlidersHorizontal size={10.5} />
+                    <span>{locale === 'en' ? 'Quality' : 'Качество'}</span>
+                  </button>
                 </div>
               </div>
-            ))}
+            )}
 
             {/* Participant Cards (show live camera video when camera is ON!) */}
             {participants.map((p) => {
@@ -900,7 +1172,10 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
             })}
 
             {/* Companion Invite Card when sitting alone in a Guild Voice Channel */}
-            {isGuildVoiceChannel && participants.length === 1 && screenFeeds.length === 0 && (
+            {isGuildVoiceChannel &&
+              participants.length === 1 &&
+              remoteScreenBroadcasters.length === 0 &&
+              !localScreenStream && (
               <div className="voice-full-card voice-full-invite-card">
                 <div className="voice-invite-emblem">
                   <UserPlus size={28} color="var(--gold-hover)" strokeWidth={1.6} />

@@ -1059,6 +1059,89 @@ export class RuneDaemonClient {
     }
     return events;
   }
+
+  async getBiometricStatus(
+    profileId?: string | null,
+  ): Promise<{ supported: boolean; enrolled: boolean; label: string }> {
+    if (!this.isConnected()) {
+      return { supported: false, enrolled: false, label: 'Touch ID' };
+    }
+    try {
+      const base = normalizeBaseUrl(this.config.baseUrl);
+      const q = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+      const resp = await fetch(`${base}/v1/biometric/status${q}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${this.config.token}` },
+      });
+      if (!resp.ok) {
+        return { supported: false, enrolled: false, label: 'Touch ID' };
+      }
+      return (await resp.json()) as { supported: boolean; enrolled: boolean; label: string };
+    } catch {
+      return { supported: false, enrolled: false, label: 'Touch ID' };
+    }
+  }
+
+  async enrollBiometric(
+    profileId: string,
+    password: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const base = normalizeBaseUrl(this.config.baseUrl);
+    const resp = await fetch(`${base}/v1/biometric/enroll`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.config.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ profile_id: profileId, password }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!resp.ok || !body.ok) {
+      return { ok: false, error: body.error ?? `HTTP ${resp.status}` };
+    }
+    return { ok: true };
+  }
+
+  async disableBiometric(profileId: string): Promise<{ ok: boolean; error?: string }> {
+    const base = normalizeBaseUrl(this.config.baseUrl);
+    const resp = await fetch(`${base}/v1/biometric/disable`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.config.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ profile_id: profileId }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!resp.ok || !body.ok) {
+      return { ok: false, error: body.error ?? `HTTP ${resp.status}` };
+    }
+    return { ok: true };
+  }
+
+  async unlockBiometric(
+    profileId: string,
+  ): Promise<{ ok: boolean; profile_id?: string; rune_id?: string; error?: string }> {
+    const base = normalizeBaseUrl(this.config.baseUrl);
+    const resp = await fetch(`${base}/v1/biometric/unlock`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.config.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ profile_id: profileId }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      profile_id?: string;
+      rune_id?: string;
+      error?: string;
+    };
+    if (!resp.ok || !body.ok) {
+      return { ok: false, error: body.error ?? `HTTP ${resp.status}` };
+    }
+    return { ok: true, profile_id: body.profile_id, rune_id: body.rune_id };
+  }
 }
 
 export const daemonClient = new RuneDaemonClient();

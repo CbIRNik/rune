@@ -30,7 +30,10 @@ interface LockScreenProps {
   daemonStatus: DaemonConnectionStatus;
   daemonConfig: DaemonConnectionConfig;
   daemonDetail?: string;
+  biometricSupported?: boolean;
+  biometricLabel?: string;
   onUnlock: (profileId: string | null, password: string) => Promise<{ ok: boolean; error?: string }>;
+  onBiometricUnlock?: (profileId: string) => Promise<{ ok: boolean; error?: string }>;
   onCreateAccount: (params: {
     displayName: string;
     password: string;
@@ -61,7 +64,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   daemonStatus,
   daemonConfig,
   daemonDetail: _daemonDetail,
+  biometricSupported = false,
+  biometricLabel = 'Touch ID',
   onUnlock,
+  onBiometricUnlock,
   onCreateAccount,
   onRecoverAccount,
   onDeleteLocalProfile,
@@ -446,18 +452,45 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               <button type="submit" className="btn-primary" style={{ flex: 1 }} disabled={busy}>
                 {busy ? t('checkingBtn') : t('loginBtn')}
               </button>
-              {!hiddenMode && selected?.biometricEnabled && daemonStatus !== 'connected' && (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => {
-                    void onUnlock(selected.id, '');
-                  }}
-                  title={t('biometricTitle')}
-                >
-                  <Fingerprint size={16} color="var(--gold)" />
-                </button>
-              )}
+              {!hiddenMode &&
+                selected?.biometricEnabled &&
+                ((daemonStatus === 'connected' && biometricSupported && onBiometricUnlock) ||
+                  daemonStatus !== 'connected') && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={busy}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '0 13px',
+                      borderColor: 'var(--gold-border)',
+                    }}
+                    onClick={() => {
+                      if (!selected) return;
+                      setAuthError(null);
+                      setBusy(true);
+                      const req =
+                        daemonStatus === 'connected' && onBiometricUnlock
+                          ? onBiometricUnlock(selected.id)
+                          : onUnlock(selected.id, '');
+                      void req
+                        .then((res) => {
+                          if (!res.ok) {
+                            setAuthError(res.error ?? t('wrongPasswordErr'));
+                          }
+                        })
+                        .finally(() => setBusy(false));
+                    }}
+                    title={biometricLabel || t('biometricTitle')}
+                  >
+                    <Fingerprint size={16} color="var(--gold-hover)" />
+                    <span style={{ fontSize: 12.5, color: 'var(--gold-hover)' }}>
+                      {biometricLabel}
+                    </span>
+                  </button>
+                )}
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'center', marginTop: 11 }}>

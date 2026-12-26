@@ -50,6 +50,8 @@ use tokio::sync::{Mutex, oneshot};
 use tracing_subscriber::EnvFilter;
 use wry::WebViewBuilder;
 
+mod biometric;
+
 #[derive(Debug, Parser)]
 #[command(name = "rune daemon", version, about = "Run headless Rune local user daemon")]
 struct DaemonArgs {
@@ -421,7 +423,8 @@ async fn start_services(
     ipc_cfg.allowed_origins.push(ui_origin.to_ascii_lowercase());
 
     let ipc_state = IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg);
-    let ipc_router = build_ipc_router(ipc_state);
+    let ipc_router = build_ipc_router(ipc_state.clone())
+        .merge(biometric::build_biometric_router(ipc_state));
     tasks.push(tokio::spawn(async move {
         let _ = axum::serve(ipc_listener, ipc_router).await;
     }));

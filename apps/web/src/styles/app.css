@@ -6474,4 +6474,162 @@
   .updates-channel-grid {
     grid-template-columns: 1fr !important;
   }
+
+  .media-device-grid {
+    grid-template-columns: 1fr !important;
+  }
+
+  .call-reconnect-banner {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+}
+
+/* Discord-style separate opt-in screen share card inside Voice Room Grid */
+.voice-full-card.screen-optin-card {
+  background: radial-gradient(circle at 50% 35%, rgba(160, 132, 71, 0.14), rgba(10, 11, 16, 0.96) 72%);
+  border-color: var(--gold-border);
+  cursor: pointer;
+}
+
+.voice-full-card.screen-optin-card:hover {
+  border-color: var(--gold-hover);
+  background: radial-gradient(circle at 50% 35%, rgba(196, 162, 92, 0.2), rgba(12, 14, 20, 0.98) 72%);
+}
+
+.screen-optin-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  padding: 20px 16px;
+  z-index: 2;
+}
+
+.screen-optin-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-strong);
+  max-width: 260px;
+}
+
+.screen-watch-cta {
+  height: 34px;
+  padding: 0 15px;
+  font-size: 12.5px;
+  gap: 7px;
+  border-radius: 10px;
+}
+
+/* Call Disconnect Quick-Reconnect Grace Banner */
+.call-reconnect-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: linear-gradient(90deg, rgba(160, 132, 71, 0.14), rgba(14, 15, 20, 0.96));
+  border-bottom: 1px solid var(--gold-border);
+  flex-shrink: 0;
+}
+
+.call-reconnect-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.call-reconnect-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background: var(--gold-hover);
+  box-shadow: 0 0 8px rgba(196, 162, 92, 0.65);
+  flex-shrink: 0;
+}
+
+.call-reconnect-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.call-reconnect-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.call-reconnect-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Voice & Video Settings Panel */
+.media-device-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.media-select {
+  appearance: none;
+  background-color: var(--bg-canvas);
+  color: var(--text-strong);
+  height: 36px;
+  font-size: 12.8px;
+  cursor: pointer;
+}
+
+.media-test-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.mic-meter-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-top: 10px;
+}
+
+.mic-meter-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #3faf6c, var(--gold-hover));
+  border-radius: 9999px;
+  transition: width 60ms linear;
+}
+
+.cam-preview-box {
+  margin-top: 12px;
+  width: 100%;
+  max-width: 360px;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: #000;
+}
+
+@keyframes runeSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin-icon {
+  animation: runeSpin 0.85s linear infinite;
 }

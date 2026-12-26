@@ -25,9 +25,12 @@ tao = "0.33"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 wry = { version = "0.51", features = ["fullscreen"] }
+zeroize.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 muda = "0.16"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSString"] }

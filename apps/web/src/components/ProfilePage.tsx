@@ -7,8 +7,10 @@ import {
   Check,
   Copy,
   Download,
+  Fingerprint,
   Globe,
   HardDrive,
+  Headphones,
   Image as ImageIcon,
   KeyRound,
   Lock,
@@ -44,6 +46,7 @@ import {
   DEFAULT_WIPE_POLICY,
   Guild,
   LocalProfile,
+  MediaDeviceSettings,
   NodeDescriptor,
   PresenceStatus,
   PrivacyLevel,
@@ -68,12 +71,14 @@ import { PrivacyIcon } from './PrivacyIcon';
 import { ProfileCard } from './ProfileCard';
 import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark, RunicQrSvg } from './RuneEmblem';
+import { VoiceVideoSettingsPanel } from './VoiceVideoSettingsPanel';
 
 export type ProfileSection =
   | 'card'
   | 'rune_qr'
   | 'devices'
   | 'notifications'
+  | 'media'
   | 'privacy'
   | 'security'
   | 'vault'
@@ -99,6 +104,11 @@ interface ProfilePageProps {
   updateBusy: 'idle' | 'checking' | 'downloading' | 'applying';
   notificationSettings: NotificationSettings;
   onUpdateNotificationSettings: (patch: Partial<NotificationSettings>) => void;
+  mediaSettings: MediaDeviceSettings;
+  onUpdateMediaSettings: (patch: Partial<MediaDeviceSettings>) => void;
+  biometricStatus: { supported: boolean; enrolled: boolean; label: string };
+  onEnrollBiometric: (password: string) => Promise<{ ok: boolean; error?: string }>;
+  onDisableBiometric: () => Promise<void>;
   onToggleAdvancedMode: () => void;
   onTogglePrivacyModes: () => void;
   onLockProfile: () => void;
@@ -150,6 +160,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   updateBusy,
   notificationSettings,
   onUpdateNotificationSettings,
+  mediaSettings,
+  onUpdateMediaSettings,
+  biometricStatus,
+  onEnrollBiometric,
+  onDisableBiometric,
   onToggleAdvancedMode,
   onTogglePrivacyModes,
   onLockProfile,
@@ -195,13 +210,16 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.12';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.13';
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
   const [newPass, setNewPass] = useState('');
+  const [bioPass, setBioPass] = useState('');
+  const [bioBusy, setBioBusy] = useState(false);
+  const [bioError, setBioError] = useState<string | null>(null);
   const [wipePolicy, setWipePolicy] = useState<WipePolicyConfig>(
     profile.wipePolicy ?? DEFAULT_WIPE_POLICY,
   );
@@ -381,6 +399,11 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             'notifications',
             locale === 'en' ? 'Notifications' : 'Уведомления',
             <Bell size={14} />,
+          )}
+          {navBtn(
+            'media',
+            locale === 'en' ? 'Voice & Video' : 'Голос и видео',
+            <Headphones size={14} />,
           )}
           {navBtn('privacy', t('tabPrivacy'), <Lock size={14} />)}
           {navBtn(
@@ -1086,6 +1109,16 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             </div>
           )}
 
+          {/* ==================== SETTINGS: VOICE & VIDEO ==================== */}
+          {section === 'media' && (
+            <VoiceVideoSettingsPanel
+              settings={mediaSettings}
+              advancedMode={advancedMode}
+              onChange={onUpdateMediaSettings}
+              onNotify={onNotify}
+            />
+          )}
+
           {/* ==================== SETTINGS: PRIVACY & LANGUAGE ==================== */}
           {section === 'privacy' && (
             <div className="profile-section-view" key="privacy" style={{ maxWidth: 680 }}>
@@ -1429,6 +1462,104 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </button>
                 </div>
               </div>
+
+              {biometricStatus.supported && (
+                <div className="security-block" style={{ marginTop: 12 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                    }}
+                  >
+                    <div className="security-block-head" style={{ marginBottom: 0 }}>
+                      <Fingerprint size={15} color="var(--gold-hover)" />
+                      <span>{biometricStatus.label}</span>
+                    </div>
+                    <span
+                      className={`daemon-badge ${biometricStatus.enrolled ? 'live' : ''}`}
+                      style={{ fontSize: 11 }}
+                    >
+                      {biometricStatus.enrolled
+                        ? locale === 'en'
+                          ? 'Active'
+                          : 'Включено'
+                        : locale === 'en'
+                          ? 'Off'
+                          : 'Выключено'}
+                    </span>
+                  </div>
+                  <p className="security-block-desc" style={{ marginTop: 6 }}>
+                    {locale === 'en'
+                      ? `Unlock this profile on this Mac using ${biometricStatus.label}. Your device password is stored strictly in macOS Keychain and never leaves native code.`
+                      : `Разблокировка этого профиля через ${biometricStatus.label}. Локальный пароль устройства хранится в системной связке ключей macOS Keychain и не передаётся в интерфейс.`}
+                  </p>
+                  {biometricStatus.enrolled ? (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 34, padding: '0 14px', fontSize: 12.5 }}
+                      disabled={bioBusy}
+                      onClick={() => {
+                        setBioBusy(true);
+                        setBioError(null);
+                        void onDisableBiometric().finally(() => setBioBusy(false));
+                      }}
+                    >
+                      <span>
+                        {locale === 'en'
+                          ? `Disable ${biometricStatus.label}`
+                          : `Отключить ${biometricStatus.label}`}
+                      </span>
+                    </button>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <input
+                          type="password"
+                          className="field-input"
+                          style={{ height: 34, fontSize: 12.5, flex: 1, minWidth: 180 }}
+                          value={bioPass}
+                          onChange={(e) => {
+                            setBioPass(e.target.value);
+                            setBioError(null);
+                          }}
+                          placeholder={t('confirmDevicePassPlaceholder')}
+                        />
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ height: 34, padding: '0 14px', fontSize: 12.5 }}
+                          disabled={bioBusy || !bioPass.trim()}
+                          onClick={() => {
+                            setBioBusy(true);
+                            setBioError(null);
+                            void onEnrollBiometric(bioPass)
+                              .then((res) => {
+                                if (res.ok) setBioPass('');
+                                else setBioError(res.error ?? 'Failed');
+                              })
+                              .finally(() => setBioBusy(false));
+                          }}
+                        >
+                          <Fingerprint size={13.5} />
+                          <span>
+                            {bioBusy
+                              ? '…'
+                              : locale === 'en'
+                                ? `Enable ${biometricStatus.label}`
+                                : `Включить ${biometricStatus.label}`}
+                          </span>
+                        </button>
+                      </div>
+                      {bioError && (
+                        <div style={{ fontSize: 12, color: '#e08b84' }}>{bioError}</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {advancedMode && (
                 <div className="security-block" style={{ marginTop: 12 }}>
@@ -1967,6 +2098,104 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </div>
                 )}
               </div>
+
+              {biometricStatus.supported && (
+                <div className="security-block" style={{ marginTop: 12 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                    }}
+                  >
+                    <div className="security-block-head" style={{ marginBottom: 0 }}>
+                      <Fingerprint size={15} color="var(--gold-hover)" />
+                      <span>{biometricStatus.label}</span>
+                    </div>
+                    <span
+                      className={`daemon-badge ${biometricStatus.enrolled ? 'live' : ''}`}
+                      style={{ fontSize: 11 }}
+                    >
+                      {biometricStatus.enrolled
+                        ? locale === 'en'
+                          ? 'Active'
+                          : 'Включено'
+                        : locale === 'en'
+                          ? 'Off'
+                          : 'Выключено'}
+                    </span>
+                  </div>
+                  <p className="security-block-desc" style={{ marginTop: 6 }}>
+                    {locale === 'en'
+                      ? `Unlock this profile on this Mac using ${biometricStatus.label}. Your device password is stored strictly in macOS Keychain and never leaves native code.`
+                      : `Разблокировка этого профиля через ${biometricStatus.label}. Локальный пароль устройства хранится в системной связке ключей macOS Keychain и не передаётся в интерфейс.`}
+                  </p>
+                  {biometricStatus.enrolled ? (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 34, padding: '0 14px', fontSize: 12.5 }}
+                      disabled={bioBusy}
+                      onClick={() => {
+                        setBioBusy(true);
+                        setBioError(null);
+                        void onDisableBiometric().finally(() => setBioBusy(false));
+                      }}
+                    >
+                      <span>
+                        {locale === 'en'
+                          ? `Disable ${biometricStatus.label}`
+                          : `Отключить ${biometricStatus.label}`}
+                      </span>
+                    </button>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <input
+                          type="password"
+                          className="field-input"
+                          style={{ height: 34, fontSize: 12.5, flex: 1, minWidth: 180 }}
+                          value={bioPass}
+                          onChange={(e) => {
+                            setBioPass(e.target.value);
+                            setBioError(null);
+                          }}
+                          placeholder={t('confirmDevicePassPlaceholder')}
+                        />
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ height: 34, padding: '0 14px', fontSize: 12.5 }}
+                          disabled={bioBusy || !bioPass.trim()}
+                          onClick={() => {
+                            setBioBusy(true);
+                            setBioError(null);
+                            void onEnrollBiometric(bioPass)
+                              .then((res) => {
+                                if (res.ok) setBioPass('');
+                                else setBioError(res.error ?? 'Failed');
+                              })
+                              .finally(() => setBioBusy(false));
+                          }}
+                        >
+                          <Fingerprint size={13.5} />
+                          <span>
+                            {bioBusy
+                              ? '…'
+                              : locale === 'en'
+                                ? `Enable ${biometricStatus.label}`
+                                : `Включить ${biometricStatus.label}`}
+                          </span>
+                        </button>
+                      </div>
+                      {bioError && (
+                        <div style={{ fontSize: 12, color: '#e08b84' }}>{bioError}</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {advancedMode && (
                 <>

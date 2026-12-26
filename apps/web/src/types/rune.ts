@@ -58,6 +58,41 @@ export const STREAM_RESOLUTION_DIMS: Record<
   '1440p': { width: 2560, height: 1440 },
 };
 
+export type NoiseSuppressionMode = 'off' | 'standard' | 'enhanced';
+export type CallAudioCodec = 'auto' | 'opus' | 'g722' | 'pcmu';
+export type CallVideoCodec = 'auto' | 'h264' | 'vp8' | 'vp9' | 'av1';
+export type VoiceNoteCodec = 'auto' | 'opus' | 'aac' | 'wav';
+
+export interface MediaDeviceSettings {
+  audioInputId: string;
+  audioOutputId: string;
+  videoInputId: string;
+  noiseSuppression: NoiseSuppressionMode;
+  echoCancellationInCalls: boolean;
+  autoGainControl: boolean;
+  callAudioCodec: CallAudioCodec;
+  callVideoCodec: CallVideoCodec;
+  voiceNoteCodec: VoiceNoteCodec;
+  voiceNoteBitrateKbps: 64 | 96 | 128 | 192;
+  /** Optional custom TURN relay URL (`turn:host:3478` / `turns:host:5349`) for strict symmetric NATs. */
+  turnServerUrl?: string;
+  turnUsername?: string;
+  turnCredential?: string;
+}
+
+export const DEFAULT_MEDIA_DEVICE_SETTINGS: MediaDeviceSettings = {
+  audioInputId: 'default',
+  audioOutputId: 'default',
+  videoInputId: 'default',
+  noiseSuppression: 'standard',
+  echoCancellationInCalls: true,
+  autoGainControl: false,
+  callAudioCodec: 'auto',
+  callVideoCodec: 'auto',
+  voiceNoteCodec: 'auto',
+  voiceNoteBitrateKbps: 128,
+};
+
 export const DEFAULT_SCREEN_STREAM_CONFIG: ScreenStreamConfig = {
   preset: 'Medium',
   resolution: '720p',

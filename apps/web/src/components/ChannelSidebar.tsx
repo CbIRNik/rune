@@ -7,31 +7,25 @@ import {
   Edit3,
   Hash,
   HeadphoneOff,
-  Headphones,
   Lock,
   LogOut,
   MessageCircle,
   MessageSquare,
   MessagesSquare,
-  Mic,
   MicOff,
   MonitorUp,
   MoreHorizontal,
-  PhoneOff,
   Pin,
   Plus,
   Search,
   Settings,
   Signal,
   SlidersHorizontal,
-  Smartphone,
   Trash2,
   User,
   UserMinus,
   UserPlus,
   Users,
-  Video,
-  VideoOff,
   Volume2,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -106,6 +100,7 @@ interface ChannelSidebarProps {
   onOpenGuildManage: () => void;
   onOpenProfile: () => void;
   onOpenSettings: () => void;
+  onOpenMediaSettings?: () => void;
 }
 
 export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
@@ -123,7 +118,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   activeVoiceLabel,
   micMuted,
   deafened,
-  cameraEnabled,
+  cameraEnabled: _cameraEnabled,
   screenSharing,
   audioPreset,
   streamConfig,
@@ -131,18 +126,18 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onChangeAudioPreset,
   onChangeStreamPreset,
   onSetPeerVolume,
-  onToggleCamera,
+  onToggleCamera: _onToggleCamera,
   onOpenScreenShareModal,
-  onTransferVoiceToThisDevice,
+  onTransferVoiceToThisDevice: _onTransferVoiceToThisDevice,
   onSelectChannel,
   onToggleVoiceChannel,
   onOpenVoiceChannelChat,
   onInviteToChannel,
   onOpenChannelSettings,
   onOpenVoiceRoom,
-  onLeaveVoice,
-  onToggleMic,
-  onToggleDeafen,
+  onLeaveVoice: _onLeaveVoice,
+  onToggleMic: _onToggleMic,
+  onToggleDeafen: _onToggleDeafen,
   onSelectDm,
   onOpenFlatFriendDm,
   onRenameDmChat,
@@ -162,6 +157,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onOpenGuildManage,
   onOpenProfile,
   onOpenSettings,
+  onOpenMediaSettings,
 }) => {
   const { locale, t, privacyMeta, audioPresets, streamPresets } = useI18n();
   const [query, setQuery] = useState('');
@@ -1234,18 +1230,22 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                 <span>{t('qosOneDevice')}</span>
               </div>
 
-              <button
-                type="button"
-                className="btn-ghost"
-                style={{ width: '100%', height: 30, fontSize: 11.5, marginBottom: 8, borderRadius: 8 }}
-                onClick={() => {
-                  onTransferVoiceToThisDevice();
-                  setShowQosPopover(false);
-                }}
-              >
-                <Smartphone size={12.5} color="var(--gold-hover)" />
-                <span>{t('transferCallHere')}</span>
-              </button>
+              {onOpenMediaSettings && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ width: '100%', height: 30, fontSize: 11.5, marginBottom: 8, borderRadius: 8 }}
+                  onClick={() => {
+                    setShowQosPopover(false);
+                    onOpenMediaSettings();
+                  }}
+                >
+                  <SlidersHorizontal size={12.5} color="var(--gold-hover)" />
+                  <span>
+                    {locale === 'en' ? 'Mic, Camera & Codecs' : 'Микрофон, камера и кодеки'}
+                  </span>
+                </button>
+              )}
 
               <div className="nav-section-title" style={{ padding: '4px 4px 6px' }}>
                 {t('voiceQualityHeading')}
@@ -1331,68 +1331,19 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
             </div>
           )}
 
-          <div className="voice-bar-actions" style={{ display: 'flex', gap: 1, flexShrink: 0 }}>
+          <div className="voice-bar-actions" style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
             <button
               type="button"
               className={`icon-btn ${showQosPopover ? 'active' : ''}`}
-              style={{ width: 27, height: 27 }}
+              style={{ width: 30, height: 30 }}
               onClick={() => setShowQosPopover((v) => !v)}
-              title={t('qosButtonTitle')}
-            >
-              <SlidersHorizontal size={13} />
-            </button>
-            <button
-              type="button"
-              className={`icon-btn ${cameraEnabled ? 'active stream-live-icon' : ''}`}
-              style={{ width: 27, height: 27 }}
-              onClick={onToggleCamera}
               title={
-                cameraEnabled
-                  ? locale === 'en'
-                    ? 'Turn off camera'
-                    : 'Выключить камеру'
-                  : locale === 'en'
-                    ? 'Turn on camera'
-                    : 'Включить камеру'
+                locale === 'en'
+                  ? 'Connection & audio/stream quality'
+                  : 'Настройки подключения и качества'
               }
             >
-              {cameraEnabled ? <Video size={13.5} /> : <VideoOff size={13.5} />}
-            </button>
-            <button
-              type="button"
-              className={`icon-btn ${screenSharing ? 'active stream-live-icon' : ''}`}
-              style={{ width: 27, height: 27 }}
-              onClick={onOpenScreenShareModal}
-              title={screenSharing ? t('streamSettingsBtn') : t('screenShareStart')}
-            >
-              <MonitorUp size={13.5} />
-            </button>
-            <button
-              type="button"
-              className={`icon-btn ${effectiveMicMuted ? 'muted-danger' : ''}`}
-              style={{ width: 27, height: 27 }}
-              onClick={onToggleMic}
-              title={effectiveMicMuted ? t('micEnable') : t('micDisable')}
-            >
-              {effectiveMicMuted ? <MicOff size={13.5} /> : <Mic size={13.5} />}
-            </button>
-            <button
-              type="button"
-              className={`icon-btn ${deafened ? 'muted-danger' : ''}`}
-              style={{ width: 27, height: 27 }}
-              onClick={onToggleDeafen}
-              title={deafened ? t('deafenDisable') : t('deafenEnable')}
-            >
-              {deafened ? <HeadphoneOff size={13.5} /> : <Headphones size={13.5} />}
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              style={{ width: 27, height: 27 }}
-              onClick={onLeaveVoice}
-              title={t('leaveVoice')}
-            >
-              <PhoneOff size={13.5} />
+              <SlidersHorizontal size={14} />
             </button>
           </div>
         </div>

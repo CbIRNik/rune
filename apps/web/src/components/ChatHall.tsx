@@ -57,6 +57,7 @@ import {
   GroupChat,
   GuildChannel,
   LocalProfile,
+  MediaDeviceSettings,
   MessageAttachment,
   PRIVACY_RANK,
   PrivacyLevel,
@@ -65,6 +66,8 @@ import {
   VoiceNote,
   WhisperRecipientRef,
 } from '../types/rune';
+import { playVoiceSound } from '../utils/profileMeta';
+import { RuneVoiceRecorder } from '../utils/voiceRecorder';
 import { ContextMenu, ContextMenuItem, ContextMenuState } from './ContextMenu';
 import { PrivacyIcon } from './PrivacyIcon';
 import { RuneCrystal3D } from './RuneCrystal3D';
@@ -93,6 +96,14 @@ export interface WhisperCandidate {
   id: string;
   displayName: string;
   avatarUrl?: string;
+}
+
+export interface RecentCallBannerInfo {
+  roomKey: string;
+  wireRoomId: string;
+  label: string;
+  peerStillInRoom: boolean;
+  expiresAt: number;
 }
 
 interface ChatHallProps {
@@ -131,9 +142,16 @@ interface ChatHallProps {
   peerVolumes: Record<string, number>;
   activeScreenStream: ActiveScreenStream | null;
   streamConfig: ScreenStreamConfig;
+  mediaSettings: MediaDeviceSettings;
+  watchedStreamPeerIds: string[];
+  recentCallBanner: RecentCallBannerInfo | null;
   activeVoiceChannelName: string;
   onSetVoiceViewMode: (next: 'room' | 'chat') => void;
   onCancelOutgoingCall: () => void;
+  onWatchStream: (peerId: string) => void;
+  onStopWatchingStream: (peerId: string) => void;
+  onReconnectCall: () => void;
+  onDismissRecentCall: () => void;
   onSelectStreamPresetLive: (preset: StreamQualityPreset) => void;
   onOpenStreamSettings: () => void;
   onStopScreenStream: () => void;
@@ -855,9 +873,16 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   peerVolumes,
   activeScreenStream,
   streamConfig,
+  mediaSettings,
+  watchedStreamPeerIds,
+  recentCallBanner,
   activeVoiceChannelName,
   onSetVoiceViewMode,
   onCancelOutgoingCall,
+  onWatchStream,
+  onStopWatchingStream,
+  onReconnectCall,
+  onDismissRecentCall,
   onSelectStreamPresetLive,
   onOpenStreamSettings,
   onStopScreenStream,
@@ -933,11 +958,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   const [liveEqBars, setLiveEqBars] = useState<number[]>([]);
   const [msgContextMenu, setMsgContextMenu] = useState<ContextMenuState | null>(null);
   const capturedWaveformRef = useRef<number[]>([]);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const voiceRecorderRef = useRef<RuneVoiceRecorder | null>(null);
+  const isStartingRecordRef = useRef(false);
   const recordStartedAtRef = useRef<number>(0);
 
   const pickerRef = useRef<HTMLDivElement | null>(null);
@@ -981,26 +1003,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   };
 
   const cleanupAudioRecorder = () => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      try {
-        mediaRecorderRef.current.ondataavailable = null;
-        mediaRecorderRef.current.onstop = null;
-        mediaRecorderRef.current.stop();
-      } catch {
-        // Ignore stop error.
-      }
-    }
-    mediaRecorderRef.current = null;
-    if (mediaStreamRef.current) {
-      for (const track of mediaStreamRef.current.getTracks()) track.stop();
-      mediaStreamRef.current = null;
-    }
-    if (audioCtxRef.current) {
-      void audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
-    }
-    analyserRef.current = null;
-    audioChunksRef.current = [];
+    voiceRecorderRef.current?.cancel();
+    voiceRecorderRef.current = null;
+    isStartingRecordRef.current = false;
   };
 
   useEffect(() => {
@@ -1091,28 +1096,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       const elapsed = Math.max(1, Math.round((Date.now() - recordStartedAtRef.current) / 1000));
       setRecordSeconds(elapsed);
     }, 300);
-    const freqBuf = new Uint8Array(64);
-    const eqTimer = window.setInterval(() => {
-      const analyser = analyserRef.current;
-      let nextBars: number[];
-      if (analyser) {
-        analyser.getByteFrequencyData(freqBuf);
-        nextBars = Array.from({ length: 28 }, (_, i) => {
-          const bin = Math.min(freqBuf.length - 1, Math.floor((i / 28) * 36) + 1);
-          const amp = freqBuf[bin] / 255;
-          return Math.max(14, Math.min(96, Math.round(14 + amp * 82)));
-        });
-        const avg = nextBars.reduce((acc, v) => acc + v, 0) / nextBars.length;
-        capturedWaveformRef.current.push(Math.round(avg));
-      } else {
-        nextBars = Array.from({ length: 28 }, () => 18 + Math.round(Math.random() * 24));
-        capturedWaveformRef.current.push(nextBars[14]);
-      }
-      setLiveEqBars(nextBars);
-    }, 90);
     return () => {
       window.clearInterval(secTimer);
-      window.clearInterval(eqTimer);
     };
   }, [isRecording]);
 
@@ -1324,78 +1309,24 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   };
 
   const handleStartRecording = async () => {
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
-      typeof MediaRecorder === 'undefined'
-    ) {
-      onNotify(
-        locale === 'en'
-          ? 'Microphone recording is unavailable in this environment'
-          : 'Запись с микрофона недоступна в этой среде',
-      );
-      return;
-    }
-
+    if (isRecording || isStartingRecordRef.current) return;
+    isStartingRecordRef.current = true;
+    capturedWaveformRef.current = [];
+    const rec = new RuneVoiceRecorder();
+    voiceRecorderRef.current = rec;
     try {
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            sampleRate: 48000,
-          },
-        });
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      }
-      mediaStreamRef.current = stream;
-
-      try {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          const ctx = new AudioCtx();
-          const source = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 128;
-          analyser.smoothingTimeConstant = 0.7;
-          source.connect(analyser);
-          audioCtxRef.current = ctx;
-          analyserRef.current = analyser;
-        }
-      } catch {
-        // Proceed with recording even if AudioContext is restricted.
-      }
-
-      const preferredTypes = [
-        'audio/webm;codecs=opus',
-        'audio/mp4;codecs=mp4a.40.2',
-        'audio/mp4',
-        'audio/ogg;codecs=opus',
-        'audio/webm',
-      ];
-      const mimeType = preferredTypes.find(
-        (mt) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(mt),
-      );
-      const recorder = new MediaRecorder(stream, {
-        ...(mimeType ? { mimeType } : {}),
-        audioBitsPerSecond: 96000,
+      await rec.start(mediaSettings, {
+        onLevelBars: (bars, avg) => {
+          setLiveEqBars(bars);
+          capturedWaveformRef.current.push(avg);
+        },
       });
-      audioChunksRef.current = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          audioChunksRef.current.push(ev.data);
-        }
-      };
-      mediaRecorderRef.current = recorder;
-      capturedWaveformRef.current = [];
+      if (voiceRecorderRef.current !== rec) {
+        rec.cancel();
+        return;
+      }
+      playVoiceSound('record_start');
       recordStartedAtRef.current = Date.now();
-      // Start WITHOUT a short timeslice so macOS WKWebView MP4 / Chromium WebM produce a
-      // single clean container with valid duration header and instant first-click playback.
-      recorder.start();
       setIsRecording(true);
       setRecordSeconds(1);
       setLiveEqBars(Array.from({ length: 28 }, () => 18));
@@ -1406,6 +1337,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           ? 'Microphone permission denied — allow access in System Settings'
           : 'Нет доступа к микрофону — разрешите доступ в настройках системы',
       );
+    } finally {
+      isStartingRecordRef.current = false;
     }
   };
 
@@ -1417,12 +1350,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     capturedWaveformRef.current = [];
   };
 
-  const handleFinishRecording = () => {
-    const recorder = mediaRecorderRef.current;
-    const duration = Math.max(
-      1,
-      Math.round((Date.now() - recordStartedAtRef.current) / 1000) || recordSeconds,
-    );
+  const handleFinishRecording = async () => {
+    const rec = voiceRecorderRef.current;
+    voiceRecorderRef.current = null;
     const raw = [...capturedWaveformRef.current];
     const bars = Array.from({ length: 36 }, (_, i) => {
       if (raw.length >= 4) {
@@ -1434,51 +1364,34 @@ export const ChatHall: React.FC<ChatHallProps> = ({
     const sendLevel = selectedMsgType;
     const sendTtl = ttlSecs;
 
-    const finalizeBlob = (blob: Blob) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const audioDataUrl = typeof reader.result === 'string' ? reader.result : undefined;
-        onSendVoiceNote(
-          { id: `vn-${Date.now()}`, durationSec: duration, bars, audioDataUrl },
-          sendLevel,
-          sendTtl,
-        );
-      };
-      reader.readAsDataURL(blob);
-    };
-
-    if (recorder && recorder.state !== 'inactive') {
-      recorder.onstop = () => {
-        const mime = recorder.mimeType || 'audio/webm';
-        const blob = new Blob(audioChunksRef.current, { type: mime });
-        cleanupAudioRecorder();
-        if (blob.size > 0) {
-          finalizeBlob(blob);
-        } else {
-          onNotify(
-            locale === 'en' ? 'Empty recording discarded' : 'Пустая запись отменена',
-          );
-        }
-      };
-      try {
-        recorder.stop();
-      } catch {
-        cleanupAudioRecorder();
-      }
-    } else {
-      cleanupAudioRecorder();
-    }
-
     setIsRecording(false);
     setRecordSeconds(0);
     setLiveEqBars([]);
     capturedWaveformRef.current = [];
+
+    if (!rec) return;
+    const result = await rec.stop();
+    if (!result || result.blob.size === 0) {
+      onNotify(locale === 'en' ? 'Empty recording discarded' : 'Пустая запись отменена');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const audioDataUrl = typeof reader.result === 'string' ? reader.result : undefined;
+      onSendVoiceNote(
+        { id: `vn-${Date.now()}`, durationSec: result.durationSec, bars, audioDataUrl },
+        sendLevel,
+        sendTtl,
+      );
+    };
+    reader.readAsDataURL(result.blob);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (isRecording) {
-      handleFinishRecording();
+      void handleFinishRecording();
       return;
     }
     const trimmed = draft.trim();
@@ -1631,6 +1544,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           screenSharing={Boolean(activeScreenStream)}
           cameraEnabled={cameraEnabled}
           peerVolumes={peerVolumes}
+          watchedStreamPeerIds={watchedStreamPeerIds}
           invitableContacts={voiceInvitableContacts}
           onShowChat={() => onSetVoiceViewMode('chat')}
           onToggleMic={onToggleMic}
@@ -1639,6 +1553,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           onToggleCamera={onToggleCamera}
           onOpenScreenShare={onOpenStreamSettings}
           onStopScreenShare={onStopScreenStream}
+          onWatchStream={onWatchStream}
+          onStopWatchingStream={onStopWatchingStream}
           onUnlockAudio={onUnlockAudio}
           onLeaveVoice={onLeaveVoice}
           onCancelOutgoingCall={onCancelOutgoingCall}
@@ -2116,6 +2032,50 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           )}
         </div>
       </header>
+
+      {recentCallBanner && !activeVoiceRoomId && !outgoingCall && (
+        <div className="call-reconnect-banner" role="status">
+          <div className="call-reconnect-info">
+            <span className="call-reconnect-dot" />
+            <div>
+              <div className="call-reconnect-title">
+                {locale === 'en'
+                  ? `Disconnected from call · ${recentCallBanner.label}`
+                  : `Вы отключились от звонка · ${recentCallBanner.label}`}
+              </div>
+              <div className="call-reconnect-sub">
+                {recentCallBanner.peerStillInRoom
+                  ? locale === 'en'
+                    ? 'Participant is still in the room — reconnect without ringing'
+                    : 'Собеседник ещё в комнате — можно мгновенно вернуться без повторного вызова'
+                  : locale === 'en'
+                    ? 'Quick reconnect is open for 60 seconds'
+                    : 'Быстрое переподключение открыто в течение минуты'}
+              </div>
+            </div>
+          </div>
+          <div className="call-reconnect-actions">
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ height: 30, padding: '0 13px', fontSize: 12 }}
+              onClick={onReconnectCall}
+            >
+              <PhoneCall size={13} />
+              <span>{locale === 'en' ? 'Reconnect' : 'Переподключиться'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ height: 30, padding: '0 10px', fontSize: 12 }}
+              onClick={onDismissRecentCall}
+              title={locale === 'en' ? 'End call' : 'Завершить звонок'}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {activeScreenStream && !activeVoiceRoomId && (
         <ScreenStreamStage

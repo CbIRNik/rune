@@ -6,7 +6,9 @@
 
 import {
   AudioQualityPreset,
+  DEFAULT_MEDIA_DEVICE_SETTINGS,
   DEFAULT_SCREEN_STREAM_CONFIG,
+  MediaDeviceSettings,
   ScreenStreamConfig,
 } from '../types/rune';
 
@@ -139,6 +141,7 @@ export interface EncryptedClientPrefs {
   antiSpyBlurDefault: boolean;
   notificationSettings: NotificationSettings;
   streamConfig: ScreenStreamConfig;
+  mediaSettings: MediaDeviceSettings;
   audioPreset: AudioQualityPreset;
   showMembers: boolean;
   dismissedCommunityNode: boolean;
@@ -150,6 +153,7 @@ export const DEFAULT_CLIENT_PREFS: EncryptedClientPrefs = {
   antiSpyBlurDefault: true,
   notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
   streamConfig: DEFAULT_SCREEN_STREAM_CONFIG,
+  mediaSettings: DEFAULT_MEDIA_DEVICE_SETTINGS,
   audioPreset: 'High',
   showMembers: true,
   dismissedCommunityNode: false,
@@ -165,12 +169,14 @@ export function parseEncryptedClientPrefs(
       showMembers: defaultShowMembers,
       notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, mutedScopes: [] },
       streamConfig: { ...DEFAULT_SCREEN_STREAM_CONFIG },
+      mediaSettings: { ...DEFAULT_MEDIA_DEVICE_SETTINGS },
     };
   }
   try {
     const parsed = JSON.parse(raw) as Partial<EncryptedClientPrefs>;
     const notif = parsed.notificationSettings;
     const stream = parsed.streamConfig;
+    const media = parsed.mediaSettings;
     const audioPreset: AudioQualityPreset =
       parsed.audioPreset === 'LowSurvival' ||
       parsed.audioPreset === 'Standard' ||
@@ -196,6 +202,10 @@ export function parseEncryptedClientPrefs(
         ...DEFAULT_SCREEN_STREAM_CONFIG,
         ...(stream && typeof stream === 'object' ? stream : {}),
       },
+      mediaSettings: {
+        ...DEFAULT_MEDIA_DEVICE_SETTINGS,
+        ...(media && typeof media === 'object' ? media : {}),
+      },
       audioPreset,
       showMembers:
         typeof window !== 'undefined' && window.innerWidth <= 860
@@ -212,6 +222,7 @@ export function parseEncryptedClientPrefs(
       showMembers: defaultShowMembers,
       notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, mutedScopes: [] },
       streamConfig: { ...DEFAULT_SCREEN_STREAM_CONFIG },
+      mediaSettings: { ...DEFAULT_MEDIA_DEVICE_SETTINGS },
     };
   }
 }
@@ -342,7 +353,16 @@ function getVoiceSoundCtx(): AudioContext | null {
 
 /** Plays crisp, zero-latency Discord-style WebAudio cues for voice room lifecycle events. */
 export function playVoiceSound(
-  kind: 'join' | 'leave' | 'peer_join' | 'peer_leave' | 'mute' | 'unmute',
+  kind:
+    | 'join'
+    | 'leave'
+    | 'peer_join'
+    | 'peer_leave'
+    | 'mute'
+    | 'unmute'
+    | 'record_start'
+    | 'ring_outgoing'
+    | 'ring_incoming',
 ): void {
   try {
     const ctx = getVoiceSoundCtx();
@@ -371,6 +391,19 @@ export function playVoiceSound(
       ],
       mute: [{ freq: 340, delay: 0, dur: 0.075, gain: 0.065, type: 'sine' }],
       unmute: [{ freq: 540, delay: 0, dur: 0.075, gain: 0.065, type: 'sine' }],
+      record_start: [{ freq: 680, delay: 0, dur: 0.06, gain: 0.055, type: 'sine' }],
+      ring_outgoing: [
+        { freq: 440, delay: 0, dur: 0.28, gain: 0.065, type: 'sine' },
+        { freq: 554.37, delay: 0.22, dur: 0.34, gain: 0.065, type: 'sine' },
+      ],
+      ring_incoming: [
+        { freq: 587.33, delay: 0, dur: 0.16, gain: 0.095, type: 'triangle' },
+        { freq: 739.99, delay: 0.15, dur: 0.16, gain: 0.095, type: 'triangle' },
+        { freq: 880, delay: 0.3, dur: 0.24, gain: 0.1, type: 'sine' },
+        { freq: 587.33, delay: 0.65, dur: 0.16, gain: 0.085, type: 'triangle' },
+        { freq: 739.99, delay: 0.8, dur: 0.16, gain: 0.085, type: 'triangle' },
+        { freq: 880, delay: 0.95, dur: 0.26, gain: 0.09, type: 'sine' },
+      ],
     };
 
     for (const step of specs[kind]) {

@@ -62,6 +62,7 @@ import {
   ChatMessage,
   Contact,
   CUSTOM_MEMBER_ROLE_ID_MIN,
+  DEFAULT_MEDIA_DEVICE_SETTINGS,
   DEFAULT_PRIVACY_SETTINGS,
   DEFAULT_UPDATE_SETTINGS,
   DEFAULT_WIPE_POLICY,
@@ -76,6 +77,7 @@ import {
   GuildRole,
   LargeFileStrategyChoice,
   LocalProfile,
+  MediaDeviceSettings,
   MessageAttachment,
   NodeDescriptor,
   PairedDevice,
@@ -109,7 +111,12 @@ import {
 } from './media/voiceRtc';
 import { AddServerModal } from './components/AddServerModal';
 import { ChannelSidebar } from './components/ChannelSidebar';
-import { ActiveChatMode, ChatHall, WhisperCandidate } from './components/ChatHall';
+import {
+  ActiveChatMode,
+  ChatHall,
+  RecentCallBannerInfo,
+  WhisperCandidate,
+} from './components/ChatHall';
 import {
   CreateGroupModal,
   ForwardModal,
@@ -324,6 +331,23 @@ export const App: React.FC = () => {
   const [deafened, setDeafened] = useState(false);
   const [micWasMutedBeforeDeafen, setMicWasMutedBeforeDeafen] = useState(false);
   const [audioPreset, setAudioPreset] = useState<AudioQualityPreset>('High');
+  const [mediaSettings, setMediaSettings] = useState<MediaDeviceSettings>(() => ({
+    ...DEFAULT_MEDIA_DEVICE_SETTINGS,
+  }));
+  const mediaSettingsRef = useRef<MediaDeviceSettings>(mediaSettings);
+  useEffect(() => {
+    mediaSettingsRef.current = mediaSettings;
+    voiceRtcRef.current?.setMediaSettings(mediaSettings);
+  }, [mediaSettings]);
+
+  const [watchedStreamPeerIds, setWatchedStreamPeerIds] = useState<string[]>([]);
+  const [recentCallBanner, setRecentCallBanner] = useState<RecentCallBannerInfo | null>(null);
+  const recentCallTimerRef = useRef<number | null>(null);
+  const [biometricStatus, setBiometricStatus] = useState<{
+    supported: boolean;
+    enrolled: boolean;
+    label: string;
+  }>({ supported: false, enrolled: false, label: 'Touch ID' });
 
   const [streamConfig, setStreamConfig] = useState<ScreenStreamConfig>(() =>
     defaultScreenStreamConfig(),
@@ -653,6 +677,12 @@ export const App: React.FC = () => {
     setJoinedVoiceChannelId(null);
     setIncomingCallInvite(null);
     setOutgoingCall(null);
+    setWatchedStreamPeerIds([]);
+    if (recentCallTimerRef.current !== null) {
+      window.clearTimeout(recentCallTimerRef.current);
+      recentCallTimerRef.current = null;
+    }
+    setRecentCallBanner(null);
     setVoiceViewMode('chat');
     setMicMuted(false);
     setDeafened(false);
@@ -665,6 +695,7 @@ export const App: React.FC = () => {
     setNotificationSettings(freshPrefs.notificationSettings);
     setStreamConfig(freshPrefs.streamConfig);
     setAudioPreset(freshPrefs.audioPreset);
+    setMediaSettings({ ...DEFAULT_MEDIA_DEVICE_SETTINGS });
     setShowMembers(
       typeof window !== 'undefined' && window.innerWidth <= 860 ? false : freshPrefs.showMembers,
     );
@@ -853,7 +884,11 @@ export const App: React.FC = () => {
     setProfiles((prev) => {
       const exists = prev.some((p) => p.id === hydrated.profile.id);
       if (!exists) return [...prev, hydrated.profile];
-      return prev.map((p) => (p.id === hydrated.profile.id ? hydrated.profile : p));
+      return prev.map((p) =>
+        p.id === hydrated.profile.id
+          ? { ...hydrated.profile, biometricEnabled: p.biometricEnabled }
+          : p,
+      );
     });
     setActiveProfileId(hydrated.profile.id);
     // Preserve live voicePeers & live online presence across config refreshes
@@ -940,6 +975,7 @@ export const App: React.FC = () => {
       setNotificationSettings(loadedPrefs.notificationSettings);
       setStreamConfig(loadedPrefs.streamConfig);
       setAudioPreset(loadedPrefs.audioPreset);
+      setMediaSettings(loadedPrefs.mediaSettings);
       setShowMembers(
         typeof window !== 'undefined' && window.innerWidth <= 860
           ? false
@@ -1118,6 +1154,7 @@ export const App: React.FC = () => {
     try {
       const evs = await daemonClient.sendCommand({ type: 'list_local_profiles' }, { silent: true });
       const listEv = evs.find((e) => e.type === 'local_profiles');
+      let firstId: string | null = null;
       if (listEv && listEv.type === 'local_profiles') {
         const mapped: LocalProfile[] = listEv.profiles.map((p) => ({
           id: p.profile_id,
@@ -1139,12 +1176,15 @@ export const App: React.FC = () => {
           ],
         }));
         setProfiles(mapped);
+        firstId = mapped[0]?.id ?? null;
         if (mapped.length > 0) {
           setActiveProfileId((prev) =>
             mapped.some((p) => p.id === prev) ? prev : mapped[0].id,
           );
         }
       }
+      const bio = await daemonClient.getBiometricStatus(firstId);
+      setBiometricStatus(bio);
     } finally {
       setProfilesLoaded(true);
     }
@@ -1433,7 +1473,6 @@ export const App: React.FC = () => {
         );
         const cfg = notificationSettingsRef.current;
         if (cfg.enabled && cfg.incomingCalls) {
-          if (cfg.soundEnabled) playNotificationChime('call');
           if (cfg.desktopNotifications) {
             showOsNotification(
               'Rune',
@@ -1517,6 +1556,7 @@ export const App: React.FC = () => {
       },
     });
     voiceRtcRef.current = rtc;
+    rtc.setMediaSettings(mediaSettingsRef.current);
     return () => {
       rtc.leaveRoom();
       voiceRtcRef.current = null;
@@ -1902,13 +1942,16 @@ export const App: React.FC = () => {
     }
     try {
       let stream: MediaStream;
+      const vidId = mediaSettingsRef.current.videoInputId;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
             width: { ideal: 1280 },
             height: { ideal: 720 },
             frameRate: { ideal: 30, max: 30 },
-            facingMode: 'user',
+            ...(vidId && vidId !== 'default'
+              ? { deviceId: { ideal: vidId } }
+              : { facingMode: 'user' }),
           },
           audio: false,
         });
@@ -2855,7 +2898,7 @@ export const App: React.FC = () => {
     joinVoiceRoomKeyRef.current = joinVoiceRoomKey;
   }, [joinVoiceRoomKey]);
 
-  const leaveActiveVoiceRoom = useCallback(() => {
+  const finalizePendingDmCallLog = useCallback(() => {
     const dmCallMeta = activeDmCallMetaRef.current;
     if (dmCallMeta && dmCallMeta.connectedAtMs && !dmCallMeta.logged) {
       dmCallMeta.logged = true;
@@ -2867,22 +2910,156 @@ export const App: React.FC = () => {
       });
     }
     activeDmCallMetaRef.current = null;
+  }, [emitDmCallLog]);
+
+  const leaveActiveVoiceRoom = useCallback(() => {
+    const leavingRoomKey = joinedVoiceChannelId;
+    const isDmOrGroupCall = Boolean(
+      leavingRoomKey &&
+        (leavingRoomKey.startsWith('dm-call:') ||
+          leavingRoomKey.startsWith('group-call:') ||
+          leavingRoomKey.startsWith('voice:dm:') ||
+          leavingRoomKey.startsWith('voice:group:')),
+    );
+
+    if (recentCallTimerRef.current !== null) {
+      window.clearTimeout(recentCallTimerRef.current);
+      recentCallTimerRef.current = null;
+    }
+
+    if (isDmOrGroupCall && leavingRoomKey) {
+      const wireRoom = toWireVoiceRoomId(leavingRoomKey);
+      const roomStates = voiceStatesByRoom[wireRoom] ?? [];
+      const selfId = currentUserRef.current.runeId;
+      const peerStillInRoom = roomStates.some((s) => s.active && s.rune_id !== selfId);
+      setRecentCallBanner({
+        roomKey: leavingRoomKey,
+        wireRoomId: wireRoom,
+        label: activeVoiceChannelName,
+        peerStillInRoom,
+        expiresAt: Date.now() + 60_000,
+      });
+      recentCallTimerRef.current = window.setTimeout(() => {
+        recentCallTimerRef.current = null;
+        finalizePendingDmCallLog();
+        setRecentCallBanner(null);
+      }, 60_000);
+    } else {
+      finalizePendingDmCallLog();
+      setRecentCallBanner(null);
+    }
+
     playVoiceSound('leave');
     stopScreenShare(false);
     stopCamera();
+    setWatchedStreamPeerIds([]);
     voiceRtcRef.current?.leaveRoom();
-    if (daemonClient.isConnected() && joinedVoiceChannelId) {
+    if (daemonClient.isConnected() && leavingRoomKey) {
       void daemonClient.sendCommand(
         {
           type: 'leave_voice',
-          room_id: toWireVoiceRoomId(joinedVoiceChannelId),
+          room_id: toWireVoiceRoomId(leavingRoomKey),
         },
         { silent: true },
       );
     }
     setJoinedVoiceChannelId(null);
     setVoiceViewMode('chat');
-  }, [emitDmCallLog, joinedVoiceChannelId, stopCamera, stopScreenShare, toWireVoiceRoomId]);
+  }, [
+    activeVoiceChannelName,
+    finalizePendingDmCallLog,
+    joinedVoiceChannelId,
+    stopCamera,
+    stopScreenShare,
+    toWireVoiceRoomId,
+    voiceStatesByRoom,
+  ]);
+
+  const handleReconnectRecentCall = useCallback(() => {
+    const banner = recentCallBanner;
+    if (!banner) return;
+    if (recentCallTimerRef.current !== null) {
+      window.clearTimeout(recentCallTimerRef.current);
+      recentCallTimerRef.current = null;
+    }
+    setRecentCallBanner(null);
+    setVoiceViewMode('room');
+    setMobilePane('chat');
+    void joinVoiceRoomKey(banner.roomKey);
+  }, [joinVoiceRoomKey, recentCallBanner]);
+
+  const handleDismissRecentCall = useCallback(() => {
+    if (recentCallTimerRef.current !== null) {
+      window.clearTimeout(recentCallTimerRef.current);
+      recentCallTimerRef.current = null;
+    }
+    finalizePendingDmCallLog();
+    setRecentCallBanner(null);
+  }, [finalizePendingDmCallLog]);
+
+  const handleWatchStream = useCallback((peerId: string) => {
+    setWatchedStreamPeerIds((prev) => (prev.includes(peerId) ? prev : [...prev, peerId]));
+    voiceRtcRef.current?.watchPeerStream(peerId, true);
+  }, []);
+
+  const handleStopWatchingStream = useCallback((peerId: string) => {
+    setWatchedStreamPeerIds((prev) => prev.filter((id) => id !== peerId));
+    voiceRtcRef.current?.watchPeerStream(peerId, false);
+  }, []);
+
+  // Outgoing call ringback tone loop
+  useEffect(() => {
+    if (!outgoingCall) return;
+    playVoiceSound('ring_outgoing');
+    const timer = window.setInterval(() => playVoiceSound('ring_outgoing'), 3200);
+    return () => window.clearInterval(timer);
+  }, [outgoingCall]);
+
+  // Incoming call ringtone loop
+  useEffect(() => {
+    if (!incomingCallInvite) return;
+    const cfg = notificationSettingsRef.current;
+    if (!cfg.enabled || !cfg.incomingCalls || !cfg.soundEnabled) return;
+    playVoiceSound('ring_incoming');
+    const timer = window.setInterval(() => {
+      const cur = notificationSettingsRef.current;
+      if (cur.enabled && cur.incomingCalls && cur.soundEnabled) {
+        playVoiceSound('ring_incoming');
+      }
+    }, 2600);
+    return () => window.clearInterval(timer);
+  }, [incomingCallInvite]);
+
+  // Keep peerStillInRoom live during the 60s quick-reconnect window
+  useEffect(() => {
+    if (!recentCallBanner || joinedVoiceChannelId || !daemonClient.isConnected()) return;
+    let cancelled = false;
+    const wireRoom = recentCallBanner.wireRoomId;
+    const pollRoom = async () => {
+      try {
+        const evs = await daemonClient.sendCommand(
+          { type: 'sync_room_voice_states', room_id: wireRoom, node: null },
+          { silent: true, timeoutMs: 4000 },
+        );
+        if (cancelled) return;
+        const rs = evs.find((e) => e.type === 'room_voice_states');
+        if (rs && rs.type === 'room_voice_states') {
+          const selfId = currentUserRef.current.runeId;
+          const stillThere = rs.states.some((s) => s.active && s.rune_id !== selfId);
+          setRecentCallBanner((prev) =>
+            prev && prev.wireRoomId === wireRoom ? { ...prev, peerStillInRoom: stillThere } : prev,
+          );
+        }
+      } catch {
+        // Non-fatal.
+      }
+    };
+    const timer = window.setInterval(() => void pollRoom(), 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [recentCallBanner?.wireRoomId, joinedVoiceChannelId]);
 
   const cancelOutgoingCall = useCallback(
     (reason: 'cancelled' | 'missed' = 'cancelled') => {
@@ -3026,7 +3203,15 @@ export const App: React.FC = () => {
     }
     if (joinedVoiceChannelId === activeCallRoomKey) {
       leaveActiveVoiceRoom();
-      notify(locale === 'en' ? 'Call ended' : 'Звонок завершён');
+      notify(
+        locale === 'en'
+          ? 'Disconnected — you can reconnect for 60s'
+          : 'Вы отключились — можно переподключиться в течение минуты',
+      );
+      return;
+    }
+    if (recentCallBanner && recentCallBanner.roomKey === activeCallRoomKey) {
+      handleReconnectRecentCall();
       return;
     }
     if (mode === 'dm' && activeDm) {
@@ -3195,6 +3380,14 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleUpdateMediaSettings = (patch: Partial<MediaDeviceSettings>) => {
+    setMediaSettings((prev) => {
+      const next: MediaDeviceSettings = { ...prev, ...patch };
+      persistClientPrefs({ mediaSettings: next });
+      return next;
+    });
+  };
+
   const handleSendWhisper = (
     recipients: WhisperRecipientRef[],
     text: string,
@@ -3255,12 +3448,14 @@ export const App: React.FC = () => {
     ) {
       try {
         const mimeMatch = /^data:([^;,]+)/i.exec(note.audioDataUrl);
-        const actualMime = mimeMatch?.[1]?.toLowerCase() || 'audio/mp4';
-        const ext = actualMime.includes('mp4')
-          ? 'm4a'
-          : actualMime.includes('ogg')
-            ? 'ogg'
-            : 'webm';
+        const actualMime = mimeMatch?.[1]?.toLowerCase() || 'audio/wav';
+        const ext = actualMime.includes('wav')
+          ? 'wav'
+          : actualMime.includes('mp4')
+            ? 'm4a'
+            : actualMime.includes('ogg')
+              ? 'ogg'
+              : 'webm';
         const b64 = dataUrlToBase64(note.audioDataUrl);
         const evs = await daemonClient.sendCommand({
           type: 'upload_file_blob',
@@ -3315,6 +3510,18 @@ export const App: React.FC = () => {
         let resolvedMime = dl.mime_type || attachment.mimeType || 'application/octet-stream';
         if (bytes.length >= 12) {
           if (
+            bytes[0] === 0x52 &&
+            bytes[1] === 0x49 &&
+            bytes[2] === 0x46 &&
+            bytes[3] === 0x46 &&
+            bytes[8] === 0x57 &&
+            bytes[9] === 0x41 &&
+            bytes[10] === 0x56 &&
+            bytes[11] === 0x45
+          ) {
+            // RIFF WAVE (Studio PCM WAV)
+            resolvedMime = 'audio/wav';
+          } else if (
             bytes[4] === 0x66 &&
             bytes[5] === 0x74 &&
             bytes[6] === 0x79 &&
@@ -3927,6 +4134,18 @@ export const App: React.FC = () => {
         let resolvedMime = dl.mime_type || attachment.mimeType || 'application/octet-stream';
         if (bytes.length >= 12) {
           if (
+            bytes[0] === 0x52 &&
+            bytes[1] === 0x49 &&
+            bytes[2] === 0x46 &&
+            bytes[3] === 0x46 &&
+            bytes[8] === 0x57 &&
+            bytes[9] === 0x41 &&
+            bytes[10] === 0x56 &&
+            bytes[11] === 0x45
+          ) {
+            // RIFF WAVE (Studio PCM WAV)
+            resolvedMime = 'audio/wav';
+          } else if (
             bytes[4] === 0x66 &&
             bytes[5] === 0x74 &&
             bytes[6] === 0x79 &&
@@ -4970,6 +5189,67 @@ export const App: React.FC = () => {
     return { ok: true };
   };
 
+  const handleBiometricUnlock = async (
+    profileId: string,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!daemonClient.isConnected()) {
+      return { ok: false, error: t('daemonNoReplyErr') };
+    }
+    resetSessionState();
+    const res = await daemonClient.unlockBiometric(profileId);
+    if (!res.ok) {
+      return { ok: false, error: res.error ?? t('wrongPasswordErr') };
+    }
+    setActiveProfileId(res.profile_id ?? profileId);
+    setMode('dm');
+    setActiveDmId(null);
+    await hydrateFromDaemon();
+    const bio = await daemonClient.getBiometricStatus(res.profile_id ?? profileId);
+    setBiometricStatus(bio);
+    setLocked(false);
+    return { ok: true };
+  };
+
+  const handleEnrollBiometric = async (
+    password: string,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!daemonClient.isConnected() || !isUuid(currentUser.id)) {
+      return { ok: false, error: t('daemonNoReplyErr') };
+    }
+    const res = await daemonClient.enrollBiometric(currentUser.id, password);
+    if (res.ok) {
+      setBiometricStatus((prev) => ({ ...prev, enrolled: true }));
+      setProfiles((prev) =>
+        prev.map((p) => (p.id === currentUser.id ? { ...p, biometricEnabled: true } : p)),
+      );
+      notify(
+        locale === 'en'
+          ? `${biometricStatus.label} enabled for this profile`
+          : `${biometricStatus.label} включён для этого профиля`,
+      );
+    }
+    return res;
+  };
+
+  const handleDisableBiometric = async (): Promise<void> => {
+    if (!daemonClient.isConnected() || !isUuid(currentUser.id)) return;
+    await daemonClient.disableBiometric(currentUser.id);
+    setBiometricStatus((prev) => ({ ...prev, enrolled: false }));
+    setProfiles((prev) =>
+      prev.map((p) => (p.id === currentUser.id ? { ...p, biometricEnabled: false } : p)),
+    );
+    notify(
+      locale === 'en'
+        ? `${biometricStatus.label} disabled`
+        : `${biometricStatus.label} отключён`,
+    );
+  };
+
+  useEffect(() => {
+    if (!daemonClient.isConnected() || locked || !isUuid(activeProfileId)) return;
+    void daemonClient.getBiometricStatus(activeProfileId).then(setBiometricStatus);
+  }, [activeProfileId, daemonStatus, locked]);
+
   const handleCreateAccount = async (params: {
     displayName: string;
     password: string;
@@ -5136,6 +5416,7 @@ export const App: React.FC = () => {
     profileId: string,
   ): Promise<{ ok: boolean; error?: string }> => {
     if (daemonClient.isConnected() && isUuid(profileId)) {
+      await daemonClient.disableBiometric(profileId).catch(() => {});
       const evs = await daemonClient.sendCommand({
         type: 'delete_local_profile',
         profile_id: profileId,
@@ -5580,7 +5861,10 @@ export const App: React.FC = () => {
         daemonStatus={daemonStatus}
         daemonConfig={daemonConfig}
         daemonDetail={daemonDetail}
+        biometricSupported={biometricStatus.supported}
+        biometricLabel={biometricStatus.label}
         onUnlock={handleUnlock}
+        onBiometricUnlock={handleBiometricUnlock}
         onCreateAccount={handleCreateAccount}
         onRecoverAccount={handleRecoverAccount}
         onDeleteLocalProfile={handleDeleteLocalProfile}
@@ -5808,6 +6092,7 @@ export const App: React.FC = () => {
         onOpenGuildManage={() => setShowGuildManage(true)}
         onOpenProfile={() => setProfileOverlaySection('card')}
         onOpenSettings={() => setProfileOverlaySection('privacy')}
+        onOpenMediaSettings={() => setProfileOverlaySection('media')}
       />
 
       <ChatHall
@@ -5846,9 +6131,16 @@ export const App: React.FC = () => {
         peerVolumes={currentUser.privacySettings.peer_volumes}
         activeScreenStream={activeScreenStream}
         streamConfig={streamConfig}
+        mediaSettings={mediaSettings}
+        watchedStreamPeerIds={watchedStreamPeerIds}
+        recentCallBanner={recentCallBanner}
         activeVoiceChannelName={activeVoiceChannelName}
         onSetVoiceViewMode={setVoiceViewMode}
         onCancelOutgoingCall={() => cancelOutgoingCall('cancelled')}
+        onWatchStream={handleWatchStream}
+        onStopWatchingStream={handleStopWatchingStream}
+        onReconnectCall={handleReconnectRecentCall}
+        onDismissRecentCall={handleDismissRecentCall}
         onSelectStreamPresetLive={handleSelectStreamPreset}
         onOpenStreamSettings={() => {
           setStreamError(null);
@@ -6050,6 +6342,11 @@ export const App: React.FC = () => {
           updateBusy={updateBusy}
           notificationSettings={notificationSettings}
           onUpdateNotificationSettings={handleUpdateNotificationSettings}
+          mediaSettings={mediaSettings}
+          onUpdateMediaSettings={handleUpdateMediaSettings}
+          biometricStatus={biometricStatus}
+          onEnrollBiometric={handleEnrollBiometric}
+          onDisableBiometric={handleDisableBiometric}
           onToggleAdvancedMode={handleToggleAdvancedMode}
           onTogglePrivacyModes={handleTogglePrivacyModes}
           onLockProfile={handleLockApp}
@@ -6140,11 +6437,14 @@ export const App: React.FC = () => {
           }}
           onChangeLocalPassword={async (oldPassword, newPassword) => {
             if (daemonClient.isConnected()) {
-              await daemonClient.sendCommand({
+              const evs = await daemonClient.sendCommand({
                 type: 'change_local_password',
                 old_password: oldPassword,
                 new_password: newPassword,
               });
+              if (!evs.some((e) => e.type === 'error') && biometricStatus.enrolled) {
+                await handleDisableBiometric();
+              }
             }
             notify(t('toastLocalPassChanged'));
           }}
@@ -7232,6 +7532,11 @@ export const App: React.FC = () => {
               onClick={() => {
                 const inv = incomingCallInvite;
                 setIncomingCallInvite(null);
+                if (recentCallTimerRef.current !== null) {
+                  window.clearTimeout(recentCallTimerRef.current);
+                  recentCallTimerRef.current = null;
+                }
+                setRecentCallBanner(null);
                 if (isHex64(inv.senderId)) {
                   const callNodeHints: CallSignalingNodeHint[] = nodesRef.current
                     .filter(

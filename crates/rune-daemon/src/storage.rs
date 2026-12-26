@@ -464,6 +464,19 @@ impl DaemonStorage {
         Ok(())
     }
 
+    pub async fn set_profile_biometric(
+        &self,
+        profile_id: Uuid,
+        enabled: bool,
+    ) -> Result<(), DaemonError> {
+        sqlx::query("UPDATE profiles SET biometric_enabled = ?1 WHERE profile_id = ?2")
+            .bind(i64::from(enabled))
+            .bind(profile_id.as_bytes().as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn update_secret_config(
         &self,
         profile_id: Uuid,
