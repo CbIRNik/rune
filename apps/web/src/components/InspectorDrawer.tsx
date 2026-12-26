@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Crown, LogOut, Shield, UserMinus, UserPlus } from 'lucide-react';
+import { Crown, LogOut, Shield, UserMinus, UserPlus, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
   Contact,
@@ -17,6 +17,7 @@ interface InspectorDrawerProps {
   contacts: Contact[];
   open: boolean;
   selfRuneId?: string;
+  onClose?: () => void;
   onSelectMember: (member: GuildMember) => void;
   onToggleGroupPerm: (groupId: string, memberId: string, permBit: number) => void;
   onInviteToGroup: (groupId: string, contact: Contact) => void;
@@ -31,6 +32,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   contacts,
   open,
   selfRuneId,
+  onClose,
   onSelectMember,
   onToggleGroupPerm,
   onInviteToGroup,
@@ -58,7 +60,15 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     const invitable = contacts.filter((c) => !c.blocked && !memberIds.has(c.id));
 
     return (
-      <aside className={`members-drawer-shell ${open ? '' : 'collapsed'}`} aria-hidden={!open}>
+      <>
+        {open && onClose && (
+          <div
+            className="members-drawer-backdrop"
+            onClick={onClose}
+            aria-hidden="true"
+          />
+        )}
+        <aside className={`members-drawer-shell ${open ? '' : 'collapsed'}`} aria-hidden={!open}>
         <div className="members-drawer-inner">
           <div className="members-head" style={{ justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -67,17 +77,29 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 {groupChat.members.length}
               </span>
             </div>
-            {canInvite && invitable.length > 0 && (
-              <button
-                type="button"
-                className="icon-btn"
-                style={{ width: 24, height: 24 }}
-                onClick={() => setShowInvitePicker((v) => !v)}
-                title={t('addGroupMemberTitle')}
-              >
-                <UserPlus size={13.5} />
-              </button>
-            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              {canInvite && invitable.length > 0 && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 28, height: 28 }}
+                  onClick={() => setShowInvitePicker((v) => !v)}
+                  title={t('addGroupMemberTitle')}
+                >
+                  <UserPlus size={13.5} />
+                </button>
+              )}
+              {onClose && (
+                <button
+                  type="button"
+                  className="icon-btn mobile-only-close-btn"
+                  onClick={onClose}
+                  aria-label={t('close')}
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="members-scroll">
@@ -200,19 +222,40 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           </div>
         </div>
       </aside>
+      </>
     );
   }
 
   if (!guild) return null;
 
   return (
-    <aside className={`members-drawer-shell ${open ? '' : 'collapsed'}`} aria-hidden={!open}>
+    <>
+      {open && onClose && (
+        <div
+          className="members-drawer-backdrop"
+          onClick={onClose}
+          aria-hidden="true"
+        />
+      )}
+      <aside className={`members-drawer-shell ${open ? '' : 'collapsed'}`} aria-hidden={!open}>
       <div className="members-drawer-inner">
-        <div className="members-head">
-          <span>{t('membersHeading')}</span>
-          <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-faint)' }}>
-            {guild.members.length}
-          </span>
+        <div className="members-head" style={{ justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>{t('membersHeading')}</span>
+            <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-faint)' }}>
+              {guild.members.length}
+            </span>
+          </div>
+          {onClose && (
+            <button
+              type="button"
+              className="icon-btn mobile-only-close-btn"
+              onClick={onClose}
+              aria-label={t('close')}
+            >
+              <X size={16} />
+            </button>
+          )}
         </div>
 
         <div className="members-scroll">
@@ -306,5 +349,6 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         </div>
       </div>
     </aside>
+    </>
   );
 };

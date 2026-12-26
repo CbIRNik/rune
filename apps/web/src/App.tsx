@@ -102,6 +102,7 @@ import {
   stopActiveScreenStream,
 } from './media/screenCapture';
 import {
+  CallSignalingNodeHint,
   IncomingCallInvite,
   RemotePeerMedia,
   VoiceRtcManager,
@@ -340,9 +341,12 @@ export const App: React.FC = () => {
 
   const [secretUnlocked, setSecretUnlocked] = useState(false);
   const [antiSpyBlur, setAntiSpyBlur] = useState(true);
-  const [privacyModesEnabled, setPrivacyModesEnabled] = useState<boolean>(true);
-  const [showMembers, setShowMembers] = useState(true);
-  const [vaultMode, setVaultMode] = useState<VaultSyncMode>(demoMode ? 'auto' : 'off');
+  const [advancedMode, setAdvancedMode] = useState<boolean>(false);
+  const [privacyModesEnabled, setPrivacyModesEnabled] = useState<boolean>(false);
+  const [showMembers, setShowMembers] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth > 860,
+  );
+  const [vaultMode, setVaultMode] = useState<VaultSyncMode>('auto');
 
   const [showAddServer, setShowAddServer] = useState(false);
   const [newChatPeerId, setNewChatPeerId] = useState<string | null | undefined>(undefined);
@@ -538,6 +542,27 @@ export const App: React.FC = () => {
     '9934cdcfb62b07666e16eaa3d3d1c8f8d9772111520d93d870583f9f8cc80f41';
   const COMMUNITY_PUBLIC_NODE_URL = 'http://77.239.127.114:8445';
 
+  // Auto-sync E2EE vault in background whenever contacts, guilds, groups, nodes, or profile change
+  // so signing in with the seed phrase on another device always reflects up-to-date data.
+  const vaultSyncSignature = `${contacts.length}:${guilds.length}:${groups.length}:${dmChats.length}:${nodes.length}:${currentUser.displayName}:${currentUser.bio.length}:${Boolean(currentUser.avatarUrl)}`;
+  const lastAutoVaultSigRef = useRef<string>('');
+  useEffect(() => {
+    if (locked || !daemonClient.isConnected() || vaultMode === 'off') return;
+    if (!lastAutoVaultSigRef.current) {
+      lastAutoVaultSigRef.current = vaultSyncSignature;
+      return;
+    }
+    if (lastAutoVaultSigRef.current === vaultSyncSignature) return;
+    lastAutoVaultSigRef.current = vaultSyncSignature;
+    const timer = window.setTimeout(() => {
+      if (!daemonClient.isConnected()) return;
+      void daemonClient
+        .sendCommand({ type: 'sync_vault' }, { silent: true, timeoutMs: 8000 })
+        .catch(() => {});
+    }, 2200);
+    return () => window.clearTimeout(timer);
+  }, [locked, vaultMode, vaultSyncSignature]);
+
   // Immediately purge any legacy global plaintext localStorage keys so zero settings
   // can ever leak across accounts on the same device.
   useEffect(() => {
@@ -635,12 +660,15 @@ export const App: React.FC = () => {
 
     setSecretUnlocked(false);
     setAntiSpyBlur(freshPrefs.antiSpyBlurDefault);
+    setAdvancedMode(freshPrefs.advancedMode);
     setPrivacyModesEnabled(freshPrefs.privacyModesEnabled);
     setNotificationSettings(freshPrefs.notificationSettings);
     setStreamConfig(freshPrefs.streamConfig);
     setAudioPreset(freshPrefs.audioPreset);
-    setShowMembers(freshPrefs.showMembers);
-    setVaultMode('off');
+    setShowMembers(
+      typeof window !== 'undefined' && window.innerWidth <= 860 ? false : freshPrefs.showMembers,
+    );
+    setVaultMode('auto');
     setUpdateSettings(DEFAULT_UPDATE_SETTINGS);
     setUpdateStatus(null);
     setUpdateProgress(null);
@@ -906,12 +934,17 @@ export const App: React.FC = () => {
       hydratedProfileIdRef.current = hydrated.profile.id;
       communityNodeEnsuredRef.current = false;
       autoCheckedUpdatesRef.current = false;
+      setAdvancedMode(loadedPrefs.advancedMode);
       setPrivacyModesEnabled(loadedPrefs.privacyModesEnabled);
       setAntiSpyBlur(loadedPrefs.antiSpyBlurDefault);
       setNotificationSettings(loadedPrefs.notificationSettings);
       setStreamConfig(loadedPrefs.streamConfig);
       setAudioPreset(loadedPrefs.audioPreset);
-      setShowMembers(loadedPrefs.showMembers);
+      setShowMembers(
+        typeof window !== 'undefined' && window.innerWidth <= 860
+          ? false
+          : loadedPrefs.showMembers,
+      );
     }
 
     const prevById = isSameProfile
@@ -1001,7 +1034,51 @@ export const App: React.FC = () => {
               );
             }
             await daemonClient.sendCommand({ type: 'check_node_info', node: ep }, { silent: true });
+            // Ensure automatic E2EE vault sync is active for seamless cross-device sign-in
+            if (hydrated.vaultMode === 'off' && !clientPrefsRef.current.advancedMode) {
+              await daemonClient
+                .sendCommand(
+                  {
+                    type: 'update_vault_config',
+                    config: {
+                      mode: 'Auto',
+                      manual_nodes: [],
+                      auto_replica_count: 2,
+                    },
+                  },
+                  { silent: true },
+                )
+                .catch(() => {});
+            }
+            await daemonClient.sendCommand({ type: 'sync_vault' }, { silent: true }).catch(() => {});
             await hydrateFromDaemon();
+          } catch {
+            // Non-fatal if offline.
+          }
+        })();
+      } else {
+        // Silently sync encrypted vault on unlock so friends/guilds/nodes stay aligned across devices
+        void (async () => {
+          try {
+            if (hydrated.vaultMode === 'off' && !clientPrefsRef.current.advancedMode) {
+              await daemonClient
+                .sendCommand(
+                  {
+                    type: 'update_vault_config',
+                    config: {
+                      mode: 'Auto',
+                      manual_nodes: [],
+                      auto_replica_count: 2,
+                    },
+                  },
+                  { silent: true },
+                )
+                .catch(() => {});
+              setVaultMode('auto');
+            }
+            await daemonClient
+              .sendCommand({ type: 'sync_vault' }, { silent: true, timeoutMs: 8000 })
+              .catch(() => {});
           } catch {
             // Non-fatal if offline.
           }
@@ -1315,6 +1392,37 @@ export const App: React.FC = () => {
         setRemoteVoiceMedia(remotePeers);
       },
       onCallInvite: (invite) => {
+        // Automatically merge caller's reachable external signaling nodes so both peers sync seamlessly!
+        if (invite.senderNodes && invite.senderNodes.length > 0 && daemonClient.isConnected()) {
+          for (const hint of invite.senderNodes) {
+            if (
+              hint.node_id &&
+              hint.api_url &&
+              !isLoopbackEndpoint({
+                node_id: hint.node_id,
+                api_url: hint.api_url,
+                relay_url: hint.relay_url ?? null,
+                direct_addrs: hint.direct_addrs ?? [],
+              }) &&
+              !nodesRef.current.some((n) => n.id === hint.node_id)
+            ) {
+              void daemonClient
+                .sendCommand(
+                  {
+                    type: 'add_known_node',
+                    node: {
+                      node_id: hint.node_id,
+                      api_url: hint.api_url,
+                      relay_url: hint.relay_url ?? null,
+                      direct_addrs: hint.direct_addrs ?? [],
+                    },
+                  },
+                  { silent: true },
+                )
+                .catch(() => {});
+            }
+          }
+        }
         // Ignore duplicate invites if already in this exact room
         const activeJoined = joinedVoiceChannelIdRef.current;
         if (activeJoined && toWireVoiceRoomId(activeJoined) === invite.roomId) return;
@@ -1335,6 +1443,36 @@ export const App: React.FC = () => {
         }
       },
       onCallAccept: (sig) => {
+        if (sig.senderNodes && sig.senderNodes.length > 0 && daemonClient.isConnected()) {
+          for (const hint of sig.senderNodes) {
+            if (
+              hint.node_id &&
+              hint.api_url &&
+              !isLoopbackEndpoint({
+                node_id: hint.node_id,
+                api_url: hint.api_url,
+                relay_url: hint.relay_url ?? null,
+                direct_addrs: hint.direct_addrs ?? [],
+              }) &&
+              !nodesRef.current.some((n) => n.id === hint.node_id)
+            ) {
+              void daemonClient
+                .sendCommand(
+                  {
+                    type: 'add_known_node',
+                    node: {
+                      node_id: hint.node_id,
+                      api_url: hint.api_url,
+                      relay_url: hint.relay_url ?? null,
+                      direct_addrs: hint.direct_addrs ?? [],
+                    },
+                  },
+                  { silent: true },
+                )
+                .catch(() => {});
+            }
+          }
+        }
         const pending = outgoingCallRef.current;
         if (!pending || pending.wireRoomId !== sig.roomId) return;
         if (activeDmCallMetaRef.current && !activeDmCallMetaRef.current.connectedAtMs) {
@@ -1559,6 +1697,12 @@ export const App: React.FC = () => {
 
         if (tickCounter === 1 || tickCounter % 2 === 0) {
           queryPresenceNow();
+        }
+        // Periodically sync encrypted vault across linked devices (every ~45s)
+        if (tickCounter % 18 === 0) {
+          void daemonClient
+            .sendCommand({ type: 'sync_vault' }, { silent: true, timeoutMs: 8000 })
+            .catch(() => {});
         }
       } finally {
         inFlight = false;
@@ -2809,6 +2953,14 @@ export const App: React.FC = () => {
       setVoiceViewMode('room');
       setMobilePane('chat');
 
+      const callNodeHints: CallSignalingNodeHint[] = nodesRef.current
+        .filter((n) => n.nodeEndpoint && !isLoopbackEndpoint(n.nodeEndpoint) && n.reachable !== false)
+        .map((n) => ({
+          node_id: n.nodeEndpoint!.node_id,
+          api_url: n.nodeEndpoint!.api_url,
+          relay_url: n.nodeEndpoint!.relay_url,
+          direct_addrs: n.nodeEndpoint!.direct_addrs,
+        }));
       for (const tid of params.targetIds) {
         if (isHex64(tid)) {
           voiceRtcRef.current?.sendCallInvite(tid, {
@@ -2816,6 +2968,7 @@ export const App: React.FC = () => {
             roomLabel: params.isGroup ? params.targetName : currentUserRef.current.displayName,
             senderName: currentUserRef.current.displayName,
             callType: params.isGroup ? 'group' : 'dm',
+            senderNodes: callNodeHints,
           });
         }
       }
@@ -2841,6 +2994,14 @@ export const App: React.FC = () => {
         notify(locale === 'en' ? 'No answer' : 'Нет ответа');
         return;
       }
+      const callNodeHints: CallSignalingNodeHint[] = nodesRef.current
+        .filter((n) => n.nodeEndpoint && !isLoopbackEndpoint(n.nodeEndpoint) && n.reachable !== false)
+        .map((n) => ({
+          node_id: n.nodeEndpoint!.node_id,
+          api_url: n.nodeEndpoint!.api_url,
+          relay_url: n.nodeEndpoint!.relay_url,
+          direct_addrs: n.nodeEndpoint!.direct_addrs,
+        }));
       for (const tid of pending.targetIds) {
         if (isHex64(tid)) {
           voiceRtcRef.current?.sendCallInvite(tid, {
@@ -2848,6 +3009,7 @@ export const App: React.FC = () => {
             roomLabel: pending.isGroup ? pending.targetName : currentUserRef.current.displayName,
             senderName: currentUserRef.current.displayName,
             callType: pending.isGroup ? 'group' : 'dm',
+            senderNodes: callNodeHints,
           });
         }
       }
@@ -2896,6 +3058,14 @@ export const App: React.FC = () => {
     if (!joinedVoiceChannelId || !contact.runeId || !isHex64(contact.runeId)) return;
     const wireRoom = toWireVoiceRoomId(joinedVoiceChannelId);
     const matchingGuild = guilds.find((g) => g.channels.some((c) => c.id === joinedVoiceChannelId));
+    const callNodeHints: CallSignalingNodeHint[] = nodesRef.current
+      .filter((n) => n.nodeEndpoint && !isLoopbackEndpoint(n.nodeEndpoint) && n.reachable !== false)
+      .map((n) => ({
+        node_id: n.nodeEndpoint!.node_id,
+        api_url: n.nodeEndpoint!.api_url,
+        relay_url: n.nodeEndpoint!.relay_url,
+        direct_addrs: n.nodeEndpoint!.direct_addrs,
+      }));
     voiceRtcRef.current?.sendCallInvite(contact.runeId, {
       roomId: wireRoom,
       roomLabel: activeVoiceChannelName,
@@ -2903,6 +3073,7 @@ export const App: React.FC = () => {
       callType: matchingGuild ? 'guild' : 'dm',
       guildId: matchingGuild?.id,
       channelId: matchingGuild ? joinedVoiceChannelId : undefined,
+      senderNodes: callNodeHints,
     });
     notify(
       locale === 'en'
@@ -4129,6 +4300,23 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleToggleAdvancedMode = () => {
+    setAdvancedMode((prev) => {
+      const next = !prev;
+      persistClientPrefs({ advancedMode: next });
+      notify(
+        next
+          ? locale === 'en'
+            ? 'Advanced mode enabled'
+            : 'Расширенный режим включён'
+          : locale === 'en'
+            ? 'Standard clean mode enabled'
+            : 'Стандартный упрощённый режим включён',
+      );
+      return next;
+    });
+  };
+
   const handleTogglePrivacyModes = () => {
     setPrivacyModesEnabled((prev) => {
       const next = !prev;
@@ -4847,29 +5035,65 @@ export const App: React.FC = () => {
   };
 
   const handleRecoverAccount = async (params: {
-    mode: 'seed' | 'file' | 'qr';
+    mode: 'seed' | 'file';
     displayName: string;
     password: string;
     mnemonic?: string;
     vaultNode?: string;
-    pairingCode?: string;
+    backupFileBase64?: string;
+    backupPassword?: string;
     hidden: boolean;
   }): Promise<{ ok: boolean; error?: string }> => {
     if (daemonClient.isConnected() && params.mode === 'seed' && params.mnemonic) {
       resetSessionState();
-      const evs = await daemonClient.sendCommand({
-        type: 'recover_from_seed',
-        mnemonic: params.mnemonic,
-        display_name: params.displayName,
-        local_password: params.password,
-        hidden: params.hidden,
-        vault_node: getPrimaryNodeEndpoint(),
-      });
+      const evs = await daemonClient.sendCommand(
+        {
+          type: 'recover_from_seed',
+          mnemonic: params.mnemonic,
+          display_name: params.displayName,
+          local_password: params.password,
+          hidden: params.hidden,
+          vault_node: null,
+          vault_address: params.vaultNode || null,
+        },
+        { timeoutMs: 25_000 },
+      );
       const errEv = evs.find((e) => e.type === 'error');
       if (errEv && errEv.type === 'error') return { ok: false, error: errEv.message };
       const unlocked = evs.find((e) => e.type === 'profile_unlocked');
       if (unlocked && unlocked.type === 'profile_unlocked') {
         setActiveProfileId(unlocked.profile_id);
+        await refreshLocalProfiles();
+        await hydrateFromDaemon();
+        setLocked(false);
+        return { ok: true };
+      }
+      return { ok: false, error: t('recoverFailedErr') };
+    }
+
+    if (
+      daemonClient.isConnected() &&
+      params.mode === 'file' &&
+      params.backupFileBase64 &&
+      params.backupPassword
+    ) {
+      resetSessionState();
+      const evs = await daemonClient.sendCommand(
+        {
+          type: 'import_profile_backup',
+          bytes_b64: params.backupFileBase64,
+          backup_password: params.backupPassword,
+          local_password: params.password,
+          hidden: params.hidden,
+        },
+        { timeoutMs: 25_000 },
+      );
+      const errEv = evs.find((e) => e.type === 'error');
+      if (errEv && errEv.type === 'error') return { ok: false, error: errEv.message };
+      const unlocked = evs.find((e) => e.type === 'profile_unlocked');
+      if (unlocked && unlocked.type === 'profile_unlocked') {
+        setActiveProfileId(unlocked.profile_id);
+        await refreshLocalProfiles();
         await hydrateFromDaemon();
         setLocked(false);
         return { ok: true };
@@ -4882,12 +5106,13 @@ export const App: React.FC = () => {
     }
 
     const id = `rec-${Date.now()}`;
+    const safeName = params.displayName.trim() || 'Rune';
     const recovered: LocalProfile = {
       id,
-      displayName: params.displayName,
+      displayName: safeName,
       title: 'Rune',
       bio: '',
-      runeId: `${params.displayName.toLowerCase().replace(/\s+/g, '').slice(0, 8)}#r9v2`,
+      runeId: `${safeName.toLowerCase().replace(/\s+/g, '').slice(0, 8)}#r9v2`,
       status: 'online',
       biometricEnabled: true,
       privacySettings: DEFAULT_PRIVACY_SETTINGS,
@@ -4905,6 +5130,33 @@ export const App: React.FC = () => {
     setActiveProfileId(id);
     setLocked(false);
     return { ok: true };
+  };
+
+  const handleDeleteLocalProfile = async (
+    profileId: string,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (daemonClient.isConnected() && isUuid(profileId)) {
+      const evs = await daemonClient.sendCommand({
+        type: 'delete_local_profile',
+        profile_id: profileId,
+      });
+      const errEv = evs.find((e) => e.type === 'error');
+      if (errEv && errEv.type === 'error') return { ok: false, error: errEv.message };
+      await refreshLocalProfiles();
+      return { ok: true };
+    }
+    setProfiles((prev) => prev.filter((p) => p.id !== profileId));
+    return { ok: true };
+  };
+
+  const handleLockApp = () => {
+    resetSessionState();
+    if (daemonClient.isConnected()) {
+      void daemonClient
+        .sendCommand({ type: 'lock_profile' })
+        .then(() => refreshLocalProfiles());
+    }
+    setLocked(true);
   };
 
   const handleExportProfileFile = () => {
@@ -5331,6 +5583,7 @@ export const App: React.FC = () => {
         onUnlock={handleUnlock}
         onCreateAccount={handleCreateAccount}
         onRecoverAccount={handleRecoverAccount}
+        onDeleteLocalProfile={handleDeleteLocalProfile}
         onConnectDaemon={(cfg) => handleConnectDaemon(cfg, false)}
         onDisconnectDaemon={handleDisconnectDaemon}
       />
@@ -5345,6 +5598,7 @@ export const App: React.FC = () => {
         activeGuildId={activeGuild?.id ?? null}
         dmUnreadTotal={dmUnreadTotal}
         externalNodesCount={externalNodesCount}
+        advancedMode={advancedMode}
         onSelectDmMode={() => {
           if (mode === 'dm') {
             setActiveDmId(null);
@@ -5369,15 +5623,7 @@ export const App: React.FC = () => {
           setShowAddServer(true);
         }}
         onOpenNodes={() => setShowNodesModal(true)}
-        onLockApp={() => {
-          resetSessionState();
-          if (daemonClient.isConnected()) {
-            void daemonClient
-              .sendCommand({ type: 'lock_profile' })
-              .then(() => refreshLocalProfiles());
-          }
-          setLocked(true);
-        }}
+        onLockApp={handleLockApp}
       />
 
       <ChannelSidebar
@@ -5769,6 +6015,7 @@ export const App: React.FC = () => {
           contacts={contacts}
           open={showMembers}
           selfRuneId={currentUser.runeId}
+          onClose={() => setShowMembers(false)}
           onSelectMember={(member) => {
             if (member.id === 'me') {
               setProfileOverlaySection('card');
@@ -5790,6 +6037,7 @@ export const App: React.FC = () => {
           activeGuild={activeGuild}
           nodes={nodes}
           blockedContacts={contacts.filter((c) => c.blocked)}
+          advancedMode={advancedMode}
           privacyModesEnabled={privacyModesEnabled}
           antiSpyDefault={antiSpyBlur}
           vaultMode={vaultMode}
@@ -5802,7 +6050,9 @@ export const App: React.FC = () => {
           updateBusy={updateBusy}
           notificationSettings={notificationSettings}
           onUpdateNotificationSettings={handleUpdateNotificationSettings}
+          onToggleAdvancedMode={handleToggleAdvancedMode}
           onTogglePrivacyModes={handleTogglePrivacyModes}
+          onLockProfile={handleLockApp}
           onClose={() => {
             if (daemonClient.isConnected()) {
               void daemonClient.sendCommand({
@@ -6544,6 +6794,7 @@ export const App: React.FC = () => {
           guild={activeGuild}
           contacts={contacts}
           nodes={nodes}
+          advancedMode={advancedMode}
           onClose={() => setShowGuildManage(false)}
           onSaveOverview={async (patch) => {
             const encodedDesc = encodeGuildMeta({
@@ -6982,10 +7233,24 @@ export const App: React.FC = () => {
                 const inv = incomingCallInvite;
                 setIncomingCallInvite(null);
                 if (isHex64(inv.senderId)) {
+                  const callNodeHints: CallSignalingNodeHint[] = nodesRef.current
+                    .filter(
+                      (n) =>
+                        n.nodeEndpoint &&
+                        !isLoopbackEndpoint(n.nodeEndpoint) &&
+                        n.reachable !== false,
+                    )
+                    .map((n) => ({
+                      node_id: n.nodeEndpoint!.node_id,
+                      api_url: n.nodeEndpoint!.api_url,
+                      relay_url: n.nodeEndpoint!.relay_url,
+                      direct_addrs: n.nodeEndpoint!.direct_addrs,
+                    }));
                   voiceRtcRef.current?.sendCallAccept(
                     inv.senderId,
                     inv.roomId,
                     currentUser.displayName,
+                    callNodeHints,
                   );
                 }
                 setVoiceViewMode('room');

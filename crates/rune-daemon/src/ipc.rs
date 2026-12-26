@@ -812,7 +812,13 @@ async fn dispatch_locked_command(
                 }
             };
             let created = eng
-                .create_account(display_name, &local_password, hidden, words, "Local Device")
+                .create_account(
+                    display_name,
+                    &local_password,
+                    hidden,
+                    words,
+                    crate::engine::default_device_label(),
+                )
                 .await?;
             if let Some(c) = update_ctx_cache {
                 *c.write().await = None;
@@ -833,15 +839,19 @@ async fn dispatch_locked_command(
             local_password,
             hidden,
             vault_node,
+            vault_address,
         } => {
-            let (profile_id, rune_id) = eng
-                .recover_from_seed(
+            let auto_probe_community = vault_node.is_none();
+            let (profile_id, rune_id, resolved_name) = eng
+                .recover_from_seed_full(
                     &mnemonic,
-                    display_name.clone(),
+                    display_name,
                     &local_password,
                     hidden,
-                    "Recovered Device",
-                    vault_node.as_ref(),
+                    crate::engine::default_device_label().to_string(),
+                    vault_node,
+                    vault_address,
+                    auto_probe_community,
                 )
                 .await?;
             if let Some(c) = update_ctx_cache {
@@ -850,8 +860,43 @@ async fn dispatch_locked_command(
             Ok(vec![DaemonEvent::ProfileUnlocked {
                 profile_id,
                 rune_id,
-                display_name,
+                display_name: resolved_name,
             }])
+        }
+        ClientCommand::ImportProfileBackup {
+            bytes_b64,
+            backup_password,
+            local_password,
+            hidden,
+        } => {
+            let (profile_id, rune_id, resolved_name) = eng
+                .import_profile_backup_b64(
+                    &bytes_b64,
+                    &backup_password,
+                    &local_password,
+                    hidden,
+                    crate::engine::default_device_label(),
+                )
+                .await?;
+            if let Some(c) = update_ctx_cache {
+                *c.write().await = None;
+            }
+            Ok(vec![DaemonEvent::ProfileUnlocked {
+                profile_id,
+                rune_id,
+                display_name: resolved_name,
+            }])
+        }
+        ClientCommand::DeleteLocalProfile { profile_id } => {
+            let deleted = eng.delete_local_profile(profile_id).await?;
+            if let Some(c) = update_ctx_cache {
+                *c.write().await = None;
+            }
+            if deleted {
+                Ok(vec![DaemonEvent::LocalProfileDeleted { profile_id }])
+            } else {
+                Err(DaemonError::ProfileNotFound)
+            }
         }
         ClientCommand::UnlockProfile {
             profile_id,
@@ -2358,6 +2403,15 @@ async fn build_workspace_snapshot(eng: &DaemonEngine) -> Result<WorkspaceSnapsho
 
     let mut user_profiles = Vec::new();
     let mut seen_profiles = std::collections::HashSet::new();
+    if seen_profiles.insert(rune_id)
+        && let Some(card) = eng
+            .profiles()
+            .storage()
+            .load_user_profile(profile_id, &rune_id)
+            .await?
+    {
+        user_profiles.push(card);
+    }
     for peer in social_graph.friends.keys() {
         if seen_profiles.insert(*peer)
             && let Some(card) = eng

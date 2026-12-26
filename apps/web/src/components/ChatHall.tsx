@@ -1957,7 +1957,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               {onInspectPeerProfile && (
                 <button
                   type="button"
-                  className="icon-btn"
+                  className="icon-btn mobile-hide-topbar-action"
                   onClick={onInspectPeerProfile}
                   title={locale === 'en' ? 'Friend profile' : 'Профиль друга'}
                 >
@@ -1967,7 +1967,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               {onAddPeerToGroup && (
                 <button
                   type="button"
-                  className="icon-btn"
+                  className="icon-btn mobile-hide-topbar-action"
                   onClick={onAddPeerToGroup}
                   title={locale === 'en' ? 'Add friend to group' : 'Добавить в группу'}
                 >
@@ -2026,7 +2026,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           {mode === 'dm' && dmChat && onDeleteActiveDmChat && (
             <button
               type="button"
-              className="icon-btn"
+              className="icon-btn mobile-hide-topbar-action"
               onClick={onDeleteActiveDmChat}
               title={locale === 'en' ? 'Delete chat' : 'Удалить чат'}
             >
@@ -3080,52 +3080,54 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                       }
                     />
 
-                    <div className="msg-type-picker" ref={ttlMenuRef}>
-                      <button
-                        type="button"
-                        className={`icon-btn ${ttlSecs ? 'active' : ''}`}
-                        style={{
-                          width: ttlSecs ? 'auto' : 34,
-                          height: 34,
-                          padding: ttlSecs ? '0 9px' : 0,
-                          gap: 4,
-                          fontSize: 11,
-                          fontFamily: 'var(--font-mono)',
-                        }}
-                        onClick={() => setShowTtlMenu((v) => !v)}
-                        title={t('ttlBtnTitle')}
-                      >
-                        <Clock size={14} />
-                        {ttlSecs && <span>{activeTtlMeta.shortLabel}</span>}
-                      </button>
+                    {privacyModesEnabled && (
+                      <div className="msg-type-picker" ref={ttlMenuRef}>
+                        <button
+                          type="button"
+                          className={`icon-btn ${ttlSecs ? 'active' : ''}`}
+                          style={{
+                            width: ttlSecs ? 'auto' : 34,
+                            height: 34,
+                            padding: ttlSecs ? '0 9px' : 0,
+                            gap: 4,
+                            fontSize: 11,
+                            fontFamily: 'var(--font-mono)',
+                          }}
+                          onClick={() => setShowTtlMenu((v) => !v)}
+                          title={t('ttlBtnTitle')}
+                        >
+                          <Clock size={14} />
+                          {ttlSecs && <span>{activeTtlMeta.shortLabel}</span>}
+                        </button>
 
-                      {showTtlMenu && (
-                        <div className="msg-type-popup align-right-popup" style={{ minWidth: 204 }} role="menu">
-                          <div className="msg-type-popup-title">{t('ttlMenuTitle')}</div>
-                          {ttlOptions.map((opt) => {
-                            const active = opt.secs === ttlSecs;
-                            return (
-                              <button
-                                type="button"
-                                key={opt.label}
-                                className={`msg-type-item ${active ? 'selected' : ''}`}
-                                onClick={() => {
-                                  setTtlSecs(opt.secs);
-                                  setShowTtlMenu(false);
-                                }}
-                              >
-                                <span className="msg-type-item-label">{opt.label}</span>
-                                {active && <Check size={12} color="var(--gold-hover)" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
+                        {showTtlMenu && (
+                          <div className="msg-type-popup align-right-popup" style={{ minWidth: 204 }} role="menu">
+                            <div className="msg-type-popup-title">{t('ttlMenuTitle')}</div>
+                            {ttlOptions.map((opt) => {
+                              const active = opt.secs === ttlSecs;
+                              return (
+                                <button
+                                  type="button"
+                                  key={opt.label}
+                                  className={`msg-type-item ${active ? 'selected' : ''}`}
+                                  onClick={() => {
+                                    setTtlSecs(opt.secs);
+                                    setShowTtlMenu(false);
+                                  }}
+                                >
+                                  <span className="msg-type-item-label">{opt.label}</span>
+                                  {active && <Check size={12} color="var(--gold-hover)" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     <button
                       type="button"
-                      className="icon-btn"
+                      className={`icon-btn composer-mic-btn ${draft.trim() || pendingAttachments.length > 0 ? 'mobile-hide-when-typing' : ''}`}
                       style={{ width: 34, height: 34 }}
                       onClick={() => void handleStartRecording()}
                       title={t('recordVoiceTitle')}
@@ -3135,7 +3137,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
 
                     <button
                       type="submit"
-                      className="send-circle-btn"
+                      className={`send-circle-btn ${!draft.trim() && pendingAttachments.length === 0 ? 'mobile-hide-when-empty' : ''}`}
                       disabled={!draft.trim() && pendingAttachments.length === 0}
                       title={t('sendTitle')}
                     >

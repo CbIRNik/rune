@@ -2,9 +2,11 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::SocketAddr,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use base64::Engine as _;
+use futures_util::future::join_all;
 use iroh::EndpointAddr;
 use openmls::prelude::MlsGroup;
 use rand::{RngCore, rngs::OsRng};
@@ -22,7 +24,7 @@ use rune_core::{
     identity::{
         decrypt_vault_blob, encrypt_vault_blob, sign_user_profile_card, verify_user_profile_card,
     },
-    keys::SeedWordCount,
+    keys::{IdentityKeyPair, SeedWordCount},
     lock::KdfParams,
     mls::{MlsClient, ProcessedMlsEvent},
     outbox::{SealedPeerPacket, open_from_peer, seal_for_peer},
@@ -550,16 +552,382 @@ impl DaemonEngine {
         device_label: impl Into<String>,
         vault_node: Option<&NodeEndpoint>,
     ) -> Result<(Uuid, RuneId), DaemonError> {
+        let (pid, rune_id, _resolved_name) = self
+            .recover_from_seed_full(
+                mnemonic,
+                display_name.into(),
+                local_password,
+                hidden,
+                device_label.into(),
+                vault_node.cloned(),
+                None,
+                vault_node.is_none(),
+            )
+            .await?;
+        Ok((pid, rune_id))
+    }
+
+    /// Full cross-device seed-phrase sign-in:
+    /// 1. Derives root `IdentityKey` + `VaultKey` and forges a fresh Device Rune for this device.
+    /// 2. Automatically queries explicit/custom/community public nodes for the latest E2EE `ProfileVaultBlob`
+    ///    and signed `UserProfileCard`, restoring display name, bio, avatar, friends, chats, groups,
+    ///    guilds, and private nodes without requiring manual node URLs.
+    /// 3. Appends this new device's `DeviceCertificate` to the user's signed `UserProfileCard` and
+    ///    publishes it so existing devices immediately see the newly linked Device Rune.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn recover_from_seed_full(
+        &mut self,
+        mnemonic: &str,
+        display_name: String,
+        local_password: &str,
+        hidden: bool,
+        device_label: String,
+        vault_node: Option<NodeEndpoint>,
+        vault_address: Option<String>,
+        auto_probe_community_node: bool,
+    ) -> Result<(Uuid, RuneId, String), DaemonError> {
+        let user_supplied_name = display_name.trim().to_string();
+        let initial_name = if user_supplied_name.is_empty() {
+            "Rune".to_string()
+        } else {
+            user_supplied_name.clone()
+        };
+
         let (pid, rune_id, _cert) = self
             .profiles
-            .recover_from_seed(mnemonic, display_name, local_password, hidden, device_label, unix_now())
+            .recover_from_seed(
+                mnemonic,
+                initial_name,
+                local_password,
+                hidden,
+                device_label,
+                unix_now(),
+            )
             .await?;
         self.start_session_subsystems().await?;
 
+        let mut candidate_nodes: Vec<NodeEndpoint> = Vec::new();
         if let Some(node) = vault_node {
-            let _ = self.restore_vault_from_node(node).await?;
+            candidate_nodes.push(node);
         }
-        Ok((pid, rune_id))
+        if let Some(addr) = vault_address.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(Ok((ep, _, _))) = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.connect_node_address(addr),
+            )
+            .await
+            && !candidate_nodes.iter().any(|n| n.node_id == ep.node_id)
+        {
+            candidate_nodes.push(ep);
+        }
+        if auto_probe_community_node {
+            let comm = default_community_public_node();
+            if !candidate_nodes.iter().any(|n| n.node_id == comm.node_id) {
+                candidate_nodes.push(comm);
+            }
+        }
+
+        // 1. Pull the newest verified E2EE Vault across all candidate nodes in parallel (best-effort).
+        let mut best_vault: Option<(u64, rune_proto::SocialGraph, NodeEndpoint)> = None;
+        if !candidate_nodes.is_empty() {
+            let (id_bytes, my_id) = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                (s.identity.to_secret_bytes(), s.identity.rune_id())
+            };
+            let client = self.node_client.clone();
+            let futs = candidate_nodes.iter().cloned().map(|node| {
+                let c = client.clone();
+                let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
+                async move {
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        c.get_vault(&node, &my_id, Some(&id_copy), None),
+                    )
+                    .await;
+                    (node, res)
+                }
+            });
+            let results = join_all(futs).await;
+            for (node, res) in results {
+                let Ok(node_res) = res else { continue };
+                match self.handle_node_result(node_res).await {
+                    Ok(Some(blob)) => {
+                        let dec = {
+                            let Some(s) = self.profiles.active_session() else {
+                                return Err(DaemonError::ProfileLocked);
+                            };
+                            decrypt_vault_blob(&s.vault_key, &blob)
+                        };
+                        if let Ok(graph) = dec {
+                            let ver = blob.version.max(graph.version);
+                            if best_vault.as_ref().is_none_or(|(bver, _, _)| ver > *bver) {
+                                best_vault = Some((ver, graph, node));
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let mut restored_from_vault = false;
+        if let Some((_ver, mut graph, source_node)) = best_vault {
+            restored_from_vault = true;
+            if !graph
+                .known_nodes
+                .iter()
+                .any(|n| n.node_id == source_node.node_id)
+            {
+                graph.known_nodes.push(source_node);
+            }
+            // Ensure any newly supplied custom node is preserved too.
+            for cn in &candidate_nodes {
+                if !is_loopback_node(cn)
+                    && !graph.known_nodes.iter().any(|n| n.node_id == cn.node_id)
+                {
+                    graph.known_nodes.push(cn.clone());
+                }
+            }
+            if let Some(s) = self.profiles.active_session_mut() {
+                s.social_graph = graph;
+            }
+        } else if auto_probe_community_node {
+            // Ensure default public node is known so this new device can immediately talk/sync.
+            let comm = default_community_public_node();
+            if let Some(s) = self.profiles.active_session_mut()
+                && !s.social_graph.known_nodes.iter().any(|n| n.node_id == comm.node_id)
+            {
+                s.social_graph.known_nodes.push(comm);
+            }
+        }
+
+        // 2. Fetch existing signed `UserProfileCard` to recover real nickname/bio/avatar + existing Device Runes!
+        let mut profile_nodes = candidate_nodes.clone();
+        if let Some(s) = self.profiles.active_session() {
+            for n in &s.social_graph.known_nodes {
+                if !profile_nodes.iter().any(|x| x.node_id == n.node_id) {
+                    profile_nodes.push(n.clone());
+                }
+            }
+        }
+        let mut latest_card: Option<UserProfileCard> = None;
+        if !profile_nodes.is_empty() {
+            let (id_bytes, my_id) = {
+                let s = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                (s.identity.to_secret_bytes(), s.identity.rune_id())
+            };
+            let client = self.node_client.clone();
+            let futs = profile_nodes.iter().cloned().map(|node| {
+                let c = client.clone();
+                let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        c.get_user_profile(&node, &my_id, Some(&id_copy), None),
+                    )
+                    .await
+                }
+            });
+            for res in join_all(futs).await {
+                let Ok(node_res) = res else { continue };
+                match self.handle_node_result(node_res).await {
+                    Ok(Some(card)) => {
+                        if card.rune_id == my_id
+                            && verify_user_profile_card(&card).is_ok()
+                            && latest_card
+                                .as_ref()
+                                .is_none_or(|cur| card.version > cur.version)
+                        {
+                            latest_card = Some(card);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
+                    Err(_) => {}
+                }
+            }
+        }
+
+        // 3. Resolve real display name (never fall back to "Восстановленный профиль"!).
+        let is_placeholder_name = |name: &str| {
+            let t = name.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("rune")
+                || t.eq_ignore_ascii_case("recovered profile")
+                || t == "Восстановленный профиль"
+        };
+
+        let resolved_name = {
+            let s = self
+                .profiles
+                .active_session_mut()
+                .ok_or(DaemonError::ProfileLocked)?;
+
+            if let Some(card) = &latest_card
+                && (!restored_from_vault || is_placeholder_name(&s.social_graph.display_name))
+            {
+                if !is_placeholder_name(&card.display_name) {
+                    s.social_graph.display_name = card.display_name.clone();
+                }
+                if s.social_graph.bio.is_empty() && !card.bio.is_empty() {
+                    s.social_graph.bio = card.bio.clone();
+                }
+                if s.social_graph.avatar_ref.is_none() && card.avatar_ref.is_some() {
+                    s.social_graph.avatar_ref = card.avatar_ref.clone();
+                }
+            }
+
+            if is_placeholder_name(&s.social_graph.display_name) {
+                if !is_placeholder_name(&user_supplied_name) {
+                    s.social_graph.display_name = user_supplied_name.clone();
+                } else {
+                    s.social_graph.display_name = rune_id.short_display("rune");
+                }
+            }
+
+            s.display_name = s.social_graph.display_name.clone();
+            s.display_name.clone()
+        };
+
+        let now = unix_now();
+        self.profiles
+            .storage()
+            .update_profile_display_name(pid, &resolved_name)
+            .await?;
+        self.profiles.save_active_social_graph(now).await?;
+
+        // 4. Register this device's new `DeviceCertificate` into `UserProfileCard` (preserving
+        //    all previously linked devices!) and publish to known nodes best-effort.
+        let updated_card = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let mut merged_devices = latest_card
+                .as_ref()
+                .map(|c| c.devices.clone())
+                .unwrap_or_default();
+            let revoked = latest_card
+                .as_ref()
+                .map(|c| c.revoked_devices.clone())
+                .unwrap_or_default();
+            merged_devices.retain(|d| {
+                d.device_pubkey != s.device_cert.device_pubkey
+                    && !revoked.iter().any(|r| r.device_pubkey == d.device_pubkey)
+            });
+            merged_devices.push(s.device_cert.clone());
+            let next_ver = latest_card.as_ref().map(|c| c.version).unwrap_or(0).saturating_add(1);
+            sign_user_profile_card(
+                &s.identity,
+                next_ver,
+                s.social_graph.display_name.clone(),
+                s.social_graph.bio.clone(),
+                s.social_graph.avatar_ref.clone(),
+                merged_devices,
+                revoked,
+                now,
+            )?
+        };
+        self.profiles
+            .storage()
+            .save_user_profile(pid, &updated_card)
+            .await?;
+
+        if !profile_nodes.is_empty() {
+            let client = self.node_client.clone();
+            let card_clone = updated_card.clone();
+            let futs = profile_nodes.into_iter().map(|node| {
+                let c = client.clone();
+                let card_ref = card_clone.clone();
+                async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        c.put_user_profile(&node, &card_ref, None),
+                    )
+                    .await;
+                }
+            });
+            let _ = join_all(futs).await;
+        }
+
+        // 5. Best-effort hydrate guild configs for restored guilds so channels/names show up immediately.
+        let restored_guild_ids: Vec<GuildId> = self
+            .profiles
+            .active_session()
+            .map(|s| s.social_graph.guilds.keys().copied().collect())
+            .unwrap_or_default();
+        for gid in restored_guild_ids {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.refresh_latest_guild_config(&gid),
+            )
+            .await;
+        }
+
+        Ok((pid, rune_id, resolved_name))
+    }
+
+    /// Imports an encrypted `.rune-profile` backup file onto this device and signs straight in.
+    pub async fn import_profile_backup_b64(
+        &mut self,
+        bytes_b64: &str,
+        backup_password: &str,
+        local_password: &str,
+        hidden: bool,
+        device_label: impl Into<String>,
+    ) -> Result<(Uuid, RuneId, String), DaemonError> {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(bytes_b64.trim())
+            .map_err(|e| DaemonError::InvalidState(format!("invalid backup base64: {e}")))?;
+        let backup: rune_proto::EncryptedProfileBackup = postcard::from_bytes(&raw)
+            .map_err(|e| DaemonError::InvalidState(format!("invalid .rune-profile file: {e}")))?;
+        let (pid, rune_id, _cert) = self
+            .profiles
+            .import_backup_file(
+                &backup,
+                backup_password,
+                local_password,
+                hidden,
+                device_label,
+                unix_now(),
+            )
+            .await?;
+        self.start_session_subsystems().await?;
+        let display_name = self
+            .profiles
+            .active_session()
+            .map(|s| s.display_name.clone())
+            .unwrap_or_else(|| rune_id.short_display("rune"));
+        Ok((pid, rune_id, display_name))
+    }
+
+    /// Deletes a local profile from THIS device without unlocking (login screen removal).
+    pub async fn delete_local_profile(&mut self, profile_id: Uuid) -> Result<bool, DaemonError> {
+        let was_active = self
+            .profiles
+            .active_session()
+            .is_some_and(|s| s.profile_id == profile_id);
+        let deleted = self
+            .profiles
+            .delete_local_profile_unauthenticated(profile_id)
+            .await?;
+        if was_active {
+            self.stop_session_subsystems().await;
+        }
+        if deleted {
+            let _ = self
+                .events_tx
+                .send(DaemonEvent::LocalProfileDeleted { profile_id });
+        }
+        Ok(deleted)
     }
 
     pub async fn unlock_profile(
@@ -683,11 +1051,22 @@ impl DaemonEngine {
     // Friends, Contact Runes, and Vault Sync
     // -------------------------------------------------------------------------
 
-    pub fn generate_contact_rune(&self, routing_hints: Vec<NodeEndpoint>) -> Result<String, DaemonError> {
+    pub fn generate_contact_rune(&self, mut routing_hints: Vec<NodeEndpoint>) -> Result<String, DaemonError> {
         let s = self
             .profiles
             .active_session()
             .ok_or(DaemonError::ProfileLocked)?;
+        if routing_hints.is_empty() {
+            for n in s
+                .social_graph
+                .known_nodes
+                .iter()
+                .filter(|n| !is_loopback_node(n))
+                .take(4)
+            {
+                routing_hints.push(n.clone());
+            }
+        }
         let mut friend_token = [0u8; 16];
         OsRng.fill_bytes(&mut friend_token);
         let link = RuneLink::User(UserRuneLink {
@@ -716,6 +1095,15 @@ impl DaemonEngine {
                 .profiles
                 .active_session_mut()
                 .ok_or(DaemonError::ProfileLocked)?;
+            // Automatically merge friend's external routing hints into known_nodes so both peers
+            // share reachable relay/call-signaling nodes without manual node setup.
+            for hint in &u.routing_hints {
+                if !is_loopback_node(hint)
+                    && !s.social_graph.known_nodes.iter().any(|n| n.node_id == hint.node_id)
+                {
+                    s.social_graph.known_nodes.push(hint.clone());
+                }
+            }
             s.social_graph.friends.insert(
                 friend_id,
                 FriendRecord {
@@ -2091,13 +2479,12 @@ impl DaemonEngine {
                 .ok_or(DaemonError::ProfileLocked)?;
             (s.profile_id, s.identity.rune_id())
         };
-        let prev_ver = self
+        let prev_card = self
             .profiles
             .storage()
             .load_user_profile(pid, &my_id)
-            .await?
-            .map(|c| c.version)
-            .unwrap_or(0);
+            .await?;
+        let prev_ver = prev_card.as_ref().map(|c| c.version).unwrap_or(0);
         let card = {
             let s = self
                 .profiles
@@ -2106,14 +2493,27 @@ impl DaemonEngine {
             s.display_name = display_name.clone();
             s.social_graph.display_name = display_name.clone();
             s.social_graph.bio = bio.clone();
+            let mut merged_devices = prev_card
+                .as_ref()
+                .map(|c| c.devices.clone())
+                .unwrap_or_default();
+            let revoked = prev_card
+                .as_ref()
+                .map(|c| c.revoked_devices.clone())
+                .unwrap_or_default();
+            merged_devices.retain(|d| {
+                d.device_pubkey != s.device_cert.device_pubkey
+                    && !revoked.iter().any(|r| r.device_pubkey == d.device_pubkey)
+            });
+            merged_devices.push(s.device_cert.clone());
             sign_user_profile_card(
                 &s.identity,
                 prev_ver.saturating_add(1),
                 display_name.clone(),
                 bio,
                 s.social_graph.avatar_ref.clone(),
-                vec![s.device_cert.clone()],
-                vec![],
+                merged_devices,
+                revoked,
                 now,
             )?
         };
@@ -2440,19 +2840,36 @@ impl DaemonEngine {
                 )
                 .await;
         }
-        // Publish signed VoiceState to node RAM-only live voice rooms so all members see us!
+        // Publish signed VoiceState in parallel across all candidate voice signaling nodes
+        // so one unreachable private/Tailnet node never delays or blocks calls!
         let voice_nodes = self.resolve_voice_nodes(&state.room_id);
-        for node in &voice_nodes {
-            let res = {
-                let Some(s) = self.profiles.active_session() else {
-                    break;
-                };
-                self.node_client
-                    .post_voice_state(node, &s.identity, &state, None)
+        if !voice_nodes.is_empty()
+            && let Some(id_bytes) = self
+                .profiles
+                .active_session()
+                .map(|s| s.identity.to_secret_bytes())
+        {
+            let client = self.node_client.clone();
+            let st_clone = state.clone();
+            let futs = voice_nodes.into_iter().map(|node| {
+                let c = client.clone();
+                let st = st_clone.clone();
+                let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        c.post_voice_state(&node, &id_copy, &st, None),
+                    )
                     .await
-            };
-            if let Err(DaemonError::AccountTombstoned) = self.handle_node_result(res).await {
-                return Err(DaemonError::AccountTombstoned);
+                }
+            });
+            for res in join_all(futs).await {
+                let Ok(node_res) = res else { continue };
+                if let Err(DaemonError::AccountTombstoned) =
+                    self.handle_node_result(node_res).await
+                {
+                    return Err(DaemonError::AccountTombstoned);
+                }
             }
         }
         let _ = self.events_tx.send(DaemonEvent::VoiceStateUpdated {
@@ -2466,6 +2883,7 @@ impl DaemonEngine {
         let Some(s) = self.profiles.active_session() else {
             return Vec::new();
         };
+        let has_loopback_test_node = s.social_graph.known_nodes.iter().any(is_loopback_node);
         let mut nodes = Vec::new();
         let mut push_unique = |ep: NodeEndpoint| {
             if !nodes.iter().any(|n: &NodeEndpoint| n.node_id == ep.node_id) {
@@ -2481,7 +2899,6 @@ impl DaemonEngine {
             for b in &rec.backup_nodes {
                 push_unique(b.clone());
             }
-            return nodes;
         }
         if let Some(rest) = room_id.strip_prefix("voice:group:")
             && let Ok(pk) = rune_proto::PublicKeyBytes::from_hex(rest)
@@ -2490,8 +2907,43 @@ impl DaemonEngine {
         {
             push_unique(ep.clone());
         }
+        if let Some(rest) = room_id.strip_prefix("voice:dm:") {
+            // Automatically include friend routing hints for DM call rooms (`voice:dm:<peerA>:<peerB>` or `voice:dm:<chatId>`).
+            let mut matched_peer = false;
+            for part in rest.split(':') {
+                if let Ok(pk) = rune_proto::PublicKeyBytes::from_hex(part) {
+                    let rid = RuneId(pk);
+                    if let Some(f) = s.social_graph.friends.get(&rid) {
+                        matched_peer = true;
+                        for h in &f.routing_hints {
+                            push_unique(h.clone());
+                        }
+                    }
+                } else if let Ok(cid) = Uuid::parse_str(part)
+                    && let Some(dm) = s.social_graph.dm_chats.get(&ChatId(cid))
+                    && let Some(f) = s.social_graph.friends.get(&dm.peer)
+                {
+                    matched_peer = true;
+                    for h in &f.routing_hints {
+                        push_unique(h.clone());
+                    }
+                }
+            }
+            if !matched_peer {
+                for f in s.social_graph.friends.values() {
+                    for h in f.routing_hints.iter().filter(|h| !is_loopback_node(h)) {
+                        push_unique(h.clone());
+                    }
+                }
+            }
+        }
         for n in s.social_graph.known_nodes.iter().filter(|n| !is_loopback_node(n)) {
             push_unique(n.clone());
+        }
+        if !has_loopback_test_node {
+            // Always include the community public relay as automatic zero-config fallback
+            // so two peers on different private nodes still discover & connect calls seamlessly.
+            push_unique(default_community_public_node());
         }
         drop(push_unique);
         if nodes.is_empty() {
@@ -2562,18 +3014,30 @@ impl DaemonEngine {
                 nodes.push(n);
             }
         }
+        let id_bytes = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .identity
+            .to_secret_bytes();
+        let client = self.node_client.clone();
+        let room_owned = room_id.to_string();
+        let futs = nodes.into_iter().map(|node| {
+            let c = client.clone();
+            let rid = room_owned.clone();
+            let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    c.get_room_voice_states(&node, &id_copy, &rid),
+                )
+                .await
+            }
+        });
         let mut by_user: HashMap<RuneId, VoiceState> = HashMap::new();
-        for node in &nodes {
-            let res = {
-                let s = self
-                    .profiles
-                    .active_session()
-                    .ok_or(DaemonError::ProfileLocked)?;
-                self.node_client
-                    .get_room_voice_states(node, &s.identity, room_id)
-                    .await
-            };
-            match self.handle_node_result(res).await {
+        for res in join_all(futs).await {
+            let Ok(node_res) = res else { continue };
+            match self.handle_node_result(node_res).await {
                 Ok(list) => {
                     for st in list {
                         if verify_voice_state(&st).is_ok() {
@@ -2596,7 +3060,8 @@ impl DaemonEngine {
         Ok(by_user.into_values().collect())
     }
 
-    /// Sends an ephemeral WebRTC SDP/ICE or call-invite packet strictly via RAM-only node signaling.
+    /// Sends an ephemeral WebRTC SDP/ICE or call-invite packet strictly via RAM-only node signaling
+    /// (fanned out in parallel across all shared/routing-hint/fallback nodes!).
     pub async fn send_call_signal(
         &mut self,
         room_id: String,
@@ -2625,19 +3090,31 @@ impl DaemonEngine {
         if nodes.is_empty() {
             return Err(DaemonError::Network("no connected node available for call signaling".into()));
         }
+        let id_bytes = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .identity
+            .to_secret_bytes();
+        let client = self.node_client.clone();
+        let futs = nodes.into_iter().map(|node| {
+            let c = client.clone();
+            let rid = room_id.clone();
+            let sig = signal_json.clone();
+            let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    c.post_call_signal(&node, &id_copy, &rid, &target, &sig),
+                )
+                .await
+            }
+        });
         let mut delivered_any = false;
         let mut last_err = None;
-        for node in &nodes {
-            let res = {
-                let s = self
-                    .profiles
-                    .active_session()
-                    .ok_or(DaemonError::ProfileLocked)?;
-                self.node_client
-                    .post_call_signal(node, &s.identity, &room_id, &target, &signal_json)
-                    .await
-            };
-            match self.handle_node_result(res).await {
+        for res in join_all(futs).await {
+            let Ok(node_res) = res else { continue };
+            match self.handle_node_result(node_res).await {
                 Ok(()) => delivered_any = true,
                 Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
                 Err(e) => last_err = Some(e),
@@ -2649,7 +3126,8 @@ impl DaemonEngine {
         Err(last_err.unwrap_or_else(|| DaemonError::Network("failed to deliver call signal".into())))
     }
 
-    /// Polls ephemeral WebRTC SDP/ICE & incoming call-invite packets across connected signaling nodes.
+    /// Polls ephemeral WebRTC SDP/ICE & incoming call-invite packets in parallel across all
+    /// connected nodes, guild nodes, friends' routing hints, and automatic public fallback node.
     pub async fn poll_call_signals(
         &mut self,
         room_id: Option<&str>,
@@ -2667,14 +3145,28 @@ impl DaemonEngine {
             }
         }
         if let Some(s) = self.profiles.active_session() {
+            let has_loopback_test_node = s.social_graph.known_nodes.iter().any(is_loopback_node);
             for g in s.social_graph.guilds.values() {
                 if !nodes.iter().any(|x| x.node_id == g.primary_node.node_id) {
                     nodes.push(g.primary_node.clone());
                 }
             }
+            for f in s.social_graph.friends.values() {
+                for h in f.routing_hints.iter().filter(|h| !is_loopback_node(h)) {
+                    if !nodes.iter().any(|x| x.node_id == h.node_id) {
+                        nodes.push(h.clone());
+                    }
+                }
+            }
             for n in s.social_graph.known_nodes.iter().filter(|n| !is_loopback_node(n)) {
                 if !nodes.iter().any(|x| x.node_id == n.node_id) {
                     nodes.push(n.clone());
+                }
+            }
+            if !has_loopback_test_node {
+                let comm = default_community_public_node();
+                if !nodes.iter().any(|x| x.node_id == comm.node_id) {
+                    nodes.push(comm);
                 }
             }
             if nodes.is_empty() {
@@ -2685,18 +3177,30 @@ impl DaemonEngine {
                 }
             }
         }
+        let id_bytes = self
+            .profiles
+            .active_session()
+            .ok_or(DaemonError::ProfileLocked)?
+            .identity
+            .to_secret_bytes();
+        let client = self.node_client.clone();
+        let room_owned = room_id.map(str::to_string);
+        let futs = nodes.into_iter().map(|node| {
+            let c = client.clone();
+            let rid = room_owned.clone();
+            let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    c.poll_call_signals(&node, &id_copy, rid.as_deref()),
+                )
+                .await
+            }
+        });
         let mut out = Vec::new();
-        for node in &nodes {
-            let res = {
-                let s = self
-                    .profiles
-                    .active_session()
-                    .ok_or(DaemonError::ProfileLocked)?;
-                self.node_client
-                    .poll_call_signals(node, &s.identity, room_id)
-                    .await
-            };
-            match self.handle_node_result(res).await {
+        for res in join_all(futs).await {
+            let Ok(node_res) = res else { continue };
+            match self.handle_node_result(node_res).await {
                 Ok(mut list) => out.append(&mut list),
                 Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
                 Err(_) => continue,
@@ -2958,18 +3462,21 @@ impl DaemonEngine {
     }
 
     /// Replicates the encrypted Profile Vault according to `SocialGraph.vault_config`
-    /// (`ManualOnly`, `AutoPublicOnly`, or `AutoAndManual`). Returns the number of synced replicas.
+    /// (`Manual`, `Auto`, or `AutoAndManual`), first pulling & merging any newer vault version
+    /// pushed by another linked device of the same account! Returns the number of synced replicas.
     pub async fn sync_vault_according_to_config(&mut self) -> Result<usize, DaemonError> {
-        let (vault_cfg, known_nodes, blob) = {
+        let (vault_cfg, known_nodes, id_bytes, my_id, local_ver, pid) = {
             let s = self
                 .profiles
                 .active_session()
                 .ok_or(DaemonError::ProfileLocked)?;
-            let blob = encrypt_vault_blob(&s.identity, &s.vault_key, &s.social_graph)?;
             (
                 s.social_graph.vault_config.clone(),
                 s.social_graph.known_nodes.clone(),
-                blob,
+                s.identity.to_secret_bytes(),
+                s.identity.rune_id(),
+                s.social_graph.version,
+                s.profile_id,
             )
         };
 
@@ -2989,16 +3496,25 @@ impl DaemonEngine {
             vault_cfg.mode,
             VaultSyncMode::Auto | VaultSyncMode::AutoAndManual
         ) {
-            let mut auto_added = 0usize;
             let limit = vault_cfg.auto_replica_count as usize;
-            for cand in known_nodes {
+            let client = self.node_client.clone();
+            let cands: Vec<NodeEndpoint> = known_nodes
+                .into_iter()
+                .filter(|c| !targets.iter().any(|t| t.node_id == c.node_id))
+                .collect();
+            let info_futs = cands.into_iter().map(|cand| {
+                let c = client.clone();
+                async move {
+                    let info = tokio::time::timeout(Duration::from_secs(3), c.get_info(&cand)).await;
+                    (cand, info)
+                }
+            });
+            let mut auto_added = 0usize;
+            for (cand, res) in join_all(info_futs).await {
                 if auto_added >= limit {
                     break;
                 }
-                if targets.iter().any(|t| t.node_id == cand.node_id) {
-                    continue;
-                }
-                if let Ok(info) = self.node_client.get_info(&cand).await
+                if let Ok(Ok(info)) = res
                     && info.allow_public_vaults
                 {
                     targets.push(cand);
@@ -3007,10 +3523,132 @@ impl DaemonEngine {
             }
         }
 
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        // 1. Bidirectional check: if another device pushed a newer E2EE vault, merge its contacts,
+        //    guilds, groups, DM chats, known nodes & profile meta before re-uploading.
+        let client = self.node_client.clone();
+        let pull_futs = targets.iter().cloned().map(|target| {
+            let c = client.clone();
+            let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    c.get_vault(&target, &my_id, Some(&id_copy), None),
+                )
+                .await
+            }
+        });
+        let mut newest_remote: Option<(u64, rune_proto::SocialGraph)> = None;
+        for res in join_all(pull_futs).await {
+            let Ok(node_res) = res else { continue };
+            match self.handle_node_result(node_res).await {
+                Ok(Some(blob)) if blob.version > local_ver => {
+                    let dec = {
+                        let Some(s) = self.profiles.active_session() else {
+                            return Err(DaemonError::ProfileLocked);
+                        };
+                        decrypt_vault_blob(&s.vault_key, &blob)
+                    };
+                    if let Ok(remote_graph) = dec {
+                        let rver = blob.version.max(remote_graph.version);
+                        if newest_remote.as_ref().is_none_or(|(v, _)| rver > *v) {
+                            newest_remote = Some((rver, remote_graph));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
+                Err(_) => {}
+            }
+        }
+
+        if let Some((rver, remote)) = newest_remote {
+            let merged_name = {
+                let s = self
+                    .profiles
+                    .active_session_mut()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                for (fid, rf) in remote.friends {
+                    s.social_graph
+                        .friends
+                        .entry(fid)
+                        .and_modify(|lf| {
+                            for h in &rf.routing_hints {
+                                if !lf.routing_hints.iter().any(|x| x.node_id == h.node_id) {
+                                    lf.routing_hints.push(h.clone());
+                                }
+                            }
+                            if lf.x25519_pubkey.is_none() {
+                                lf.x25519_pubkey = rf.x25519_pubkey;
+                            }
+                        })
+                        .or_insert(rf);
+                }
+                for (cid, dm) in remote.dm_chats {
+                    s.social_graph.dm_chats.entry(cid).or_insert(dm);
+                }
+                for (gid, grp) in remote.groups {
+                    s.social_graph.groups.entry(gid).or_insert(grp);
+                }
+                for (gid, g) in remote.guilds {
+                    s.social_graph.guilds.entry(gid).or_insert(g);
+                }
+                for b in remote.blocked_users {
+                    s.social_graph.blocked_users.insert(b);
+                }
+                for n in remote.known_nodes {
+                    if !is_loopback_node(&n)
+                        && !s.social_graph.known_nodes.iter().any(|x| x.node_id == n.node_id)
+                    {
+                        s.social_graph.known_nodes.push(n);
+                    }
+                }
+                if remote.updated_at > s.social_graph.updated_at {
+                    if !remote.display_name.trim().is_empty() {
+                        s.social_graph.display_name = remote.display_name;
+                        s.display_name = s.social_graph.display_name.clone();
+                    }
+                    if !remote.bio.is_empty() {
+                        s.social_graph.bio = remote.bio;
+                    }
+                    if remote.avatar_ref.is_some() {
+                        s.social_graph.avatar_ref = remote.avatar_ref;
+                    }
+                }
+                s.social_graph.version = s.social_graph.version.max(rver).saturating_add(1);
+                s.display_name.clone()
+            };
+            let _ = self
+                .profiles
+                .storage()
+                .update_profile_display_name(pid, &merged_name)
+                .await;
+            self.profiles.save_active_social_graph(unix_now()).await?;
+        }
+
+        // 2. Encrypt & replicate our latest `SocialGraph` across all targets in parallel.
+        let blob = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            encrypt_vault_blob(&s.identity, &s.vault_key, &s.social_graph)?
+        };
+        let push_futs = targets.iter().cloned().map(|target| {
+            let c = client.clone();
+            let b = blob.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(4), c.put_vault(&target, &b, None)).await
+            }
+        });
+
         let mut synced = 0usize;
-        for target in &targets {
-            let res = self.node_client.put_vault(target, &blob, None).await;
-            match self.handle_node_result(res).await {
+        for res in join_all(push_futs).await {
+            let Ok(node_res) = res else { continue };
+            match self.handle_node_result(node_res).await {
                 Ok(()) => synced += 1,
                 Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
                 Err(_) => {}
@@ -6725,6 +7363,47 @@ impl DaemonEngine {
         }
 
         Ok((dms, welcomes))
+    }
+}
+
+pub fn default_community_public_node() -> NodeEndpoint {
+    let pk = rune_proto::PublicKeyBytes::from_hex(
+        "9934cdcfb62b07666e16eaa3d3d1c8f8d9772111520d93d870583f9f8cc80f41",
+    )
+    .expect("valid default community node pubkey");
+    NodeEndpoint {
+        node_id: rune_proto::NodeId(pk),
+        relay_url: None,
+        api_url: Some("http://77.239.127.114:8445".into()),
+        direct_addrs: vec![],
+    }
+}
+
+pub fn default_device_label() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "Android Device"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Device"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows Device"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Linux Device"
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+    )))]
+    {
+        "Rune Device"
     }
 }
 

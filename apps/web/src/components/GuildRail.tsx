@@ -11,6 +11,7 @@ interface GuildRailProps {
   activeGuildId: string | null;
   dmUnreadTotal: number;
   externalNodesCount: number;
+  advancedMode?: boolean;
   onSelectDmMode: () => void;
   onSelectGuild: (guildId: string) => void;
   onManageGuild: (guildId: string) => void;
@@ -26,6 +27,7 @@ export const GuildRail: React.FC<GuildRailProps> = ({
   activeGuildId,
   dmUnreadTotal,
   externalNodesCount,
+  advancedMode = false,
   onSelectDmMode,
   onSelectGuild,
   onManageGuild,
@@ -126,16 +128,18 @@ export const GuildRail: React.FC<GuildRailProps> = ({
       </div>
 
       <div className="rail-bottom" style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'center' }}>
-        <button
-          type="button"
-          className="icon-btn"
-          style={{ position: 'relative' }}
-          onClick={onOpenNodes}
-          title={locale === 'en' ? 'Connected Nodes' : 'Подключённые ноды'}
-        >
-          <Server size={15} color={externalNodesCount > 0 ? 'var(--gold-hover)' : undefined} />
-          {externalNodesCount > 0 && <span className="mini-dot-badge" />}
-        </button>
+        {advancedMode && (
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ position: 'relative' }}
+            onClick={onOpenNodes}
+            title={locale === 'en' ? 'Connected Nodes' : 'Подключённые ноды'}
+          >
+            <Server size={15} color={externalNodesCount > 0 ? 'var(--gold-hover)' : undefined} />
+            {externalNodesCount > 0 && <span className="mini-dot-badge" />}
+          </button>
+        )}
         <button
           type="button"
           className="icon-btn"

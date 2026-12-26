@@ -2,15 +2,17 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   EyeOff,
   FileUp,
   Fingerprint,
   KeyRound,
   Plug,
-  QrCode,
   ShieldAlert,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import {
   DaemonConnectionConfig,
@@ -36,14 +38,16 @@ interface LockScreenProps {
     wordCount: 12 | 24;
   }) => Promise<{ profileId: string; mnemonic: string; runeId: string }>;
   onRecoverAccount: (params: {
-    mode: 'seed' | 'file' | 'qr';
+    mode: 'seed' | 'file';
     displayName: string;
     password: string;
     mnemonic?: string;
     vaultNode?: string;
-    pairingCode?: string;
+    backupFileBase64?: string;
+    backupPassword?: string;
     hidden: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteLocalProfile: (profileId: string) => Promise<{ ok: boolean; error?: string }>;
   onConnectDaemon: (config: DaemonConnectionConfig) => Promise<void>;
   onDisconnectDaemon: () => void;
 }
@@ -56,10 +60,11 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   activeProfileId,
   daemonStatus,
   daemonConfig,
-  daemonDetail,
+  daemonDetail: _daemonDetail,
   onUnlock,
   onCreateAccount,
   onRecoverAccount,
+  onDeleteLocalProfile,
   onConnectDaemon,
   onDisconnectDaemon,
 }) => {
@@ -119,13 +124,16 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [seedSavedConfirmed, setSeedSavedConfirmed] = useState(false);
   const [copiedSeed, setCopiedSeed] = useState(false);
 
-  const [recoverTab, setRecoverTab] = useState<'seed' | 'file' | 'qr'>('seed');
+  const [recoverTab, setRecoverTab] = useState<'seed' | 'file'>('seed');
   const [recoverSeed, setRecoverSeed] = useState('');
   const [recoverVault, setRecoverVault] = useState('');
-  const [recoverQrCode, setRecoverQrCode] = useState('');
+  const [showRecoverAdvanced, setShowRecoverAdvanced] = useState(false);
   const [recoverFileName, setRecoverFileName] = useState<string | null>(null);
+  const [recoverFileB64, setRecoverFileB64] = useState<string | null>(null);
+  const [recoverBackupPass, setRecoverBackupPass] = useState('');
   const [recoverName, setRecoverName] = useState('');
   const [recoverPass, setRecoverPass] = useState('');
+  const [deleteCandidate, setDeleteCandidate] = useState<LocalProfile | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [ipcUrl, setIpcUrl] = useState(daemonConfig.baseUrl || DEFAULT_DAEMON_URL);
@@ -178,21 +186,49 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
   const handleRecoverSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!recoverPass.trim()) {
+      setAuthError(
+        locale === 'en'
+          ? 'Set a local password for this device'
+          : 'Задайте локальный пароль для этого устройства',
+      );
+      return;
+    }
     setAuthError(null);
     setBusy(true);
     try {
       const res = await onRecoverAccount({
         mode: recoverTab,
-        displayName: recoverName.trim() || (locale === 'en' ? 'Recovered Profile' : 'Восстановленный профиль'),
-        password: recoverPass || 'local-device-pass',
+        displayName: recoverName.trim(),
+        password: recoverPass,
         mnemonic: recoverSeed.trim(),
         vaultNode: recoverVault.trim() || undefined,
-        pairingCode: recoverQrCode.trim() || undefined,
+        backupFileBase64: recoverFileB64 ?? undefined,
+        backupPassword: recoverBackupPass || undefined,
         hidden: false,
       });
       if (!res.ok) {
         setAuthError(res.error ?? t('recoverFailedErr'));
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteLocalProfile = async () => {
+    if (!deleteCandidate) return;
+    setAuthError(null);
+    setBusy(true);
+    try {
+      const res = await onDeleteLocalProfile(deleteCandidate.id);
+      if (!res.ok) {
+        setAuthError(
+          res.error ??
+            (locale === 'en' ? 'Failed to remove profile' : 'Не удалось удалить профиль'),
+        );
+      }
+      setDeleteCandidate(null);
+      setPassword('');
     } finally {
       setBusy(false);
     }
@@ -282,35 +318,101 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 {visibleProfiles.map((profile) => {
                   const active = profile.id === selected?.id;
                   return (
-                    <button
-                      type="button"
+                    <div
                       key={profile.id}
-                      className={`profile-btn ${active ? 'active' : ''}`}
-                      onClick={() => {
-                        setSelectedId(profile.id);
-                        setAuthError(null);
-                      }}
+                      className={`profile-btn-wrap ${active ? 'active' : ''}`}
                     >
-                      <AvatarMark
-                        name={profile.displayName}
-                        crystalSeed={profile.runeId}
-                        size={26}
-                      />
-                      <span
-                        style={{
-                          fontSize: 13,
-                          fontWeight: 500,
-                          color: 'var(--text-strong)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                      <button
+                        type="button"
+                        className={`profile-btn ${active ? 'active' : ''}`}
+                        onClick={() => {
+                          setSelectedId(profile.id);
+                          setAuthError(null);
+                          setDeleteCandidate(null);
                         }}
                       >
-                        {profile.displayName}
-                      </span>
-                    </button>
+                        <AvatarMark
+                          name={profile.displayName}
+                          crystalSeed={profile.runeId}
+                          size={26}
+                        />
+                        <span
+                          style={{
+                            fontSize: 13.5,
+                            fontWeight: 500,
+                            color: 'var(--text-strong)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            flex: 1,
+                            textAlign: 'left',
+                          }}
+                        >
+                          {profile.displayName}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="profile-local-del-btn"
+                        title={
+                          locale === 'en'
+                            ? 'Remove profile from this device'
+                            : 'Удалить профиль с этого устройства'
+                        }
+                        aria-label={
+                          locale === 'en'
+                            ? `Remove ${profile.displayName} from this device`
+                            : `Удалить ${profile.displayName} с этого устройства`
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteCandidate(profile);
+                          setAuthError(null);
+                        }}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
                   );
                 })}
+              </div>
+            )}
+
+            {deleteCandidate && (
+              <div className="local-delete-confirm-box" role="alertdialog">
+                <div className="local-delete-confirm-title">
+                  <Trash2 size={14} color="#e08b84" />
+                  <span>
+                    {locale === 'en'
+                      ? `Remove «${deleteCandidate.displayName}» from this device?`
+                      : `Удалить «${deleteCandidate.displayName}» с этого устройства?`}
+                  </span>
+                </div>
+                <p className="local-delete-confirm-desc">
+                  {locale === 'en'
+                    ? 'Local chats and keys on this device will be erased. You can always sign back in with your seed phrase.'
+                    : 'Локальные данные на этом устройстве будут удалены. Аккаунт останется доступен по сид-фразе на любом устройстве.'}
+                </p>
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ height: 32, padding: '0 12px', fontSize: 12.5 }}
+                    disabled={busy}
+                    onClick={() => setDeleteCandidate(null)}
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    style={{ height: 32, padding: '0 12px', fontSize: 12.5 }}
+                    disabled={busy}
+                    onClick={() => void handleConfirmDeleteLocalProfile()}
+                  >
+                    {locale === 'en' ? 'Remove locally' : 'Удалить с устройства'}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -383,26 +485,38 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               >
                 {t('createAccountBtn')}
               </button>
-              <button type="button" className="lock-link-btn" onClick={() => setView('recover')}>
-                {t('recoverBtn')}
+              <button
+                type="button"
+                className="lock-link-btn"
+                onClick={() => {
+                  setAuthError(null);
+                  setRecoverTab('seed');
+                  setView('recover');
+                }}
+              >
+                {locale === 'en' ? 'Sign in with seed phrase' : 'Войти по сид-фразе'}
               </button>
             </div>
 
-            <button
-              type="button"
-              className="daemon-status-pill"
-              onClick={() => setView('daemon')}
-              title={t('daemonConnectHeading')}
-            >
-              <span
-                className={`daemon-dot ${daemonStatus === 'connected' ? 'live' : daemonStatus === 'error' ? 'err' : ''}`}
-              />
-              <span>
-                {daemonStatus === 'connected'
-                  ? `${t('daemonPillConnected')} ${daemonDetail ? `· ${daemonDetail}` : ''}`
-                  : t('daemonPillPreview')}
-              </span>
-            </button>
+            {daemonStatus !== 'connected' && (
+              <button
+                type="button"
+                className="daemon-status-pill"
+                onClick={() => setView('daemon')}
+                title={t('daemonConnectHeading')}
+              >
+                <span
+                  className={`daemon-dot ${daemonStatus === 'error' ? 'err' : ''}`}
+                />
+                <span>
+                  {daemonStatus === 'connecting'
+                    ? locale === 'en'
+                      ? 'Starting Rune…'
+                      : 'Запуск Rune…'
+                    : t('daemonPillPreview')}
+                </span>
+              </button>
+            )}
           </form>
         )}
 
@@ -549,110 +663,155 @@ export const LockScreen: React.FC<LockScreenProps> = ({
           </div>
         )}
 
-        {/* ==================== 3. RECOVER / PAIR VIEW ==================== */}
+        {/* ==================== 3. SIGN IN ON NEW DEVICE (SEED / FILE) ==================== */}
         {view === 'recover' && (
           <form onSubmit={handleRecoverSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ display: 'flex', justifyContent: 'center' }}>
-              <div className="modal-tabs" style={{ marginBottom: 4 }}>
-                <button
-                  type="button"
-                  className={`modal-tab ${recoverTab === 'seed' ? 'active' : ''}`}
-                  onClick={() => setRecoverTab('seed')}
-                >
-                  {t('recoverTabSeed')}
-                </button>
-                <button
-                  type="button"
-                  className={`modal-tab ${recoverTab === 'file' ? 'active' : ''}`}
-                  onClick={() => setRecoverTab('file')}
-                >
-                  {t('recoverTabFile')}
-                </button>
-                <button
-                  type="button"
-                  className={`modal-tab ${recoverTab === 'qr' ? 'active' : ''}`}
-                  onClick={() => setRecoverTab('qr')}
-                >
-                  {t('recoverTabQr')}
-                </button>
+            <div style={{ textAlign: 'center', marginBottom: 2 }}>
+              <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--text-strong)' }}>
+                {locale === 'en' ? 'Sign in with Seed Phrase' : 'Вход по сид-фразе'}
+              </div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 4, lineHeight: 1.45 }}>
+                {locale === 'en'
+                  ? 'Enter your 12 or 24 words to link this device. Your profile, contacts, guilds and nodes sync automatically.'
+                  : 'Введите 12 или 24 слова, чтобы войти на этом устройстве. Профиль, контакты, гильдии и ноды подтянутся автоматически.'}
               </div>
             </div>
 
             {recoverTab === 'seed' && (
-              <>
-                <textarea
-                  className="field-textarea"
-                  rows={3}
-                  value={recoverSeed}
-                  onChange={(e) => setRecoverSeed(e.target.value)}
-                  placeholder={t('recoverSeedPlaceholder')}
-                  autoFocus
-                />
-                <input
-                  className="field-input"
-                  value={recoverVault}
-                  onChange={(e) => setRecoverVault(e.target.value)}
-                  placeholder={t('recoverVaultPlaceholder')}
-                />
-              </>
+              <textarea
+                className="field-textarea"
+                rows={3}
+                value={recoverSeed}
+                onChange={(e) => {
+                  setRecoverSeed(e.target.value);
+                  setAuthError(null);
+                }}
+                placeholder={t('recoverSeedPlaceholder')}
+                autoFocus
+              />
             )}
 
             {recoverTab === 'file' && (
-              <div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".rune-profile,.json"
+                  accept=".rune-profile,.json,*/*"
                   style={{ display: 'none' }}
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) setRecoverFileName(f.name);
+                    if (!f) return;
+                    setRecoverFileName(f.name);
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      const buf = reader.result as ArrayBuffer;
+                      const bytes = new Uint8Array(buf);
+                      let bin = '';
+                      for (let i = 0; i < bytes.length; i += 1) {
+                        bin += String.fromCharCode(bytes[i]);
+                      }
+                      setRecoverFileB64(btoa(bin));
+                    };
+                    reader.readAsArrayBuffer(f);
                   }}
                 />
                 <button
                   type="button"
                   className="selectable-row"
-                  style={{ justifyContent: 'center', padding: '18px 14px', borderStyle: 'dashed' }}
+                  style={{ justifyContent: 'center', padding: '16px 14px', borderStyle: 'dashed' }}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <FileUp size={16} color="var(--gold-hover)" />
-                  <span style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                  <span style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
                     {recoverFileName ?? t('pickProfileFileBtn')}
                   </span>
                 </button>
+                <input
+                  type="password"
+                  className="field-input"
+                  value={recoverBackupPass}
+                  onChange={(e) => setRecoverBackupPass(e.target.value)}
+                  placeholder={
+                    locale === 'en' ? 'Backup file password' : 'Пароль файла резервной копии'
+                  }
+                />
               </div>
             )}
 
-            {recoverTab === 'qr' && (
-              <>
-                <div className="auth-hint-banner">
-                  <QrCode size={14} color="var(--gold-hover)" />
-                  <span>{t('recoverQrHint')}</span>
-                </div>
-                <input
-                  className="field-input"
-                  value={recoverQrCode}
-                  onChange={(e) => setRecoverQrCode(e.target.value)}
-                  placeholder="rune://device/..."
-                  autoFocus
-                />
-              </>
-            )}
+            <input
+              type="password"
+              className="field-input"
+              value={recoverPass}
+              onChange={(e) => {
+                setRecoverPass(e.target.value);
+                setAuthError(null);
+              }}
+              placeholder={
+                locale === 'en'
+                  ? 'Set local password for this device'
+                  : 'Придумайте пароль для этого устройства'
+              }
+            />
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <input
-                className="field-input"
-                value={recoverName}
-                onChange={(e) => setRecoverName(e.target.value)}
-                placeholder={t('localNickShortPlaceholder')}
-              />
-              <input
-                type="password"
-                className="field-input"
-                value={recoverPass}
-                onChange={(e) => setRecoverPass(e.target.value)}
-                placeholder={t('newLocalPassPlaceholder')}
-              />
+            <div>
+              <button
+                type="button"
+                className="lock-link-btn"
+                style={{ fontSize: 12, padding: '2px 0' }}
+                onClick={() => setShowRecoverAdvanced((v) => !v)}
+              >
+                {showRecoverAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                <span>
+                  {locale === 'en'
+                    ? 'More options (.rune-profile file, custom node)'
+                    : 'Дополнительно (файл .rune-profile, своя нода)'}
+                </span>
+              </button>
+
+              {showRecoverAdvanced && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+                  <div className="modal-tabs" style={{ alignSelf: 'flex-start', marginBottom: 2 }}>
+                    <button
+                      type="button"
+                      className={`modal-tab ${recoverTab === 'seed' ? 'active' : ''}`}
+                      onClick={() => setRecoverTab('seed')}
+                    >
+                      {t('recoverTabSeed')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`modal-tab ${recoverTab === 'file' ? 'active' : ''}`}
+                      onClick={() => setRecoverTab('file')}
+                    >
+                      {t('recoverTabFile')}
+                    </button>
+                  </div>
+                  {recoverTab === 'seed' && (
+                    <>
+                      <input
+                        className="field-input"
+                        value={recoverName}
+                        onChange={(e) => setRecoverName(e.target.value)}
+                        placeholder={
+                          locale === 'en'
+                            ? 'Display name (optional — auto-synced)'
+                            : 'Имя (необязательно — подтянется само)'
+                        }
+                      />
+                      <input
+                        className="field-input"
+                        value={recoverVault}
+                        onChange={(e) => setRecoverVault(e.target.value)}
+                        placeholder={
+                          locale === 'en'
+                            ? 'Custom node URL (optional, e.g. http://ip:8445)'
+                            : 'Своя нода (необязательно, например http://ip:8445)'
+                        }
+                      />
+                    </>
+                  )}
+                </div>
+              )}
             </div>
 
             {authError && (
@@ -668,13 +827,21 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               style={{ width: '100%' }}
               disabled={
                 busy ||
+                !recoverPass.trim() ||
                 (recoverTab === 'seed' && !recoverSeed.trim()) ||
-                (recoverTab === 'file' && !recoverFileName) ||
-                (recoverTab === 'qr' && !recoverQrCode.trim())
+                (recoverTab === 'file' && (!recoverFileB64 || !recoverBackupPass.trim()))
               }
             >
               <KeyRound size={14} />
-              <span>{busy ? t('recoveringBtn') : t('recoverSubmitBtn')}</span>
+              <span>
+                {busy
+                  ? locale === 'en'
+                    ? 'Signing in…'
+                    : 'Вход…'
+                  : locale === 'en'
+                    ? 'Sign in'
+                    : 'Войти в аккаунт'}
+              </span>
             </button>
           </form>
         )}

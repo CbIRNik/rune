@@ -287,6 +287,22 @@ impl ProfileManager {
             return Err(DaemonError::AccountTombstoned);
         }
 
+        // If this exact RuneId already exists locally on this device (e.g. re-signing in by seed),
+        // cleanly replace the stale local row so the login screen never accumulates duplicates.
+        if let Some(existing) = self.storage.get_profile_by_rune_id(&rune_id).await? {
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|s| s.profile_id == existing.profile_id)
+            {
+                self.lock_profile();
+            }
+            let _ = self
+                .storage
+                .purge_profile_completely(existing.profile_id)
+                .await?;
+        }
+
         let vault_key = seed.derive_vault_key()?;
         let device = DeviceKeyPair::generate();
         let device_cert = sign_device_certificate(&identity, &device, device_label, now)?;
@@ -1431,6 +1447,22 @@ impl ProfileManager {
         self.lock_profile();
         self.storage.purge_profile_completely(profile_id).await?;
         Ok(rev)
+    }
+
+    /// Permanently deletes a local profile from THIS device only (callable from the login screen
+    /// without unlocking). Never issues an `AccountTombstone` or affects remote nodes/other devices.
+    pub async fn delete_local_profile_unauthenticated(
+        &mut self,
+        profile_id: Uuid,
+    ) -> Result<bool, DaemonError> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.profile_id == profile_id)
+        {
+            self.lock_profile();
+        }
+        self.storage.purge_profile_completely(profile_id).await
     }
 
     /// Permanently deletes the account globally: signs `AccountTombstone`, persists it, and purges local DB.

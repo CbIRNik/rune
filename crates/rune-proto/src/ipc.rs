@@ -156,10 +156,25 @@ pub enum ClientCommand {
     },
     RecoverFromSeed {
         mnemonic: String,
+        #[serde(default)]
         display_name: String,
         local_password: String,
         hidden: bool,
         vault_node: Option<NodeEndpoint>,
+        #[serde(default)]
+        vault_address: Option<String>,
+    },
+    /// Imports a portable password-encrypted `.rune-profile` backup file onto this device.
+    ImportProfileBackup {
+        bytes_b64: String,
+        backup_password: String,
+        local_password: String,
+        #[serde(default)]
+        hidden: bool,
+    },
+    /// Deletes a local profile from this device on the login screen (never touches remote nodes).
+    DeleteLocalProfile {
+        profile_id: Uuid,
     },
     UnlockProfile {
         profile_id: Option<Uuid>,
@@ -620,6 +635,9 @@ pub enum DaemonEvent {
     },
     LocalProfiles {
         profiles: Vec<LocalProfileSummary>,
+    },
+    LocalProfileDeleted {
+        profile_id: Uuid,
     },
     AccountCreated {
         profile_id: Uuid,

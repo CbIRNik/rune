@@ -36,6 +36,7 @@ interface GuildSettingsPageProps {
   guild: Guild;
   contacts: Contact[];
   nodes: NodeDescriptor[];
+  advancedMode?: boolean;
   onClose: () => void;
   onSaveOverview: (patch: {
     name: string;
@@ -67,6 +68,7 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
   guild,
   contacts,
   nodes,
+  advancedMode = false,
   onClose,
   onSaveOverview,
   onSaveRoles,
@@ -316,6 +318,19 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
       />
 
       <div className="profile-page-layout">
+        <div className="profile-mobile-header">
+          <span className="profile-mobile-header-title">
+            {guild.name} · {locale === 'en' ? 'Settings' : 'Настройки'}
+          </span>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            aria-label={t('close')}
+          >
+            <X size={18} />
+          </button>
+        </div>
         <nav className="profile-page-nav">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '0 8px 14px' }}>
             <div
@@ -372,11 +387,12 @@ export const GuildSettingsPage: React.FC<GuildSettingsPageProps> = ({
               </span>
             ),
           )}
-          {navBtn(
-            'nodes',
-            locale === 'en' ? 'Nodes & Failover' : 'Ноды и миграция',
-            <Server size={14} />,
-          )}
+          {advancedMode &&
+            navBtn(
+              'nodes',
+              locale === 'en' ? 'Nodes & Failover' : 'Ноды и миграция',
+              <Server size={14} />,
+            )}
         </nav>
 
         <div className="profile-page-content">

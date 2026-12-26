@@ -159,9 +159,9 @@ impl NodeAccessTicket {
 /// Vault replication mode (manual trusted nodes, auto public nodes, or both).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VaultSyncMode {
-    #[default]
     Disabled,
     Manual,
+    #[default]
     Auto,
     AutoAndManual,
 }
@@ -176,7 +176,7 @@ pub struct VaultConfig {
 impl Default for VaultConfig {
     fn default() -> Self {
         Self {
-            mode: VaultSyncMode::Disabled,
+            mode: VaultSyncMode::Auto,
             manual_nodes: Vec::new(),
             auto_replica_count: 2,
         }

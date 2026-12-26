@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   KeyRound,
   Lock,
+  LogOut,
   Plug,
   Plus,
   QrCode,
@@ -85,6 +86,7 @@ interface ProfilePageProps {
   activeGuild: Guild | null;
   nodes: NodeDescriptor[];
   blockedContacts: Contact[];
+  advancedMode: boolean;
   privacyModesEnabled: boolean;
   antiSpyDefault: boolean;
   vaultMode: VaultSyncMode;
@@ -97,7 +99,9 @@ interface ProfilePageProps {
   updateBusy: 'idle' | 'checking' | 'downloading' | 'applying';
   notificationSettings: NotificationSettings;
   onUpdateNotificationSettings: (patch: Partial<NotificationSettings>) => void;
+  onToggleAdvancedMode: () => void;
   onTogglePrivacyModes: () => void;
+  onLockProfile: () => void;
   onClose: () => void;
   onUpdateProfile: (patch: Partial<LocalProfile>) => void;
   onPublishProfileCard: () => void;
@@ -133,6 +137,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   activeGuild,
   nodes,
   blockedContacts,
+  advancedMode,
   privacyModesEnabled,
   antiSpyDefault,
   vaultMode,
@@ -145,7 +150,9 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   updateBusy,
   notificationSettings,
   onUpdateNotificationSettings,
+  onToggleAdvancedMode,
   onTogglePrivacyModes,
+  onLockProfile,
   onClose,
   onUpdateProfile,
   onPublishProfileCard,
@@ -188,7 +195,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.11';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.12';
   const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
   const [strictPrivate, setStrictPrivate] = useState(false);
   const [nodeLinkInput, setNodeLinkInput] = useState('');
@@ -236,6 +243,12 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     { label: t('min15'), secs: 900 },
     { label: t('hour1'), secs: 3600 },
   ];
+
+  useEffect(() => {
+    if (!advancedMode && (section === 'vault' || section === 'advanced')) {
+      setSection('privacy');
+    }
+  }, [advancedMode, section]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -314,6 +327,33 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   return (
     <div className="profile-page-overlay" role="dialog" aria-modal="true" aria-label={t('profileAria')}>
       <div className="profile-page-layout">
+        <div className="profile-mobile-header">
+          <span className="profile-mobile-header-title">
+            {locale === 'en' ? 'Profile & Settings' : 'Профиль и настройки'}
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                onClose();
+                onLockProfile();
+              }}
+              title={locale === 'en' ? 'Sign out' : 'Выйти из профиля'}
+              aria-label={locale === 'en' ? 'Sign out' : 'Выйти из профиля'}
+            >
+              <LogOut size={17} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onClose}
+              aria-label={t('closeProfileAria')}
+            >
+              <X size={18} />
+            </button>
+          </div>
+        </div>
         <nav className="profile-page-nav">
           <div className="nav-section-title" style={{ paddingLeft: 10, marginBottom: 8 }}>
             {t('myProfileHeading')}
@@ -343,8 +383,12 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             <Bell size={14} />,
           )}
           {navBtn('privacy', t('tabPrivacy'), <Lock size={14} />)}
-          {navBtn('security', t('tabSecurity'), <Shield size={14} />)}
-          {navBtn('vault', t('tabVault'), <HardDrive size={14} />)}
+          {navBtn(
+            'security',
+            locale === 'en' ? 'Account & Security' : 'Аккаунт и выход',
+            <Shield size={14} />,
+          )}
+          {advancedMode && navBtn('vault', t('tabVault'), <HardDrive size={14} />)}
           {navBtn(
             'updates',
             locale === 'en' ? 'Updates' : 'Обновления',
@@ -361,18 +405,21 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               />
             ) : undefined,
           )}
-          {navBtn('advanced', t('tabAdvanced'), <SlidersHorizontal size={14} />)}
+          {advancedMode && navBtn('advanced', t('tabAdvanced'), <SlidersHorizontal size={14} />)}
 
-          <div
-            style={{
-              marginTop: 'auto',
-              paddingTop: 16,
-              paddingLeft: 10,
-              display: 'flex',
-              alignItems: 'center',
-            }}
-          >
-            <span style={{ fontSize: 11, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)' }}>
+          <div className="profile-nav-footer">
+            <button
+              type="button"
+              className="profile-signout-nav-btn"
+              onClick={() => {
+                onClose();
+                onLockProfile();
+              }}
+            >
+              <LogOut size={14} />
+              <span>{locale === 'en' ? 'Sign out' : 'Выйти из профиля'}</span>
+            </button>
+            <span style={{ fontSize: 11, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)', paddingLeft: 10 }}>
               Rune v{currentAppVersion}
             </span>
           </div>
@@ -1078,23 +1125,46 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               <div className="setting-row">
                 <div style={{ paddingRight: 12 }}>
                   <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                    {locale === 'en' ? 'Chat Privacy Modes' : 'Режимы приватности'}
+                    {locale === 'en' ? 'Advanced Mode' : 'Расширенный режим'}
                   </div>
                   <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
                     {locale === 'en'
-                      ? 'When off, every friend has a single flat Common E2EE chat and the UI switches to classic Discord-style simplicity.'
-                      : 'Если выключить — у каждого друга 1 общий зашифрованный чат (Common) без списка веток и без выбора приватности сообщений, максимально похоже на Discord.'}
+                      ? 'Shows manual node management, vault replication, multi-tier privacy modes, duress wipe, and P2P update mirrors.'
+                      : 'Открывает тонкие настройки: ручное управление нодами, сейф, режимы приватности (Shadow/Secret), экстренный пароль и P2P-каналы обновлений.'}
                   </div>
                 </div>
                 <button
                   type="button"
-                  className={privacyModesEnabled ? 'btn-primary' : 'btn-ghost'}
-                  style={{ height: 28, fontSize: 12, flexShrink: 0 }}
-                  onClick={onTogglePrivacyModes}
+                  className={advancedMode ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 30, fontSize: 12, flexShrink: 0 }}
+                  onClick={onToggleAdvancedMode}
                 >
-                  {privacyModesEnabled ? t('on') : t('off')}
+                  {advancedMode ? t('on') : t('off')}
                 </button>
               </div>
+
+              {(advancedMode || privacyModesEnabled) && (
+                <div className="setting-row">
+                  <div style={{ paddingRight: 12 }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                      {locale === 'en' ? 'Chat Privacy Modes' : 'Режимы приватности'}
+                    </div>
+                    <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
+                      {locale === 'en'
+                        ? 'When off, every friend has a single flat Common E2EE chat and the UI stays simple like Discord.'
+                        : 'Если выключить — у каждого друга 1 общий зашифрованный чат без списка веток и выбора уровней приватности.'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={privacyModesEnabled ? 'btn-primary' : 'btn-ghost'}
+                    style={{ height: 30, fontSize: 12, flexShrink: 0 }}
+                    onClick={onTogglePrivacyModes}
+                  >
+                    {privacyModesEnabled ? t('on') : t('off')}
+                  </button>
+                </div>
+              )}
 
               {privacyModesEnabled && (
                 <>
@@ -1147,20 +1217,22 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 </>
               )}
 
-              <div className="setting-row">
-                <div>
-                  <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>{t('antiSpyTitle')}</div>
-                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>{t('antiSpyDesc')}</div>
+              {(advancedMode || privacyModesEnabled) && (
+                <div className="setting-row">
+                  <div>
+                    <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>{t('antiSpyTitle')}</div>
+                    <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>{t('antiSpyDesc')}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className={antiSpyDefault ? 'btn-primary' : 'btn-ghost'}
+                    style={{ height: 28, fontSize: 12 }}
+                    onClick={onToggleAntiSpyDefault}
+                  >
+                    {antiSpyDefault ? t('on') : t('off')}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className={antiSpyDefault ? 'btn-primary' : 'btn-ghost'}
-                  style={{ height: 28, fontSize: 12 }}
-                  onClick={onToggleAntiSpyDefault}
-                >
-                  {antiSpyDefault ? t('on') : t('off')}
-                </button>
-              </div>
+              )}
 
               <div className="setting-row">
                 <div>
@@ -1231,38 +1303,40 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 </button>
               </div>
 
-              <div className="setting-row">
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
-                    {t('secretPinTitle')}
+              {(advancedMode || privacyModesEnabled) && (
+                <div className="setting-row">
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                      {t('secretPinTitle')}
+                    </div>
+                    <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
+                      {t('secretPinDesc')}
+                    </div>
                   </div>
-                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
-                    {t('secretPinDesc')}
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <input
+                      type="password"
+                      className="field-input"
+                      style={{ width: 150, height: 30, fontSize: 12 }}
+                      value={secretPin}
+                      onChange={(e) => setSecretPin(e.target.value)}
+                      placeholder={t('newPasswordPlaceholder')}
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+                      disabled={!secretPin.trim()}
+                      onClick={() => {
+                        onConfigureSecretPin(secretPin.trim());
+                        setSecretPin('');
+                      }}
+                    >
+                      {t('setBtn')}
+                    </button>
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <input
-                    type="password"
-                    className="field-input"
-                    style={{ width: 150, height: 30, fontSize: 12 }}
-                    value={secretPin}
-                    onChange={(e) => setSecretPin(e.target.value)}
-                    placeholder={t('newPasswordPlaceholder')}
-                  />
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    style={{ height: 30, padding: '0 12px', fontSize: 12 }}
-                    disabled={!secretPin.trim()}
-                    onClick={() => {
-                      onConfigureSecretPin(secretPin.trim());
-                      setSecretPin('');
-                    }}
-                  >
-                    {t('setBtn')}
-                  </button>
-                </div>
-              </div>
+              )}
 
               {blockedContacts.length > 0 && (
                 <div style={{ marginTop: 14 }}>
@@ -1304,11 +1378,17 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             </div>
           )}
 
-          {/* ==================== SETTINGS: SECURITY & DURESS ==================== */}
+          {/* ==================== SETTINGS: ACCOUNT, SESSION & SECURITY ==================== */}
           {section === 'security' && (
             <div className="profile-section-view" key="security" style={{ maxWidth: 680 }}>
-              <h1 className="profile-page-heading">{t('tabSecurity')}</h1>
-              <p className="profile-page-lead">{t('localPassDesc')}</p>
+              <h1 className="profile-page-heading">
+                {locale === 'en' ? 'Account & Security' : 'Аккаунт, выход и безопасность'}
+              </h1>
+              <p className="profile-page-lead">
+                {locale === 'en'
+                  ? 'Manage your local device password, sign out of this profile, or permanently delete your account.'
+                  : 'Управление паролем устройства, выход из профиля и удаление аккаунта.'}
+              </p>
 
               <div className="security-block">
                 <div className="security-block-head">
@@ -1316,7 +1396,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <span>{t('localPassHeading')}</span>
                 </div>
                 <p className="security-block-desc">{t('localPassDesc')}</p>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 8 }}>
+                <div className="security-inline-grid">
                   <input
                     type="password"
                     className="field-input"
@@ -1350,120 +1430,158 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 </div>
               </div>
 
-              <div className="security-block" style={{ marginTop: 12 }}>
-                <div className="security-block-head">
-                  <ShieldAlert size={14} color="var(--priv-super)" />
-                  <span>{t('duressHeading')}</span>
-                </div>
-                <p className="security-block-desc">{t('duressDesc')}</p>
-
-                <div className="setting-row" style={{ padding: '6px 0 8px' }}>
-                  <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                    {t('maxWrongAttemptsLabel')}
-                  </span>
-                  <div style={{ display: 'flex', gap: 5 }}>
-                    {([null, 3, 5, 10] as const).map((cnt) => {
-                      const active = wipePolicy.max_wrong_attempts === cnt;
-                      return (
-                        <button
-                          type="button"
-                          key={String(cnt)}
-                          className={active ? 'btn-primary' : 'btn-ghost'}
-                          style={{ height: 27, padding: '0 10px', fontSize: 12 }}
-                          onClick={() => setWipePolicy((p) => ({ ...p, max_wrong_attempts: cnt }))}
-                        >
-                          {cnt === null ? t('off') : cnt}
-                        </button>
-                      );
-                    })}
+              {advancedMode && (
+                <div className="security-block" style={{ marginTop: 12 }}>
+                  <div className="security-block-head">
+                    <ShieldAlert size={14} color="var(--priv-super)" />
+                    <span>{t('duressHeading')}</span>
                   </div>
-                </div>
+                  <p className="security-block-desc">{t('duressDesc')}</p>
 
-                <div className="setting-row" style={{ padding: '8px 0' }}>
-                  <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                    {t('duressPassLabel')}
-                  </span>
-                  <input
-                    type="password"
-                    className="field-input"
-                    style={{ width: 210, height: 32, fontSize: 12.5 }}
-                    value={duressInput}
-                    onChange={(e) => setDuressInput(e.target.value)}
-                    placeholder={t('duressPassPlaceholder')}
-                  />
-                </div>
-
-                <div style={{ marginTop: 8 }}>
-                  <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 6 }}>
-                    {t('wipeTargetsHeading')}
+                  <div className="setting-row" style={{ padding: '6px 0 8px' }}>
+                    <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                      {t('maxWrongAttemptsLabel')}
+                    </span>
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      {([null, 3, 5, 10] as const).map((cnt) => {
+                        const active = wipePolicy.max_wrong_attempts === cnt;
+                        return (
+                          <button
+                            type="button"
+                            key={String(cnt)}
+                            className={active ? 'btn-primary' : 'btn-ghost'}
+                            style={{ height: 27, padding: '0 10px', fontSize: 12 }}
+                            onClick={() => setWipePolicy((p) => ({ ...p, max_wrong_attempts: cnt }))}
+                          >
+                            {cnt === null ? t('off') : cnt}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {wipeTargetLabels.map(({ key, label }) => {
-                      const enabled = wipePolicy.on_duress_password[key];
-                      return (
-                        <button
-                          type="button"
-                          key={key}
-                          className={`wipe-chip ${enabled ? 'active' : ''}`}
-                          onClick={() => toggleDuressTarget(key)}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
+
+                  <div className="setting-row" style={{ padding: '8px 0' }}>
+                    <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                      {t('duressPassLabel')}
+                    </span>
+                    <input
+                      type="password"
+                      className="field-input"
+                      style={{ width: 210, height: 32, fontSize: 12.5 }}
+                      value={duressInput}
+                      onChange={(e) => setDuressInput(e.target.value)}
+                      placeholder={t('duressPassPlaceholder')}
+                    />
                   </div>
-                </div>
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    style={{ height: 31, fontSize: 12.5 }}
-                    onClick={() => void onSaveWipePolicy(wipePolicy, duressInput.trim() || undefined)}
-                  >
-                    {t('saveWipePolicyBtn')}
-                  </button>
-                </div>
-              </div>
+                  <div style={{ marginTop: 8 }}>
+                    <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 6 }}>
+                      {t('wipeTargetsHeading')}
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {wipeTargetLabels.map(({ key, label }) => {
+                        const enabled = wipePolicy.on_duress_password[key];
+                        return (
+                          <button
+                            type="button"
+                            key={key}
+                            className={`wipe-chip ${enabled ? 'active' : ''}`}
+                            onClick={() => toggleDuressTarget(key)}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
-              <div className="security-block danger-zone" style={{ marginTop: 12 }}>
-                <div className="security-block-head" style={{ color: '#cf6b63' }}>
-                  <AlertTriangle size={14} />
-                  <span>{t('deleteAccountHeading')}</span>
-                </div>
-                <p className="security-block-desc">{t('deleteAccountDesc')}</p>
-
-                {deleteMode === 'none' ? (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
                     <button
                       type="button"
-                      className="btn-ghost"
-                      style={{ height: 32, fontSize: 12.5 }}
-                      onClick={() => setDeleteMode('local')}
+                      className="btn-primary"
+                      style={{ height: 31, fontSize: 12.5 }}
+                      onClick={() => void onSaveWipePolicy(wipePolicy, duressInput.trim() || undefined)}
                     >
-                      <Trash2 size={13} />
-                      <span>{t('deleteLocalBtn')}</span>
+                      {t('saveWipePolicyBtn')}
                     </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="nav-section-title" style={{ paddingLeft: 0, marginTop: 22, marginBottom: 10 }}>
+                {locale === 'en' ? 'SESSION & SIGN OUT' : 'СЕССИЯ И ВЫХОД ИЗ ПРОФИЛЯ'}
+              </div>
+
+              <div className="security-block session-exit-block">
+                <div className="security-block-head" style={{ color: 'var(--gold-hover)' }}>
+                  <LogOut size={15} />
+                  <span>{locale === 'en' ? 'Sign out of profile' : 'Выйти из профиля'}</span>
+                </div>
+                <p className="security-block-desc">
+                  {locale === 'en'
+                    ? 'Locks this profile and returns to the profile switcher. Your encrypted chats and keys stay safely stored on this device.'
+                    : 'Блокирует текущую сессию и возвращает на экран выбора профилей. Все зашифрованные данные сохраняются на этом устройстве.'}
+                </p>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ height: 36, padding: '0 16px', fontSize: 13, borderColor: 'var(--gold-border)', color: 'var(--gold-hover)' }}
+                  onClick={() => {
+                    onClose();
+                    onLockProfile();
+                  }}
+                >
+                  <LogOut size={14} />
+                  <span>{locale === 'en' ? 'Sign out & switch profile' : 'Выйти из профиля'}</span>
+                </button>
+              </div>
+
+              <div className="nav-section-title" style={{ paddingLeft: 0, marginTop: 22, marginBottom: 10, color: '#cf6b63' }}>
+                {locale === 'en' ? 'DANGER ZONE — ACCOUNT DELETION' : 'ОПАСНАЯ ЗОНА — УДАЛЕНИЕ АККАУНТА'}
+              </div>
+
+              <div className="security-block danger-zone">
+                <div className="security-block-head" style={{ color: '#e07c74' }}>
+                  <AlertTriangle size={15} />
+                  <span>{t('deleteAccountHeading')}</span>
+                </div>
+                <p className="security-block-desc">
+                  {locale === 'en'
+                    ? 'To remove a profile only from this device, you can also click the trash icon on the login screen. Permanent deletion destroys the account across all devices and nodes.'
+                    : 'Локально убрать профиль с этого устройства можно на экране входа (кнопка корзины рядом с профилем). Глобальное удаление навсегда стирает аккаунт на всех устройствах и нодах.'}
+                </p>
+
+                {deleteMode === 'none' ? (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
                     <button
                       type="button"
                       className="btn-danger"
-                      style={{ height: 32, fontSize: 12.5 }}
+                      style={{ height: 36, padding: '0 14px', fontSize: 13 }}
                       onClick={() => setDeleteMode('everywhere')}
                     >
-                      <Trash2 size={13} />
+                      <Trash2 size={14} />
                       <span>{t('deleteEverywhereBtn')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ height: 36, padding: '0 14px', fontSize: 13 }}
+                      onClick={() => setDeleteMode('local')}
+                    >
+                      <Trash2 size={14} />
+                      <span>{t('deleteLocalBtn')}</span>
                     </button>
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <div style={{ fontSize: 12.5, color: '#e08b84' }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ fontSize: 12.8, color: '#e08b84', lineHeight: 1.45 }}>
                       {deleteMode === 'everywhere' ? t('deleteEverywhereWarn') : t('deleteLocalWarn')}
                     </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
+                    <div className="security-inline-grid">
                       <input
                         type="password"
                         className="field-input"
-                        style={{ height: 34, fontSize: 12.5 }}
+                        style={{ height: 36, fontSize: 13 }}
                         value={deleteConfirmPass}
                         onChange={(e) => setDeleteConfirmPass(e.target.value)}
                         placeholder={t('confirmDevicePassPlaceholder')}
@@ -1471,7 +1589,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       <button
                         type="button"
                         className="btn-ghost"
-                        style={{ height: 34 }}
+                        style={{ height: 36 }}
                         onClick={() => {
                           setDeleteMode('none');
                           setDeleteConfirmPass('');
@@ -1482,7 +1600,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       <button
                         type="button"
                         className="btn-danger"
-                        style={{ height: 34 }}
+                        style={{ height: 36 }}
+                        disabled={!deleteConfirmPass.trim()}
                         onClick={() => {
                           void onDeleteAccount(deleteMode === 'everywhere', deleteConfirmPass);
                           setDeleteMode('none');
@@ -1849,11 +1968,13 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 )}
               </div>
 
-              <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
-                {locale === 'en' ? 'DELIVERY CHANNEL (GITHUB + P2P)' : 'КАНАЛ ДОСТАВКИ (GITHUB + P2P)'}
-              </div>
+              {advancedMode && (
+                <>
+                  <div className="nav-section-title" style={{ paddingLeft: 0, marginBottom: 8 }}>
+                    {locale === 'en' ? 'DELIVERY CHANNEL (GITHUB + P2P)' : 'КАНАЛ ДОСТАВКИ (GITHUB + P2P)'}
+                  </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 14 }}>
+                  <div className="updates-channel-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 14 }}>
                 {(
                   [
                     {
@@ -2018,6 +2139,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </button>
                 </div>
               </div>
+                </>
+              )}
             </div>
           )}
 

@@ -3291,3 +3291,173 @@ async fn cross_account_cryptographic_and_settings_isolation() {
     ipc.handle.abort();
     node_task.abort();
 }
+
+#[tokio::test]
+async fn ipc_seamless_seed_signin_multi_device_and_login_screen_local_delete() {
+    let node_dir = TempDir::new().unwrap();
+    let (node_ep, node_task) = spawn_node(&node_dir).await;
+    let dir = TempDir::new().unwrap();
+
+    // Device 1: Create account "Valkyrie", connect node, publish profile & auto-sync vault
+    let ipc1 = spawn_ipc_daemon(&dir, "dev1").await;
+    let mut ws1 = connect_ws(ipc1.addr, &ipc1.token, Some("http://localhost:5173")).await;
+    send_cmd(
+        &mut ws1,
+        &ClientCommand::Handshake {
+            client_name: "seed-test-1".into(),
+            ipc_version: IPC_PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws1, |ev| {
+        matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut ws1,
+        &ClientCommand::CreateAccount {
+            display_name: "Valkyrie".into(),
+            local_password: "dev1-password".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let (pid1, rune_id, mnemonic) = recv_until(&mut ws1, |ev| match ev {
+        DaemonEvent::AccountCreated {
+            profile_id,
+            rune_id,
+            mnemonic,
+        } => Some((profile_id, rune_id, mnemonic)),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut ws1,
+        &ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws1, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "add_known_node").then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut ws1,
+        &ClientCommand::UpdateProfile {
+            display_name: "Valkyrie".into(),
+            bio: "Cross-device sync check".into(),
+            publish_to_nodes: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws1, |ev| matches!(ev, DaemonEvent::ProfileUpdated { .. }).then_some(())).await;
+
+    // Default VaultSyncMode is Auto -> SyncVault pushes encrypted SocialGraph to public vault node automatically!
+    send_cmd(&mut ws1, &ClientCommand::SyncVault).await;
+    let _ = recv_until(&mut ws1, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "sync_vault").then_some(())
+    })
+    .await;
+
+    // Device 2: Sign in by seed phrase with EMPTY display_name -> restores real "Valkyrie" & links Device 2!
+    let ipc2 = spawn_ipc_daemon(&dir, "dev2").await;
+    let mut ws2 = connect_ws(ipc2.addr, &ipc2.token, Some("http://localhost:5173")).await;
+    send_cmd(
+        &mut ws2,
+        &ClientCommand::Handshake {
+            client_name: "seed-test-2".into(),
+            ipc_version: IPC_PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws2, |ev| {
+        matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut ws2,
+        &ClientCommand::RecoverFromSeed {
+            mnemonic,
+            display_name: String::new(),
+            local_password: "dev2-password".into(),
+            hidden: false,
+            vault_node: Some(node_ep.clone()),
+            vault_address: None,
+        },
+    )
+    .await;
+    let (pid2, recovered_id, recovered_name) = recv_until(&mut ws2, |ev| match ev {
+        DaemonEvent::ProfileUnlocked {
+            profile_id,
+            rune_id,
+            display_name,
+        } => Some((profile_id, rune_id, display_name)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(recovered_id, rune_id);
+    assert_eq!(recovered_name, "Valkyrie");
+
+    send_cmd(&mut ws2, &ClientCommand::GetWorkspaceSnapshot).await;
+    let snap2 = recv_until(&mut ws2, |ev| match ev {
+        DaemonEvent::WorkspaceSnapshot(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!(snap2.display_name, "Valkyrie");
+    assert_eq!(snap2.bio, "Cross-device sync check");
+    let own_card = snap2
+        .user_profiles
+        .iter()
+        .find(|c| c.rune_id == rune_id)
+        .expect("own profile card must be present");
+    assert!(
+        own_card.devices.len() >= 2,
+        "expected both Device 1 and Device 2 runes preserved, got {}",
+        own_card.devices.len()
+    );
+
+    // Lock Device 2 and delete its local profile directly from login screen (unauthenticated local wipe).
+    send_cmd(&mut ws2, &ClientCommand::LockProfile).await;
+    let _ = recv_until(&mut ws2, |ev| matches!(ev, DaemonEvent::ProfileLocked).then_some(())).await;
+
+    send_cmd(
+        &mut ws2,
+        &ClientCommand::DeleteLocalProfile { profile_id: pid2 },
+    )
+    .await;
+    let deleted_pid = recv_until(&mut ws2, |ev| match ev {
+        DaemonEvent::LocalProfileDeleted { profile_id } => Some(profile_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(deleted_pid, pid2);
+
+    send_cmd(&mut ws2, &ClientCommand::ListLocalProfiles).await;
+    let remaining2 = recv_until(&mut ws2, |ev| match ev {
+        DaemonEvent::LocalProfiles { profiles } => Some(profiles),
+        _ => None,
+    })
+    .await;
+    assert!(remaining2.is_empty());
+
+    // Device 1's profile & account MUST remain completely untouched!
+    send_cmd(&mut ws1, &ClientCommand::ListLocalProfiles).await;
+    let remaining1 = recv_until(&mut ws1, |ev| match ev {
+        DaemonEvent::LocalProfiles { profiles } => Some(profiles),
+        _ => None,
+    })
+    .await;
+    assert_eq!(remaining1.len(), 1);
+    assert_eq!(remaining1[0].profile_id, pid1);
+
+    ipc1.handle.abort();
+    ipc2.handle.abort();
+    node_task.abort();
+}

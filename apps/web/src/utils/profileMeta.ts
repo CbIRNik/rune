@@ -134,6 +134,7 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
 };
 
 export interface EncryptedClientPrefs {
+  advancedMode: boolean;
   privacyModesEnabled: boolean;
   antiSpyBlurDefault: boolean;
   notificationSettings: NotificationSettings;
@@ -144,7 +145,8 @@ export interface EncryptedClientPrefs {
 }
 
 export const DEFAULT_CLIENT_PREFS: EncryptedClientPrefs = {
-  privacyModesEnabled: true,
+  advancedMode: false,
+  privacyModesEnabled: false,
   antiSpyBlurDefault: true,
   notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
   streamConfig: DEFAULT_SCREEN_STREAM_CONFIG,
@@ -156,9 +158,11 @@ export const DEFAULT_CLIENT_PREFS: EncryptedClientPrefs = {
 export function parseEncryptedClientPrefs(
   raw: string | null | undefined,
 ): EncryptedClientPrefs {
+  const defaultShowMembers = typeof window === 'undefined' ? true : window.innerWidth > 860;
   if (!raw) {
     return {
       ...DEFAULT_CLIENT_PREFS,
+      showMembers: defaultShowMembers,
       notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, mutedScopes: [] },
       streamConfig: { ...DEFAULT_SCREEN_STREAM_CONFIG },
     };
@@ -175,8 +179,10 @@ export function parseEncryptedClientPrefs(
         ? parsed.audioPreset
         : 'High';
     return {
+      advancedMode:
+        typeof parsed.advancedMode === 'boolean' ? parsed.advancedMode : false,
       privacyModesEnabled:
-        typeof parsed.privacyModesEnabled === 'boolean' ? parsed.privacyModesEnabled : true,
+        typeof parsed.privacyModesEnabled === 'boolean' ? parsed.privacyModesEnabled : false,
       antiSpyBlurDefault:
         typeof parsed.antiSpyBlurDefault === 'boolean' ? parsed.antiSpyBlurDefault : true,
       notificationSettings: {
@@ -191,13 +197,19 @@ export function parseEncryptedClientPrefs(
         ...(stream && typeof stream === 'object' ? stream : {}),
       },
       audioPreset,
-      showMembers: typeof parsed.showMembers === 'boolean' ? parsed.showMembers : true,
+      showMembers:
+        typeof window !== 'undefined' && window.innerWidth <= 860
+          ? false
+          : typeof parsed.showMembers === 'boolean'
+            ? parsed.showMembers
+            : defaultShowMembers,
       dismissedCommunityNode:
         typeof parsed.dismissedCommunityNode === 'boolean' ? parsed.dismissedCommunityNode : false,
     };
   } catch {
     return {
       ...DEFAULT_CLIENT_PREFS,
+      showMembers: defaultShowMembers,
       notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, mutedScopes: [] },
       streamConfig: { ...DEFAULT_SCREEN_STREAM_CONFIG },
     };

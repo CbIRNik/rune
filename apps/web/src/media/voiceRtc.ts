@@ -25,6 +25,13 @@ export interface RemotePeerMedia {
   speaking: boolean;
 }
 
+export interface CallSignalingNodeHint {
+  node_id: string;
+  api_url: string | null;
+  relay_url?: string | null;
+  direct_addrs?: string[];
+}
+
 export interface IncomingCallInvite {
   senderId: string;
   senderName: string;
@@ -33,6 +40,7 @@ export interface IncomingCallInvite {
   callType?: 'dm' | 'group' | 'guild';
   guildId?: string;
   channelId?: string;
+  senderNodes?: CallSignalingNodeHint[];
   receivedAt: number;
 }
 
@@ -40,6 +48,7 @@ export interface CallResponseSignal {
   senderId: string;
   senderName: string;
   roomId: string;
+  senderNodes?: CallSignalingNodeHint[];
 }
 
 export interface VoiceRtcSnapshot {
@@ -74,8 +83,9 @@ type SignalEnvelope =
       callType?: 'dm' | 'group' | 'guild';
       guildId?: string;
       channelId?: string;
+      senderNodes?: CallSignalingNodeHint[];
     }
-  | { kind: 'call_accept'; senderName: string }
+  | { kind: 'call_accept'; senderName: string; senderNodes?: CallSignalingNodeHint[] }
   | { kind: 'call_decline'; senderName: string }
   | { kind: 'call_cancel'; senderName: string };
 
@@ -393,6 +403,7 @@ export class VoiceRtcManager {
       callType?: 'dm' | 'group' | 'guild';
       guildId?: string;
       channelId?: string;
+      senderNodes?: CallSignalingNodeHint[];
     },
   ): void {
     const env: SignalEnvelope = {
@@ -402,12 +413,18 @@ export class VoiceRtcManager {
       callType: payload.callType,
       guildId: payload.guildId,
       channelId: payload.channelId,
+      senderNodes: payload.senderNodes,
     };
     this.sendSignalFn(payload.roomId, targetPeerId, JSON.stringify(env));
   }
 
-  public sendCallAccept(targetPeerId: string, roomId: string, senderName: string): void {
-    const env: SignalEnvelope = { kind: 'call_accept', senderName };
+  public sendCallAccept(
+    targetPeerId: string,
+    roomId: string,
+    senderName: string,
+    senderNodes?: CallSignalingNodeHint[],
+  ): void {
+    const env: SignalEnvelope = { kind: 'call_accept', senderName, senderNodes };
     this.sendSignalFn(roomId, targetPeerId, JSON.stringify(env));
   }
 
@@ -463,6 +480,7 @@ export class VoiceRtcManager {
         callType: parsed.callType,
         guildId: parsed.guildId,
         channelId: parsed.channelId,
+        senderNodes: parsed.senderNodes,
         receivedAt: packet.created_at * 1000 || Date.now(),
       });
       return Promise.resolve();
@@ -473,6 +491,7 @@ export class VoiceRtcManager {
         senderId: packet.sender,
         senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
         roomId: packet.room_id,
+        senderNodes: parsed.senderNodes,
       });
       return Promise.resolve();
     }

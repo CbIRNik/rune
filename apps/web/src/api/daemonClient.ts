@@ -325,6 +325,7 @@ export interface UserProfileCardWire {
   display_name: string;
   bio: string;
   avatar_ref: unknown | null;
+  devices?: DeviceCertificateWire[];
   updated_at: number;
   signature: string;
 }
@@ -378,7 +379,16 @@ export type ClientCommand =
       local_password: string;
       hidden: boolean;
       vault_node: NodeEndpointWire | null;
+      vault_address?: string | null;
     }
+  | {
+      type: 'import_profile_backup';
+      bytes_b64: string;
+      backup_password: string;
+      local_password: string;
+      hidden: boolean;
+    }
+  | { type: 'delete_local_profile'; profile_id: string }
   | { type: 'unlock_profile'; profile_id: string | null; password: string }
   | { type: 'lock_profile' }
   | { type: 'change_local_password'; old_password: string; new_password: string }
@@ -613,6 +623,7 @@ export type DaemonEvent =
       compatible: boolean;
     }
   | { type: 'local_profiles'; profiles: LocalProfileSummaryWire[] }
+  | { type: 'local_profile_deleted'; profile_id: string }
   | { type: 'account_created'; profile_id: string; rune_id: string; mnemonic: string }
   | { type: 'profile_unlocked'; profile_id: string; rune_id: string; display_name: string }
   | { type: 'profile_locked' }

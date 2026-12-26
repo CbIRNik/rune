@@ -205,7 +205,21 @@ export function hydrateWorkspaceSnapshot(
     fingerprint: `ed25519:${snap.device_cert.device_pubkey.slice(0, 8)}…${snap.device_cert.device_pubkey.slice(-4)}`,
   };
 
-  const selfBioParsed = decodeBioWithAvatar(snap.bio || snap.social_graph.bio || '');
+  const ownCard = userProfileMap.get(snap.rune_id);
+  const linkedOtherDevices: PairedDevice[] = (ownCard?.devices ?? [])
+    .filter((d) => d.device_pubkey && d.device_pubkey !== snap.device_cert.device_pubkey)
+    .map((d) => ({
+      id: d.device_pubkey,
+      label: d.label || (locale === 'en' ? 'Linked Device' : 'Привязанное устройство'),
+      runeId: deterministicGlyphForId(d.device_pubkey),
+      activeNow: false,
+      lastSeen: formatUnixClock(d.issued_at),
+      fingerprint: `ed25519:${d.device_pubkey.slice(0, 8)}…${d.device_pubkey.slice(-4)}`,
+    }));
+
+  const selfBioParsed = decodeBioWithAvatar(
+    snap.bio || snap.social_graph.bio || ownCard?.bio || '',
+  );
   const profile: LocalProfile = {
     id: snap.profile_id,
     displayName: snap.display_name,
@@ -219,7 +233,7 @@ export function hydrateWorkspaceSnapshot(
     secretPinConfigured: snap.secret_layer_configured,
     wipePolicy: snap.wipe_policy ?? DEFAULT_WIPE_POLICY,
     privacySettings: snap.social_graph.privacy_settings ?? DEFAULT_PRIVACY_SETTINGS,
-    devices: [selfDevice],
+    devices: [selfDevice, ...linkedOtherDevices],
   };
 
   // Build connected nodes list strictly from `known_nodes` in persisted priority order

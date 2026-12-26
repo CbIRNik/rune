@@ -1331,7 +1331,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
             </div>
           )}
 
-          <div style={{ display: 'flex', gap: 1, flexShrink: 0 }}>
+          <div className="voice-bar-actions" style={{ display: 'flex', gap: 1, flexShrink: 0 }}>
             <button
               type="button"
               className={`icon-btn ${showQosPopover ? 'active' : ''}`}
