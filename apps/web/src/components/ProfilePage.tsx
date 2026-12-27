@@ -97,6 +97,7 @@ interface ProfilePageProps {
   blockedContacts: Contact[];
   advancedMode: boolean;
   privacyModesEnabled: boolean;
+  hideIpViaRelay: boolean;
   antiSpyDefault: boolean;
   vaultMode: VaultSyncMode;
   daemonStatus: DaemonConnectionStatus;
@@ -121,6 +122,7 @@ interface ProfilePageProps {
   onDisableBiometric: () => Promise<void>;
   onToggleAdvancedMode: () => void;
   onTogglePrivacyModes: () => void;
+  onToggleHideIpViaRelay: () => void;
   onLockProfile: () => void;
   onClose: () => void;
   onUpdateProfile: (patch: Partial<LocalProfile>) => void;
@@ -159,6 +161,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   blockedContacts,
   advancedMode,
   privacyModesEnabled,
+  hideIpViaRelay,
   antiSpyDefault,
   vaultMode,
   daemonStatus,
@@ -183,6 +186,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onDisableBiometric,
   onToggleAdvancedMode,
   onTogglePrivacyModes,
+  onToggleHideIpViaRelay,
   onLockProfile,
   onClose,
   onUpdateProfile,
@@ -224,6 +228,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
 
   useEffect(() => {
     contentScrollRef.current?.scrollTo({ top: 0 });
+    // Automatic background sync/check whenever user opens Updates, Plugins, or Vault — no manual buttons needed!
+    if (section === 'updates' && updateSettings.mode !== 'disabled' && updateBusy === 'idle') {
+      void onCheckForUpdates();
+    } else if (section === 'plugins') {
+      void onRefreshPlugins();
+    } else if (section === 'vault' && vaultMode !== 'off') {
+      onSyncVaultNow();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [section]);
 
   // Settings state (unified inside Profile)
@@ -231,7 +244,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.18';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.19';
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -1214,6 +1227,27 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               <div className="setting-row">
                 <div style={{ paddingRight: 12 }}>
                   <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Hide IP Address (Relay via Nodes)' : 'Защита IP (через ноды, без прямого P2P)'}
+                  </div>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
+                    {locale === 'en'
+                      ? 'On by default: blocks direct iroh QUIC IP exchange and routes all E2EE chats & signaling through RAM-only node relays so peers never see your real IP. For voice calls, configure a TURN relay in Voice & Video.'
+                      : 'Включено по умолчанию: отключает прямой обмен IP-адресами iroh QUIC и направляет все E2EE-чаты и сигналинг строго через RAM-релеи нод, чтобы собеседники не видели ваш IP. Для звонков можно дополнительно включить TURN в «Голос и видео».'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={hideIpViaRelay ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 30, fontSize: 12, flexShrink: 0 }}
+                  onClick={onToggleHideIpViaRelay}
+                >
+                  {hideIpViaRelay ? t('on') : t('off')}
+                </button>
+              </div>
+
+              <div className="setting-row">
+                <div style={{ paddingRight: 12 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
                     {locale === 'en' ? 'Chat Privacy Modes' : 'Режимы приватности'}
                   </div>
                   <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
@@ -1823,21 +1857,23 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 })}
               </div>
 
-              <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  style={{ height: 32, fontSize: 12.5, whiteSpace: 'nowrap' }}
-                  disabled={vaultMode === 'off'}
-                  onClick={onSyncVaultNow}
-                >
-                  <RefreshCw size={13} />
-                  <span>{t('syncVaultBtn')}</span>
-                </button>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 16, flexWrap: 'wrap' }}>
+                <span className="auto-sync-pill">
+                  <Check size={12} color="var(--status-online)" />
+                  <span>
+                    {vaultMode === 'off'
+                      ? locale === 'en'
+                        ? 'Vault sync disabled'
+                        : 'Синхронизация сейфа отключена'
+                      : locale === 'en'
+                        ? 'Auto-sync active in background'
+                        : 'Автосинхронизация активна в фоне'}
+                  </span>
+                </span>
                 <button
                   type="button"
                   className="btn-ghost"
-                  style={{ height: 32, fontSize: 12.5, whiteSpace: 'nowrap' }}
+                  style={{ height: 34, fontSize: 12.5, whiteSpace: 'nowrap' }}
                   onClick={onExportProfileFile}
                 >
                   <Download size={13} />
@@ -1883,24 +1919,22 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    style={{ height: 30, padding: '0 12px', fontSize: 12 }}
-                    disabled={updateBusy !== 'idle' || updateSettings.mode === 'disabled'}
-                    onClick={() => void onCheckForUpdates()}
-                  >
-                    <RefreshCw size={12.5} className={updateBusy === 'checking' ? 'spin' : undefined} />
+                  <span className="auto-sync-pill">
+                    <RefreshCw size={12} className={updateBusy === 'checking' ? 'spin' : undefined} />
                     <span>
                       {updateBusy === 'checking'
                         ? locale === 'en'
                           ? 'Checking…'
-                          : 'Проверка…'
-                        : locale === 'en'
-                          ? 'Check for Updates'
-                          : 'Проверить обновления'}
+                          : 'Автопроверка…'
+                        : updateSettings.mode === 'disabled'
+                          ? locale === 'en'
+                            ? 'Disabled'
+                            : 'Отключено'
+                          : locale === 'en'
+                            ? 'Auto-update active'
+                            : 'Автообновление активно'}
                     </span>
-                  </button>
+                  </span>
                 </div>
 
                 {updateStatus && (
@@ -2282,16 +2316,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 <h1 className="profile-page-heading" style={{ marginBottom: 0 }}>
                   {locale === 'en' ? 'Plugins' : 'Плагины'}
                 </h1>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  style={{ height: 30, padding: '0 12px', fontSize: 12 }}
-                  disabled={pluginBusyId !== null}
-                  onClick={() => void onRefreshPlugins()}
-                >
-                  <RefreshCw size={13} />
-                  <span>{locale === 'en' ? 'Refresh' : 'Обновить список'}</span>
-                </button>
+                <span className="auto-sync-pill">
+                  <RefreshCw size={11.5} className={pluginBusyId !== null ? 'spin' : undefined} />
+                  <span>{locale === 'en' ? 'Auto-sync' : 'Автообновление'}</span>
+                </span>
               </div>
               <p className="profile-page-lead">
                 {locale === 'en'

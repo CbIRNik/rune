@@ -6,9 +6,13 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -55,6 +59,9 @@ class MainActivity : AppCompatActivity() {
     private val bootExecutor = Executors.newSingleThreadExecutor()
     private val bioExecutor = Executors.newSingleThreadExecutor()
     private val pluginExecutor = Executors.newCachedThreadPool()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeAudioMode: String = "idle"
+    private val audioModeGuardRunnable = Runnable { applyAndroidHiFiAudioRouting() }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -178,6 +185,9 @@ class MainActivity : AppCompatActivity() {
         pluginExecutor.shutdownNow()
         bioExecutor.shutdownNow()
         bootExecutor.shutdownNow()
+        mainHandler.removeCallbacks(audioModeGuardRunnable)
+        activeAudioMode = "idle"
+        applyAndroidHiFiAudioRouting()
         webView?.let { wv ->
             rootContainer.removeView(wv)
             wv.destroy()
@@ -196,6 +206,78 @@ class MainActivity : AppCompatActivity() {
             !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
         ) {
             runtimePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        }
+    }
+
+    private fun hasExternalHeadset(am: AudioManager): Boolean {
+        return try {
+            val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            outs.any { dev ->
+                dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Prevents Android Chromium WebView from locking the audio HAL into `MODE_IN_COMMUNICATION`
+     * + narrowband telephony DSP / Bluetooth HFP SCO ("barrel / call-mode" audio effect).
+     * Keeps full 48kHz stereo `STREAM_MUSIC` (`MODE_NORMAL`) on speaker & Bluetooth A2DP!
+     */
+    private fun applyAndroidHiFiAudioRouting() {
+        try {
+            val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return
+            if (activeAudioMode == "idle") {
+                am.mode = AudioManager.MODE_NORMAL
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = false
+                volumeControlStream = AudioManager.USE_DEFAULT_STREAM_TYPE
+                return
+            }
+            volumeControlStream = AudioManager.STREAM_MUSIC
+            am.mode = AudioManager.MODE_NORMAL
+            @Suppress("DEPRECATION")
+            if (am.isBluetoothScoOn) {
+                am.stopBluetoothSco()
+                am.isBluetoothScoOn = false
+            }
+            val externalHeadset = hasExternalHeadset(am)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+                if (!externalHeadset) {
+                    val speaker = am.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speaker != null) {
+                        am.setCommunicationDevice(speaker)
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = !externalHeadset
+            }
+        } catch (_: Throwable) {
+            // Best-effort OEM audio routing.
+        }
+    }
+
+    private fun scheduleHiFiAudioGuards(mode: String) {
+        activeAudioMode = mode
+        mainHandler.removeCallbacks(audioModeGuardRunnable)
+        applyAndroidHiFiAudioRouting()
+        if (mode != "idle") {
+            // Re-assert MODE_NORMAL after Chromium's async getUserMedia audio-focus hook fires
+            mainHandler.postDelayed(audioModeGuardRunnable, 280)
+            mainHandler.postDelayed(audioModeGuardRunnable, 900)
+            mainHandler.postDelayed(audioModeGuardRunnable, 2000)
         }
     }
 
@@ -537,6 +619,17 @@ class MainActivity : AppCompatActivity() {
                         JSONObject().put("ok", false).put("error", e.message ?: "YouTube extraction error"),
                     )
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun setAudioMode(mode: String) {
+            val normalized = when (mode.lowercase()) {
+                "voice", "music" -> mode.lowercase()
+                else -> "idle"
+            }
+            runOnUiThread {
+                scheduleHiFiAudioGuards(normalized)
             }
         }
 

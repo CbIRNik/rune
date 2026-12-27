@@ -78,19 +78,22 @@ export interface MediaDeviceSettings {
   turnServerUrl?: string;
   turnUsername?: string;
   turnCredential?: string;
+  /** When a custom TURN server is configured, force `iceTransportPolicy: 'relay'` to hide peer IPs in calls. */
+  forceTurnRelay?: boolean;
 }
 
 export const DEFAULT_MEDIA_DEVICE_SETTINGS: MediaDeviceSettings = {
   audioInputId: 'default',
   audioOutputId: 'default',
   videoInputId: 'default',
-  noiseSuppression: 'standard',
-  echoCancellationInCalls: true,
+  noiseSuppression: 'off',
+  echoCancellationInCalls: false,
   autoGainControl: false,
   callAudioCodec: 'auto',
   callVideoCodec: 'auto',
   voiceNoteCodec: 'auto',
   voiceNoteBitrateKbps: 128,
+  forceTurnRelay: false,
 };
 
 export const DEFAULT_SCREEN_STREAM_CONFIG: ScreenStreamConfig = {

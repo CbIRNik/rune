@@ -4,17 +4,23 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Edit3,
   Hash,
   HeadphoneOff,
+  Headphones,
   Lock,
   LogOut,
+  Maximize2,
   MessageCircle,
   MessageSquare,
   MessagesSquare,
+  Mic,
   MicOff,
   MonitorUp,
   MoreHorizontal,
+  Music,
+  PhoneOff,
   Pin,
   Plus,
   Search,
@@ -26,6 +32,8 @@ import {
   UserMinus,
   UserPlus,
   Users,
+  Video,
+  VideoOff,
   Volume2,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -63,6 +71,8 @@ interface ChannelSidebarProps {
   deafened: boolean;
   cameraEnabled: boolean;
   screenSharing: boolean;
+  musicActive?: boolean;
+  invisibleStatus?: boolean;
   audioPreset: AudioQualityPreset;
   streamConfig: ScreenStreamConfig;
   peerVolumes: Record<string, number>;
@@ -71,6 +81,9 @@ interface ChannelSidebarProps {
   onSetPeerVolume: (peerId: string, volume: number) => void;
   onToggleCamera: () => void;
   onOpenScreenShareModal: () => void;
+  onOpenMusicInRoom?: () => void;
+  onToggleInvisibleStatus?: (invisible: boolean) => void;
+  onCopyOwnRuneId?: () => void;
   onTransferVoiceToThisDevice: () => void;
   onSelectChannel: (channelId: string) => void;
   onToggleVoiceChannel: (channelId: string) => void;
@@ -118,16 +131,21 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   activeVoiceLabel,
   micMuted,
   deafened,
-  cameraEnabled: _cameraEnabled,
+  cameraEnabled,
   screenSharing,
+  musicActive = false,
+  invisibleStatus = false,
   audioPreset,
   streamConfig,
   peerVolumes,
   onChangeAudioPreset,
   onChangeStreamPreset,
   onSetPeerVolume,
-  onToggleCamera: _onToggleCamera,
+  onToggleCamera,
   onOpenScreenShareModal,
+  onOpenMusicInRoom,
+  onToggleInvisibleStatus,
+  onCopyOwnRuneId,
   onTransferVoiceToThisDevice: _onTransferVoiceToThisDevice,
   onSelectChannel,
   onToggleVoiceChannel,
@@ -135,9 +153,9 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onInviteToChannel,
   onOpenChannelSettings,
   onOpenVoiceRoom,
-  onLeaveVoice: _onLeaveVoice,
-  onToggleMic: _onToggleMic,
-  onToggleDeafen: _onToggleDeafen,
+  onLeaveVoice,
+  onToggleMic,
+  onToggleDeafen,
   onSelectDm,
   onOpenFlatFriendDm,
   onRenameDmChat,
@@ -162,6 +180,8 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   const { locale, t, privacyMeta, audioPresets, streamPresets } = useI18n();
   const [query, setQuery] = useState('');
   const [showQosPopover, setShowQosPopover] = useState(false);
+  const [showMiniProfile, setShowMiniProfile] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
   const [volumePeerId, setVolumePeerId] = useState<string | null>(null);
   const [friendMenuId, setFriendMenuId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
@@ -174,18 +194,22 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   });
 
   const qosRef = useRef<HTMLDivElement | null>(null);
+  const miniProfileRef = useRef<HTMLDivElement | null>(null);
   const friendMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!showQosPopover && !friendMenuId && !volumePeerId) return;
+    if (!showQosPopover && !showMiniProfile && !friendMenuId && !volumePeerId) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (qosRef.current && !qosRef.current.contains(target)) setShowQosPopover(false);
+      if (miniProfileRef.current && !miniProfileRef.current.contains(target)) {
+        setShowMiniProfile(false);
+      }
       if (friendMenuRef.current && !friendMenuRef.current.contains(target)) setFriendMenuId(null);
     };
     window.addEventListener('mousedown', onDown);
     return () => window.removeEventListener('mousedown', onDown);
-  }, [showQosPopover, friendMenuId, volumePeerId]);
+  }, [showQosPopover, showMiniProfile, friendMenuId, volumePeerId]);
 
   const groupedChannels = useMemo(() => {
     const textChs = (guild?.channels ?? []).filter((c) => c.kind === 'text');
@@ -1161,212 +1185,372 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         </>
       )}
 
-      {joinedVoiceChannelId && (
-        <div className="voice-bar" ref={qosRef} style={{ position: 'relative' }}>
-          <button
-            type="button"
-            className="voice-qos-trigger"
-            onClick={onOpenVoiceRoom}
-            title={locale === 'en' ? 'Open voice room' : 'Открыть голосовую комнату'}
-          >
-            <div className="voice-bar-title">
-              <span className="voice-live-dot" />
-              <span
-                style={{
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
+      {/* Discord-style Stacked Bottom Voice Connection + User Profile Dock */}
+      <div className="sidebar-bottom-dock">
+        {joinedVoiceChannelId && (
+          <div className="voice-dock-card" ref={qosRef}>
+            <div className="voice-dock-card-head">
+              <button
+                type="button"
+                className="voice-dock-card-info"
+                onClick={onOpenVoiceRoom}
+                title={locale === 'en' ? 'Open voice room' : 'Открыть голосовую комнату'}
               >
-                {activeVoiceLabel ?? activeVoiceChannel?.name ?? t('voiceHallDefault')}
-              </span>
-            </div>
-            <div className="voice-bar-sub" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-              <Signal size={11} color="var(--status-online)" style={{ flexShrink: 0 }} />
-              <span
-                style={{
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {deafened
-                  ? t('voiceSoundOff')
-                  : effectiveMicMuted
-                    ? t('voiceMicOff')
-                    : t('voiceDirectSignal')}
-              </span>
-            </div>
-          </button>
-
-          {showQosPopover && (
-            <div className="voice-qos-popover" role="menu">
-              <div className="topbar-popover-head">
-                <span style={{ whiteSpace: 'nowrap' }}>{t('qosTitle')}</span>
-                <span
-                  style={{
-                    fontFamily: 'var(--font-mono)',
-                    color: 'var(--status-online)',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {t('qosDirect')}
+                <span className="voice-dock-signal-badge" aria-hidden="true">
+                  <Signal size={14} color="var(--status-online)" />
                 </span>
-              </div>
-              <div className="qos-metrics-row">
-                <span>{t('qosLoss')}</span>
-                <span>{t('qosOneDevice')}</span>
-              </div>
+                <div className="voice-dock-card-text">
+                  <div className="voice-dock-card-status">
+                    {locale === 'en' ? 'Voice Connected' : 'Голосовая связь подключена'}
+                  </div>
+                  <div className="voice-dock-card-sub">
+                    {activeVoiceLabel ?? activeVoiceChannel?.name ?? t('voiceHallDefault')}
+                    {mode === 'guild' && guild ? ` / ${guild.localAlias || guild.name}` : ''}
+                  </div>
+                </div>
+              </button>
 
-              {onOpenMediaSettings && (
+              <div className="voice-dock-card-head-actions">
                 <button
                   type="button"
-                  className="btn-ghost"
-                  style={{ width: '100%', height: 30, fontSize: 11.5, marginBottom: 8, borderRadius: 8 }}
+                  className={`voice-dock-mini-btn ${showQosPopover ? 'active' : ''}`}
+                  onClick={() => setShowQosPopover((v) => !v)}
+                  title={
+                    locale === 'en'
+                      ? 'Connection & audio quality'
+                      : 'Настройки подключения и качества'
+                  }
+                >
+                  <SlidersHorizontal size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="voice-dock-mini-btn danger"
+                  onClick={onLeaveVoice}
+                  title={locale === 'en' ? 'Disconnect' : 'Отключиться'}
+                >
+                  <PhoneOff size={14} />
+                </button>
+              </div>
+            </div>
+
+            <div className="voice-dock-card-actions-grid">
+              <button
+                type="button"
+                className={`voice-dock-action-tile ${cameraEnabled ? 'active' : ''}`}
+                onClick={onToggleCamera}
+                title={
+                  cameraEnabled
+                    ? locale === 'en'
+                      ? 'Turn off camera'
+                      : 'Выключить камеру'
+                    : locale === 'en'
+                      ? 'Turn on camera'
+                      : 'Включить камеру'
+                }
+              >
+                {cameraEnabled ? <Video size={15} /> : <VideoOff size={15} />}
+              </button>
+              <button
+                type="button"
+                className={`voice-dock-action-tile ${screenSharing ? 'active' : ''}`}
+                onClick={onOpenScreenShareModal}
+                title={locale === 'en' ? 'Screen share' : 'Демонстрация экрана'}
+              >
+                <MonitorUp size={15} />
+              </button>
+              <button
+                type="button"
+                className={`voice-dock-action-tile ${musicActive ? 'active' : ''}`}
+                onClick={() => {
+                  onOpenVoiceRoom();
+                  onOpenMusicInRoom?.();
+                }}
+                title={locale === 'en' ? 'Music & queue' : 'Музыка и очередь'}
+              >
+                <Music size={15} />
+              </button>
+              <button
+                type="button"
+                className="voice-dock-action-tile"
+                onClick={onOpenVoiceRoom}
+                title={locale === 'en' ? 'Open voice room' : 'Открыть комнату'}
+              >
+                <Maximize2 size={14.5} />
+              </button>
+            </div>
+
+            {showQosPopover && (
+              <div className="voice-qos-popover" role="menu">
+                <div className="topbar-popover-head">
+                  <span style={{ whiteSpace: 'nowrap' }}>{t('qosTitle')}</span>
+                  <span
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      color: 'var(--status-online)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {t('qosDirect')}
+                  </span>
+                </div>
+                <div className="qos-metrics-row">
+                  <span>{t('qosLoss')}</span>
+                  <span>{t('qosOneDevice')}</span>
+                </div>
+
+                {onOpenMediaSettings && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ width: '100%', height: 32, fontSize: 12, marginBottom: 8 }}
+                    onClick={() => {
+                      setShowQosPopover(false);
+                      onOpenMediaSettings();
+                    }}
+                  >
+                    <SlidersHorizontal size={12.5} color="var(--gold-hover)" />
+                    <span>
+                      {locale === 'en' ? 'Mic, Camera & Codecs' : 'Микрофон, камера и кодеки'}
+                    </span>
+                  </button>
+                )}
+
+                <div className="nav-section-title" style={{ padding: '4px 4px 6px' }}>
+                  {t('voiceQualityHeading')}
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  {audioPresets.map((preset) => {
+                    const selected = preset.id === audioPreset;
+                    return (
+                      <button
+                        type="button"
+                        key={preset.id}
+                        className={`msg-type-item ${selected ? 'selected' : ''}`}
+                        onClick={() => {
+                          onChangeAudioPreset(preset.id);
+                          setShowQosPopover(false);
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, color: 'var(--text-strong)' }}>
+                            {preset.label}{' '}
+                            <span
+                              style={{
+                                fontFamily: 'var(--font-mono)',
+                                fontSize: 11,
+                                color: 'var(--text-muted)',
+                              }}
+                            >
+                              ({preset.bitrate})
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            {preset.desc}
+                          </div>
+                        </div>
+                        {selected && <Check size={12.5} color="var(--gold-hover)" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="popup-divider" />
+                <div className="qos-stream-head">
+                  <span
+                    className="nav-section-title"
+                    style={{ padding: 0, whiteSpace: 'nowrap' }}
+                  >
+                    {t('streamQualityShort')}
+                  </span>
+                  <button
+                    type="button"
+                    className="qos-stream-cfg-link"
+                    onClick={() => {
+                      setShowQosPopover(false);
+                      onOpenScreenShareModal();
+                    }}
+                  >
+                    <SlidersHorizontal size={11} />
+                    <span>{t('streamConfigureShort')}</span>
+                  </button>
+                </div>
+                <div className="qos-stream-chips">
+                  {streamPresets.map((preset) => {
+                    const selected = streamConfig.preset === preset.id;
+                    const shortTag =
+                      preset.id === 'CrispText'
+                        ? 'IDE 1440p'
+                        : `${preset.resolution} · ${preset.fps}`;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`qos-stream-chip ${selected ? 'active' : ''}`}
+                        onClick={() => {
+                          onChangeStreamPreset(preset.id);
+                        }}
+                        title={`${preset.label} (${preset.spec}, ${preset.bitrateLabel})`}
+                      >
+                        {shortTag}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="user-footer" ref={miniProfileRef}>
+          {showMiniProfile && (
+            <div className="user-mini-profile-popover" role="dialog" aria-label={t('openProfileTitle')}>
+              <div className="mini-profile-head">
+                <div className="avatar-wrap">
+                  <AvatarMark
+                    name={currentUser.displayName}
+                    crystalSeed={currentUser.runeId}
+                    avatarUrl={currentUser.avatarUrl}
+                    size={44}
+                  />
+                  <span className={`status-dot ${invisibleStatus ? 'offline' : currentUser.status}`} />
+                </div>
+                <div className="mini-profile-ident">
+                  <div className="mini-profile-name">{currentUser.displayName}</div>
+                  <div className="mini-profile-title">
+                    {currentUser.title || (invisibleStatus ? (locale === 'en' ? 'Invisible' : 'Невидимый') : t('onlineShort'))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mini-profile-status-row">
+                <button
+                  type="button"
+                  className={`mini-status-opt ${!invisibleStatus ? 'active' : ''}`}
+                  onClick={() => onToggleInvisibleStatus?.(false)}
+                >
+                  <span className="status-dot-inline online" />
+                  <span>{locale === 'en' ? 'Online' : 'В сети'}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`mini-status-opt ${invisibleStatus ? 'active' : ''}`}
+                  onClick={() => onToggleInvisibleStatus?.(true)}
+                >
+                  <span className="status-dot-inline offline" />
+                  <span>{locale === 'en' ? 'Invisible' : 'Невидимый'}</span>
+                </button>
+              </div>
+
+              <div className="mini-profile-actions">
+                <button
+                  type="button"
+                  className="btn-ghost mini-profile-action-btn"
                   onClick={() => {
-                    setShowQosPopover(false);
-                    onOpenMediaSettings();
+                    onCopyOwnRuneId?.();
+                    setCopiedId(true);
+                    window.setTimeout(() => setCopiedId(false), 1400);
                   }}
                 >
-                  <SlidersHorizontal size={12.5} color="var(--gold-hover)" />
+                  {copiedId ? <Check size={13} color="var(--gold-hover)" /> : <Copy size={13} />}
                   <span>
-                    {locale === 'en' ? 'Mic, Camera & Codecs' : 'Микрофон, камера и кодеки'}
+                    {copiedId
+                      ? locale === 'en'
+                        ? 'Copied'
+                        : 'Скопировано'
+                      : locale === 'en'
+                        ? 'Copy Rune ID'
+                        : 'Копировать ID'}
                   </span>
                 </button>
-              )}
-
-              <div className="nav-section-title" style={{ padding: '4px 4px 6px' }}>
-                {t('voiceQualityHeading')}
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                {audioPresets.map((preset) => {
-                  const selected = preset.id === audioPreset;
-                  return (
-                    <button
-                      type="button"
-                      key={preset.id}
-                      className={`msg-type-item ${selected ? 'selected' : ''}`}
-                      onClick={() => {
-                        onChangeAudioPreset(preset.id);
-                        setShowQosPopover(false);
-                      }}
-                    >
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, color: 'var(--text-strong)' }}>
-                          {preset.label}{' '}
-                          <span
-                            style={{
-                              fontFamily: 'var(--font-mono)',
-                              fontSize: 11,
-                              color: 'var(--text-muted)',
-                            }}
-                          >
-                            ({preset.bitrate})
-                          </span>
-                        </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {preset.desc}
-                        </div>
-                      </div>
-                      {selected && <Check size={12.5} color="var(--gold-hover)" />}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="popup-divider" />
-              <div className="qos-stream-head">
-                <span
-                  className="nav-section-title"
-                  style={{ padding: 0, whiteSpace: 'nowrap' }}
-                >
-                  {t('streamQualityShort')}
-                </span>
                 <button
                   type="button"
-                  className="qos-stream-cfg-link"
+                  className="btn-primary mini-profile-action-btn"
                   onClick={() => {
-                    setShowQosPopover(false);
-                    onOpenScreenShareModal();
+                    setShowMiniProfile(false);
+                    onOpenProfile();
                   }}
                 >
-                  <SlidersHorizontal size={11} />
-                  <span>{t('streamConfigureShort')}</span>
+                  <User size={13} />
+                  <span>{locale === 'en' ? 'Full profile' : 'Открыть профиль'}</span>
                 </button>
-              </div>
-              <div className="qos-stream-chips">
-                {streamPresets.map((preset) => {
-                  const selected = streamConfig.preset === preset.id;
-                  const shortTag =
-                    preset.id === 'CrispText'
-                      ? 'IDE 1440p'
-                      : `${preset.resolution} · ${preset.fps}`;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`qos-stream-chip ${selected ? 'active' : ''}`}
-                      onClick={() => {
-                        onChangeStreamPreset(preset.id);
-                      }}
-                      title={`${preset.label} (${preset.spec}, ${preset.bitrateLabel})`}
-                    >
-                      {shortTag}
-                    </button>
-                  );
-                })}
               </div>
             </div>
           )}
 
-          <div className="voice-bar-actions" style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+          <button
+            type="button"
+            className={`user-footer-btn ${showMiniProfile ? 'active' : ''}`}
+            onClick={() => setShowMiniProfile((v) => !v)}
+            title={t('openProfileTitle')}
+          >
+            <div className="avatar-wrap">
+              <AvatarMark
+                name={currentUser.displayName}
+                crystalSeed={currentUser.runeId}
+                avatarUrl={currentUser.avatarUrl}
+                size={34}
+              />
+              <span className={`status-dot ${invisibleStatus ? 'offline' : currentUser.status}`} />
+            </div>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div className="user-footer-name">{currentUser.displayName}</div>
+              <div className="user-footer-sub">
+                {invisibleStatus
+                  ? locale === 'en'
+                    ? 'Invisible'
+                    : 'Невидимый'
+                  : currentUser.title || t('onlineShort')}
+              </div>
+            </div>
+          </button>
+
+          <div className="user-footer-controls">
             <button
               type="button"
-              className={`icon-btn ${showQosPopover ? 'active' : ''}`}
-              style={{ width: 30, height: 30 }}
-              onClick={() => setShowQosPopover((v) => !v)}
+              className={`user-dock-icon-btn ${effectiveMicMuted ? 'muted' : ''}`}
+              onClick={onToggleMic}
               title={
-                locale === 'en'
-                  ? 'Connection & audio/stream quality'
-                  : 'Настройки подключения и качества'
+                effectiveMicMuted
+                  ? locale === 'en'
+                    ? 'Unmute microphone'
+                    : 'Включить микрофон'
+                  : locale === 'en'
+                    ? 'Mute microphone'
+                    : 'Выключить микрофон'
               }
             >
-              <SlidersHorizontal size={14} />
+              {effectiveMicMuted ? <MicOff size={15.5} /> : <Mic size={15.5} />}
+            </button>
+            <button
+              type="button"
+              className={`user-dock-icon-btn ${deafened ? 'muted' : ''}`}
+              onClick={onToggleDeafen}
+              title={
+                deafened
+                  ? locale === 'en'
+                    ? 'Undeafen audio'
+                    : 'Включить звук'
+                  : locale === 'en'
+                    ? 'Deafen audio'
+                    : 'Выключить звук'
+              }
+            >
+              {deafened ? <HeadphoneOff size={15.5} /> : <Headphones size={15.5} />}
+            </button>
+            <button
+              type="button"
+              className="user-dock-icon-btn"
+              onClick={() => {
+                setShowMiniProfile(false);
+                onOpenSettings();
+              }}
+              title={t('settingsTitle')}
+            >
+              <Settings size={15.5} />
             </button>
           </div>
         </div>
-      )}
-
-      <div className="user-footer">
-        <button
-          type="button"
-          className="user-footer-btn"
-          onClick={onOpenProfile}
-          title={t('openProfileTitle')}
-        >
-          <div className="avatar-wrap">
-            <AvatarMark
-              name={currentUser.displayName}
-              crystalSeed={currentUser.runeId}
-              avatarUrl={currentUser.avatarUrl}
-              size={34}
-            />
-            <span className={`status-dot ${currentUser.status}`} />
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <div className="user-footer-name">{currentUser.displayName}</div>
-            <div className="user-footer-sub">{currentUser.title}</div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onOpenSettings}
-          title={t('settingsTitle')}
-        >
-          <Settings size={15} />
-        </button>
       </div>
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </aside>

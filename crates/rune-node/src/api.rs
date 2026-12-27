@@ -1039,7 +1039,15 @@ async fn poll_ephemeral_relay(
     let now = unix_now();
     let path = format!("/v1/relay/{recipient_hex}/poll");
     let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
-    match service.poll_ephemeral_relay(&requester, &recipient, now).await {
+    let announce_self = headers
+        .get("x-rune-presence")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| !v.eq_ignore_ascii_case("invisible"))
+        .unwrap_or(true);
+    match service
+        .poll_ephemeral_relay_with_presence(&requester, &recipient, announce_self, now)
+        .await
+    {
         Ok(packets) => Ok(Json(packets)),
         Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
     }
@@ -1060,9 +1068,15 @@ async fn clear_ephemeral_presence(
     }
 }
 
+fn default_announce_self() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct PresenceQueryBody {
     rune_ids: Vec<RuneId>,
+    #[serde(default = "default_announce_self")]
+    announce_self: bool,
 }
 
 #[derive(Serialize)]
@@ -1081,7 +1095,7 @@ async fn query_online_presence(
     let parsed: PresenceQueryBody = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid presence query JSON: {e}")))?;
     match service
-        .query_online_presence(&requester, &parsed.rune_ids, now)
+        .query_online_presence_with_announce(&requester, &parsed.rune_ids, parsed.announce_self, now)
         .await
     {
         Ok(online) => Ok(Json(PresenceQueryResponse { online })),

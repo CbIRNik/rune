@@ -41,8 +41,17 @@ export const NodesModal: React.FC<NodesModalProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   useEffect(() => {
-    void onProbeAllNodes();
-  }, [onProbeAllNodes]);
+    let active = true;
+    setSyncing(true);
+    void Promise.all([onSyncNow(), onProbeAllNodes()])
+      .catch(() => {})
+      .finally(() => {
+        if (active) setSyncing(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [onProbeAllNodes, onSyncNow]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,16 +63,6 @@ export const NodesModal: React.FC<NodesModalProps> = ({
       setLinkInput('');
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleSync = async () => {
-    setSyncing(true);
-    try {
-      await onSyncNow();
-      await onProbeAllNodes();
-    } finally {
-      setSyncing(false);
     }
   };
 
@@ -83,18 +82,19 @@ export const NodesModal: React.FC<NodesModalProps> = ({
               {locale === 'en' ? 'Connected Nodes' : 'Подключённые ноды'}
             </h2>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="btn-ghost nodes-sync-btn"
-              style={{ height: 29, padding: '0 10px', fontSize: 12 }}
-              disabled={syncing}
-              onClick={() => void handleSync()}
-              title={locale === 'en' ? 'Sync' : 'Синхронизация'}
-            >
-              <RefreshCw size={12.5} className={syncing ? 'spin' : undefined} />
-              <span className="nodes-sync-label">{locale === 'en' ? 'Sync' : 'Синхронизация'}</span>
-            </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            <span className="auto-sync-pill">
+              <RefreshCw size={11.5} className={syncing ? 'spin' : undefined} />
+              <span>
+                {syncing
+                  ? locale === 'en'
+                    ? 'Syncing…'
+                    : 'Синхронизация…'
+                  : locale === 'en'
+                    ? 'Auto-sync'
+                    : 'Автосинк'}
+              </span>
+            </span>
             <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
               <X size={16} />
             </button>

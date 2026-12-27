@@ -369,6 +369,17 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
             _ => None,
         })
         .expect("Bob must receive ExternalRef in guild chat");
+    // By default (`hide_ip_relay_only == true`), Bob refuses to dial Alice's direct iroh IP!
+    assert!(
+        bob.fetch_and_decrypt_blob(&p2p_ref_from_chat, Some(&alice_acc.rune_id))
+            .await
+            .is_err()
+    );
+    // Explicitly disabling IP-hiding relay mode enables direct iroh P2P blob fetching & direct DMs:
+    alice.set_hide_ip_relay_only(false);
+    alice.register_peer_addr(bob_acc.rune_id, bob.p2p_addr().unwrap());
+    bob.set_hide_ip_relay_only(false);
+    bob.register_peer_addr(alice_acc.rune_id, alice.p2p_addr().unwrap());
     let bob_p2p_bytes = bob
         .fetch_and_decrypt_blob(&p2p_ref_from_chat, Some(&alice_acc.rune_id))
         .await
@@ -1074,6 +1085,11 @@ async fn v11_groups_ttl_search_forward_receipts_blocking_profiles_knocks_explore
     let a_p2p = alice.p2p_addr().unwrap();
     let b_p2p = bob.p2p_addr().unwrap();
     let c_p2p = charlie.p2p_addr().unwrap();
+
+    // Explicit direct-P2P opt-in for this direct-iroh test scenario.
+    alice.set_hide_ip_relay_only(false);
+    bob.set_hide_ip_relay_only(false);
+    charlie.set_hide_ip_relay_only(false);
 
     alice.add_friend_from_rune(&b_rune, Some(b_p2p.clone())).await.unwrap();
     alice.add_friend_from_rune(&c_rune, Some(c_p2p.clone())).await.unwrap();

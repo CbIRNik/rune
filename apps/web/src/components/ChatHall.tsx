@@ -146,8 +146,9 @@ interface ChatHallProps {
   streamConfig: ScreenStreamConfig;
   mediaSettings: MediaDeviceSettings;
   watchedStreamPeerIds: string[];
-  musicState: MusicRoomState | null;
-  isMusicHost: boolean;
+  localMusicState: MusicRoomState | null;
+  remoteMusicSessions: Record<string, MusicRoomState>;
+  listenedMusicHostId: string | null;
   musicAllowEveryone: boolean;
   musicVolume: number;
   musicMuted: boolean;
@@ -156,22 +157,24 @@ interface ChatHallProps {
   musicError: string | null;
   youtubePlugin: PluginStatusWire | null;
   pluginBusy: boolean;
+  openMusicDrawerSignal?: number;
   onInstallYoutubePlugin: () => void;
-  onAddMusicUrl: (url: string) => void;
+  onAddMusicUrl: (hostPeerId: string, url: string) => void;
   onAddLocalAudioFiles: (files: File[]) => void;
-  onMusicTogglePlay: () => void;
-  onMusicSeek: (positionMs: number) => void;
-  onMusicNext: () => void;
-  onMusicPrevious: () => void;
-  onMusicStop: () => void;
-  onMusicRemoveQueueItem: (trackId: string) => void;
-  onMusicReorderQueue: (fromIndex: number, toIndex: number) => void;
-  onMusicPlayQueueItem: (trackId: string) => void;
+  onMusicTogglePlay: (hostPeerId: string) => void;
+  onMusicSeek: (hostPeerId: string, positionMs: number) => void;
+  onMusicNext: (hostPeerId: string) => void;
+  onMusicPrevious: (hostPeerId: string) => void;
+  onMusicStopLocal: () => void;
+  onListenMusicHost: (hostPeerId: string | null) => void;
+  onMusicRemoveQueueItem: (hostPeerId: string, trackId: string) => void;
+  onMusicReorderQueue: (hostPeerId: string, fromIndex: number, toIndex: number) => void;
+  onMusicPlayQueueItem: (hostPeerId: string, trackId: string) => void;
   onMusicToggleAllowEveryone: () => void;
   onSetMusicVolume: (volume: number) => void;
   onToggleMusicMute: () => void;
   onToggleSyncHostVolume: () => void;
-  getMusicEqBars: (barCount: number) => number[];
+  getMusicEqBars: (hostPeerId: string, barCount: number) => number[];
   recentCallBanner: RecentCallBannerInfo | null;
   activeVoiceChannelName: string;
   onSetVoiceViewMode: (next: 'room' | 'chat') => void;
@@ -905,8 +908,9 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   streamConfig,
   mediaSettings,
   watchedStreamPeerIds,
-  musicState,
-  isMusicHost,
+  localMusicState,
+  remoteMusicSessions,
+  listenedMusicHostId,
   musicAllowEveryone,
   musicVolume,
   musicMuted,
@@ -915,6 +919,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   musicError,
   youtubePlugin,
   pluginBusy,
+  openMusicDrawerSignal,
   onInstallYoutubePlugin,
   onAddMusicUrl,
   onAddLocalAudioFiles,
@@ -922,7 +927,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onMusicSeek,
   onMusicNext,
   onMusicPrevious,
-  onMusicStop,
+  onMusicStopLocal,
+  onListenMusicHost,
   onMusicRemoveQueueItem,
   onMusicReorderQueue,
   onMusicPlayQueueItem,
@@ -1603,8 +1609,10 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           cameraEnabled={cameraEnabled}
           peerVolumes={peerVolumes}
           watchedStreamPeerIds={watchedStreamPeerIds}
-          musicState={musicState}
-          isMusicHost={isMusicHost}
+          selfRuneId={selfRuneId ?? currentUser.runeId}
+          localMusicState={localMusicState}
+          remoteMusicSessions={remoteMusicSessions}
+          listenedMusicHostId={listenedMusicHostId}
           musicAllowEveryone={musicAllowEveryone}
           musicVolume={musicVolume}
           musicMuted={musicMuted}
@@ -1613,6 +1621,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           musicError={musicError}
           youtubePlugin={youtubePlugin}
           pluginBusy={pluginBusy}
+          openMusicDrawerSignal={openMusicDrawerSignal}
           onInstallYoutubePlugin={onInstallYoutubePlugin}
           onAddMusicUrl={onAddMusicUrl}
           onAddLocalAudioFiles={onAddLocalAudioFiles}
@@ -1620,7 +1629,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           onMusicSeek={onMusicSeek}
           onMusicNext={onMusicNext}
           onMusicPrevious={onMusicPrevious}
-          onMusicStop={onMusicStop}
+          onMusicStopLocal={onMusicStopLocal}
+          onListenMusicHost={onListenMusicHost}
           onMusicRemoveQueueItem={onMusicRemoveQueueItem}
           onMusicReorderQueue={onMusicReorderQueue}
           onMusicPlayQueueItem={onMusicPlayQueueItem}

@@ -20,6 +20,7 @@ import {
   DEFAULT_MEDIA_DEVICE_SETTINGS,
   MediaDeviceSettings,
 } from '../types/rune';
+import { getAndroidBridge } from '../utils/profileMeta';
 
 export interface MusicTrackMeta {
   id: string;
@@ -42,8 +43,12 @@ export interface MusicRoomState {
   playing: boolean;
   positionMs: number;
   updatedAtMs: number;
+  /** Currently playing track (always mirrored inside `queue[currentIndex]`). */
   current: MusicTrackMeta | null;
+  /** Non-destructive playlist: playing tracks stay in the queue until explicitly removed. */
   queue: MusicTrackMeta[];
+  /** Index of `current` inside `queue` (`-1` when queue is empty). */
+  currentIndex: number;
 }
 
 export type MusicControlCommand =
@@ -165,6 +170,7 @@ type SignalEnvelope =
     }
   | { kind: 'music_state'; state: MusicRoomState | null; seq?: number }
   | { kind: 'music_cmd'; cmd: MusicControlCommand; seq?: number }
+  | { kind: 'music_listen'; listening: boolean; seq?: number }
   | {
       kind: 'call_invite';
       callId?: string;
@@ -211,6 +217,7 @@ interface PeerSlot {
   screenAudioSender: RTCRtpSender | null;
   musicSender: RTCRtpSender | null;
   watchingMyScreen: boolean;
+  listeningMyMusic: boolean;
   remoteScreenAnnounced: boolean;
   audioEl: HTMLAudioElement;
   screenAudioEl: HTMLAudioElement;
@@ -290,52 +297,62 @@ function applySinkId(audioEl: HTMLAudioElement, sinkId: string | undefined): voi
 }
 
 /**
- * Enhances Opus fmtp in SDP for stereo high-quality music (`stereo=1;sprop-stereo=1;maxaveragebitrate=128000;usedtx=0`)
- * while leaving all other lines intact.
+ * Enhances ALL Opus fmtp lines in SDP for crisp wideband/stereo audio
+ * (`maxplaybackrate=48000;sprop-maxcapturerate=48000;stereo=1;sprop-stereo=1;maxaveragebitrate=192000;usedtx=0`)
+ * across every audio m-line (mic + music) to prevent narrowband "call-mode" compression.
  */
-function enhanceSdpForStereoMusic(sdp: string | undefined): string | undefined {
+function enhanceSdpForStereoMusic(sdp: string | undefined, stereoMusic: boolean): string | undefined {
   if (!sdp) return sdp;
   const lines = sdp.split('\r\n');
-  let opusPayload: string | null = null;
+  const opusPayloads = new Set<string>();
   for (const line of lines) {
     const m = /^a=rtpmap:(\d+)\s+opus\/48000\/2/i.exec(line);
     if (m) {
-      opusPayload = m[1];
-      break;
+      opusPayloads.add(m[1]);
     }
   }
-  if (!opusPayload) return sdp;
+  if (opusPayloads.size === 0) return sdp;
 
-  let patched = false;
+  const patchedPayloads = new Set<string>();
   const out = lines.map((line) => {
-    const prefix = `a=fmtp:${opusPayload} `;
-    if (line.startsWith(prefix)) {
-      patched = true;
-      let params = line.slice(prefix.length);
-      const setParam = (key: string, val: string) => {
-        const re = new RegExp(`(^|;\\s*)${key}=[^;\\s]+`, 'i');
-        if (re.test(params)) {
-          params = params.replace(re, `$1${key}=${val}`);
-        } else {
-          params = params ? `${params};${key}=${val}` : `${key}=${val}`;
+    for (const pt of opusPayloads) {
+      const prefix = `a=fmtp:${pt} `;
+      if (line.startsWith(prefix)) {
+        patchedPayloads.add(pt);
+        let params = line.slice(prefix.length);
+        const setParam = (key: string, val: string) => {
+          const re = new RegExp(`(^|;\\s*)${key}=[^;\\s]+`, 'i');
+          if (re.test(params)) {
+            params = params.replace(re, `$1${key}=${val}`);
+          } else {
+            params = params ? `${params};${key}=${val}` : `${key}=${val}`;
+          }
+        };
+        setParam('maxplaybackrate', '48000');
+        setParam('sprop-maxcapturerate', '48000');
+        setParam('useinbandfec', '1');
+        if (stereoMusic) {
+          setParam('stereo', '1');
+          setParam('sprop-stereo', '1');
+          setParam('maxaveragebitrate', '192000');
+          setParam('usedtx', '0');
         }
-      };
-      setParam('stereo', '1');
-      setParam('sprop-stereo', '1');
-      setParam('maxaveragebitrate', '128000');
-      setParam('usedtx', '0');
-      return `${prefix}${params}`;
+        return `${prefix}${params}`;
+      }
     }
     return line;
   });
 
-  if (!patched) {
-    const idx = out.findIndex((l) => l.startsWith(`a=rtpmap:${opusPayload} `));
+  for (const pt of opusPayloads) {
+    if (patchedPayloads.has(pt)) continue;
+    const idx = out.findIndex((l) => l.startsWith(`a=rtpmap:${pt} `));
     if (idx >= 0) {
       out.splice(
         idx + 1,
         0,
-        `a=fmtp:${opusPayload} minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000;usedtx=0`,
+        stereoMusic
+          ? `a=fmtp:${pt} minptime=10;useinbandfec=1;maxplaybackrate=48000;sprop-maxcapturerate=48000;stereo=1;sprop-stereo=1;maxaveragebitrate=192000;usedtx=0`
+          : `a=fmtp:${pt} minptime=10;useinbandfec=1;maxplaybackrate=48000;sprop-maxcapturerate=48000`,
       );
     }
   }
@@ -351,6 +368,8 @@ export class VoiceRtcManager {
   private screenStream: MediaStream | null = null;
   private musicStream: MediaStream | null = null;
   private localMusicState: MusicRoomState | null = null;
+  /** Opt-in remote music host peer ID that THIS user is currently listening to (`null` = not listening). */
+  private listenedMusicHostId: string | null = null;
   private musicVolume = 80;
   private musicMuted = false;
   private audioCtx: AudioContext | null = null;
@@ -447,8 +466,10 @@ export class VoiceRtcManager {
           : {}),
       });
     }
+    const forceRelay = Boolean(turnUrl && this.mediaSettings.forceTurnRelay);
     return {
-      iceServers,
+      iceServers: forceRelay ? iceServers.filter((s) => String(s.urls).startsWith('turn')) : iceServers,
+      iceTransportPolicy: forceRelay ? 'relay' : 'all',
       iceCandidatePoolSize: 4,
     };
   }
@@ -594,11 +615,18 @@ export class VoiceRtcManager {
     }
 
     const ms = this.mediaSettings;
-    const constraints: MediaTrackConstraints = {
+    // Avoid triggering macOS CoreAudio VPIO & Android MODE_IN_COMMUNICATION telephony DSP ("barrel" audio)
+    // when hardware echoCancellation/AGC are off.
+    const constraints: MediaTrackConstraints & Record<string, unknown> = {
       echoCancellation: ms.echoCancellationInCalls,
       noiseSuppression: ms.noiseSuppression !== 'off',
       autoGainControl: ms.autoGainControl,
       sampleRate: 48000,
+      channelCount: 1,
+      googEchoCancellation: ms.echoCancellationInCalls,
+      googAutoGainControl: ms.autoGainControl,
+      googNoiseSuppression: ms.noiseSuppression !== 'off',
+      googHighpassFilter: ms.noiseSuppression !== 'off',
       ...(ms.audioInputId && ms.audioInputId !== 'default'
         ? { deviceId: { ideal: ms.audioInputId } }
         : {}),
@@ -610,6 +638,7 @@ export class VoiceRtcManager {
         video: false,
       });
       this.micError = null;
+      getAndroidBridge()?.setAudioMode?.(this.musicStream || this.listenedMusicHostId ? 'music' : 'voice');
     } catch (firstErr) {
       try {
         this.micStream = await navigator.mediaDevices.getUserMedia({
@@ -684,7 +713,8 @@ export class VoiceRtcManager {
       if (shouldHearScreen && slot.screenAudioEl.srcObject && slot.screenAudioEl.paused) {
         void slot.screenAudioEl.play().catch(() => {});
       }
-      const shouldHearMusic = !this.deafened && !this.musicMuted;
+      const shouldHearMusic =
+        !this.deafened && !this.musicMuted && this.listenedMusicHostId === slot.peerId;
       slot.musicAudioEl.muted = !shouldHearMusic;
       if (shouldHearMusic && slot.musicAudioEl.srcObject && slot.musicAudioEl.paused) {
         void slot.musicAudioEl.play().catch(() => {});
@@ -714,6 +744,8 @@ export class VoiceRtcManager {
     this.screenStream = null;
     this.musicStream = null;
     this.localMusicState = null;
+    this.listenedMusicHostId = null;
+    getAndroidBridge()?.setAudioMode?.('idle');
     this.localAnalyser = null;
     this.localSpeaking = false;
     if (this.audioCtx) {
@@ -735,9 +767,73 @@ export class VoiceRtcManager {
     for (const slot of this.peers.values()) {
       slot.audioEl.muted = deafened;
       slot.screenAudioEl.muted = deafened || !this.watchedRemoteStreams.has(slot.peerId);
-      slot.musicAudioEl.muted = deafened || this.musicMuted;
+      slot.musicAudioEl.muted =
+        deafened || this.musicMuted || this.listenedMusicHostId !== slot.peerId;
     }
     this.unlockAudioPlayback();
+  }
+
+  /** Opt-in: choose which remote peer's music stream to listen to (`null` disconnects from remote music). */
+  public listenToMusicHost(hostPeerId: string | null): void {
+    const prev = this.listenedMusicHostId;
+    if (prev === hostPeerId) {
+      if (hostPeerId) {
+        this.unlockAudioPlayback();
+        const slot = this.peers.get(hostPeerId);
+        if (slot && slot.musicAudioEl.srcObject) {
+          slot.musicAudioEl.muted = this.deafened || this.musicMuted;
+          void slot.musicAudioEl.play().catch(() => {});
+        }
+      }
+      return;
+    }
+    this.listenedMusicHostId = hostPeerId;
+
+    // 1. Unsubscribe from previous music host (stops wasted RTP immediately)
+    if (prev && prev !== this.selfId) {
+      if (this.roomId) {
+        this.sendSignalFn(
+          this.roomId,
+          prev,
+          JSON.stringify({
+            kind: 'music_listen',
+            listening: false,
+            seq: ++this.signalSeq,
+          } satisfies SignalEnvelope),
+        );
+      }
+      const prevSlot = this.peers.get(prev);
+      if (prevSlot) {
+        this.reclassifyRemoteAudioStreams(prevSlot);
+      }
+    }
+
+    // 2. Subscribe to new music host right inside the user click gesture!
+    if (hostPeerId && hostPeerId !== this.selfId) {
+      this.unlockAudioPlayback();
+      getAndroidBridge()?.setAudioMode?.('music');
+      if (this.roomId) {
+        this.sendSignalFn(
+          this.roomId,
+          hostPeerId,
+          JSON.stringify({
+            kind: 'music_listen',
+            listening: true,
+            seq: ++this.signalSeq,
+          } satisfies SignalEnvelope),
+        );
+      }
+      const nextSlot = this.peers.get(hostPeerId);
+      if (nextSlot) {
+        this.reclassifyRemoteAudioStreams(nextSlot);
+        if (nextSlot.musicAudioEl.srcObject && !nextSlot.musicAudioEl.muted) {
+          void nextSlot.musicAudioEl.play().catch(() => {});
+        }
+      }
+    } else if (this.roomId) {
+      getAndroidBridge()?.setAudioMode?.(this.musicStream ? 'music' : 'voice');
+    }
+    this.emitSnapshot();
   }
 
   /** Sets listener's personal volume (0..100) and local mute for incoming shared music. */
@@ -747,19 +843,25 @@ export class VoiceRtcManager {
     const gain = this.musicVolume / 100;
     for (const slot of this.peers.values()) {
       slot.musicAudioEl.volume = gain;
-      slot.musicAudioEl.muted = this.deafened || this.musicMuted;
+      slot.musicAudioEl.muted =
+        this.deafened || this.musicMuted || this.listenedMusicHostId !== slot.peerId;
       if (!slot.musicAudioEl.muted && slot.musicAudioEl.srcObject && slot.musicAudioEl.paused) {
         void slot.musicAudioEl.play().catch(() => {});
       }
     }
   }
 
-  /** Attaches or clears the host's stereo music MediaStream as a dedicated `musicAudio` track. */
+  /** Attaches or clears the host's stereo music MediaStream as a dedicated `musicAudio` track (opt-in peers only). */
   public setMusicStream(stream: MediaStream | null): void {
     this.musicStream = stream;
+    if (this.roomId) {
+      getAndroidBridge()?.setAudioMode?.(stream || this.listenedMusicHostId ? 'music' : 'voice');
+    }
     for (const slot of this.peers.values()) {
-      this.syncMusicTrackForSlot(slot, true);
-      this.sendLocalTrackMeta(slot);
+      if (slot.listeningMyMusic || slot.musicSender) {
+        this.syncMusicTrackForSlot(slot, true);
+        this.sendLocalTrackMeta(slot);
+      }
     }
     this.emitSnapshot();
   }
@@ -792,9 +894,13 @@ export class VoiceRtcManager {
     );
   }
 
-  /** Returns normalized `0..1` frequency bars from an active remote host's `musicAudio` stream. */
+  /** Returns normalized `0..1` frequency bars from the currently listened remote host's `musicAudio` stream. */
   public getRemoteMusicFrequencyBars(barCount: number): number[] {
-    for (const slot of this.peers.values()) {
+    const preferred = this.listenedMusicHostId
+      ? this.peers.get(this.listenedMusicHostId)
+      : null;
+    const candidates = preferred ? [preferred] : Array.from(this.peers.values());
+    for (const slot of candidates) {
       if (slot.musicAnalyser && slot.musicAudioStream) {
         const bins = new Uint8Array(slot.musicAnalyser.frequencyBinCount);
         slot.musicAnalyser.getByteFrequencyData(bins);
@@ -1069,6 +1175,7 @@ export class VoiceRtcManager {
       parsed.kind !== 'track_meta' &&
       parsed.kind !== 'music_state' &&
       parsed.kind !== 'music_cmd' &&
+      parsed.kind !== 'music_listen' &&
       parsed.kind !== 'request_offer' &&
       !this.rememberSignalKey(dedupKey)
     ) {
@@ -1200,10 +1307,18 @@ export class VoiceRtcManager {
     }
 
     if (parsed.kind === 'music_state') {
-      if (parsed.state?.playing) {
-        this.unlockAudioPlayback();
+      if (!parsed.state && this.listenedMusicHostId === slot.peerId) {
+        this.listenedMusicHostId = null;
+        this.reclassifyRemoteAudioStreams(slot);
       }
       this.onMusicStateFn?.(slot.peerId, parsed.state);
+      return;
+    }
+
+    if (parsed.kind === 'music_listen') {
+      slot.listeningMyMusic = parsed.listening;
+      this.syncMusicTrackForSlot(slot, true);
+      this.sendLocalTrackMeta(slot);
       return;
     }
 
@@ -1311,10 +1426,9 @@ export class VoiceRtcManager {
           this.applyCodecPreferences(pc);
           const answer = await pc.createAnswer();
           const useStereo = Boolean(this.musicStream || slot.remoteMeta?.hasMusicAudio);
-          const patchedAnswer: RTCSessionDescriptionInit =
-            useStereo && answer.sdp
-              ? { type: answer.type, sdp: enhanceSdpForStereoMusic(answer.sdp) }
-              : answer;
+          const patchedAnswer: RTCSessionDescriptionInit = answer.sdp
+            ? { type: answer.type, sdp: enhanceSdpForStereoMusic(answer.sdp, useStereo) }
+            : answer;
           try {
             await pc.setLocalDescription(patchedAnswer);
           } catch {
@@ -1389,8 +1503,10 @@ export class VoiceRtcManager {
     const scrAudioTrack = sendingScreen
       ? (this.screenStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null)
       : null;
-    const musicTrack =
-      this.musicStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null;
+    const sendingMusic = slot.listeningMyMusic && Boolean(this.musicStream);
+    const musicTrack = sendingMusic
+      ? (this.musicStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null)
+      : null;
 
     const micMid = this.findTransceiverMid(slot.pc, slot.micSender);
     const cameraMid = camTrack ? this.findTransceiverMid(slot.pc, slot.cameraSender) : null;
@@ -1634,8 +1750,9 @@ export class VoiceRtcManager {
       }
     }
 
-    // 3. Bind dedicated stereo music audio track (independent music volume & mute per listener!)
-    if (musicAudioTrack && (!meta || meta.hasMusicAudio)) {
+    // 3. Bind dedicated stereo music audio track ONLY when user explicitly opted in to listen!
+    const isListeningMusic = this.listenedMusicHostId === slot.peerId;
+    if (musicAudioTrack && isListeningMusic && (!meta || meta.hasMusicAudio)) {
       const alreadyBound = slot.musicAudioStream
         ?.getAudioTracks()
         .some((t) => t.id === musicAudioTrack!.id);
@@ -1643,6 +1760,18 @@ export class VoiceRtcManager {
         const freshMusic = new MediaStream([musicAudioTrack]);
         slot.musicAudioStream = freshMusic;
         slot.musicAudioEl.srcObject = freshMusic;
+
+        const retryPlay = () => {
+          if (
+            this.listenedMusicHostId === slot.peerId &&
+            !this.deafened &&
+            !this.musicMuted
+          ) {
+            slot.musicAudioEl.muted = false;
+            void slot.musicAudioEl.play().catch(() => {});
+          }
+        };
+        musicAudioTrack.addEventListener('unmute', retryPlay);
 
         const ctx = this.ensureAudioContext();
         if (ctx) {
@@ -1785,6 +1914,7 @@ export class VoiceRtcManager {
       screenAudioSender: null,
       musicSender: null,
       watchingMyScreen: false,
+      listeningMyMusic: false,
       remoteScreenAnnounced: false,
       audioEl,
       screenAudioEl,
@@ -2071,7 +2201,7 @@ export class VoiceRtcManager {
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
-      params.encodings[0].maxBitrate = 128_000;
+      params.encodings[0].maxBitrate = 192_000;
       void sender.setParameters(params).catch(() => {});
     } catch {
       // Ignore unsupported bitrate hints.
@@ -2082,7 +2212,9 @@ export class VoiceRtcManager {
     slot.suppressNegotiationNeeded = true;
     try {
       const nextTrack =
-        this.musicStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null;
+        slot.listeningMyMusic
+          ? (this.musicStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null)
+          : null;
 
       if (slot.musicSender && nextTrack) {
         void slot.musicSender.replaceTrack(nextTrack).catch(() => {});
@@ -2152,10 +2284,9 @@ export class VoiceRtcManager {
         return;
       }
       const useStereo = Boolean(this.musicStream || slot.remoteMeta?.hasMusicAudio);
-      const patchedOffer: RTCSessionDescriptionInit =
-        useStereo && offer.sdp
-          ? { type: offer.type, sdp: enhanceSdpForStereoMusic(offer.sdp) }
-          : offer;
+      const patchedOffer: RTCSessionDescriptionInit = offer.sdp
+        ? { type: offer.type, sdp: enhanceSdpForStereoMusic(offer.sdp, useStereo) }
+        : offer;
       try {
         await slot.pc.setLocalDescription(patchedOffer);
       } catch {

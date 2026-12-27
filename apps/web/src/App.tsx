@@ -489,14 +489,33 @@ export const App: React.FC = () => {
   >(new Map());
   const [showGuildManage, setShowGuildManage] = useState(false);
 
-  // Rune Plugin System v1 & Host/Listener Audio Stream Sharing
+  // Rune Plugin System v1 & Multi-Host Opt-In Audio Stream Sharing
   const [plugins, setPlugins] = useState<PluginStatusWire[]>([]);
   const [pluginBusyId, setPluginBusyId] = useState<string | null>(null);
-  const [musicState, setMusicState] = useState<MusicRoomState | null>(null);
-  const musicStateRef = useRef<MusicRoomState | null>(null);
+  const [hideIpViaRelay, setHideIpViaRelay] = useState<boolean>(true);
+  const [invisibleStatus, setInvisibleStatus] = useState<boolean>(false);
+  const [openMusicDrawerSignal, setOpenMusicDrawerSignal] = useState<number>(0);
+
+  const [localMusicState, setLocalMusicState] = useState<MusicRoomState | null>(null);
+  const localMusicStateRef = useRef<MusicRoomState | null>(null);
   useEffect(() => {
-    musicStateRef.current = musicState;
-  }, [musicState]);
+    localMusicStateRef.current = localMusicState;
+  }, [localMusicState]);
+
+  const [remoteMusicSessions, setRemoteMusicSessions] = useState<Record<string, MusicRoomState>>(
+    {},
+  );
+  const remoteMusicSessionsRef = useRef<Record<string, MusicRoomState>>({});
+  useEffect(() => {
+    remoteMusicSessionsRef.current = remoteMusicSessions;
+  }, [remoteMusicSessions]);
+
+  const [listenedMusicHostId, setListenedMusicHostId] = useState<string | null>(null);
+  const listenedMusicHostIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    listenedMusicHostIdRef.current = listenedMusicHostId;
+  }, [listenedMusicHostId]);
+
   const [musicVolume, setMusicVolume] = useState<number>(80);
   const musicVolumeRef = useRef<number>(80);
   useEffect(() => {
@@ -509,7 +528,6 @@ export const App: React.FC = () => {
     musicSyncHostVolumeRef.current = musicSyncHostVolume;
   }, [musicSyncHostVolume]);
   const hostMusicVolBroadcastTimerRef = useRef<number | null>(null);
-  const hostTrackHistoryRef = useRef<MusicTrackMeta[]>([]);
   const [musicAllowEveryonePref, setMusicAllowEveryonePref] = useState<boolean>(false);
   const musicAllowEveryonePrefRef = useRef<boolean>(false);
   useEffect(() => {
@@ -777,6 +795,9 @@ export const App: React.FC = () => {
     setIncomingCallInvite(null);
     setOutgoingCall(null);
     setWatchedStreamPeerIds([]);
+    stopMusicSessionRef.current();
+    setHideIpViaRelay(true);
+    setInvisibleStatus(false);
     if (recentCallTimerRef.current !== null) {
       window.clearTimeout(recentCallTimerRef.current);
       recentCallTimerRef.current = null;
@@ -1070,6 +1091,8 @@ export const App: React.FC = () => {
       autoCheckedUpdatesRef.current = false;
       setAdvancedMode(loadedPrefs.advancedMode);
       setPrivacyModesEnabled(loadedPrefs.privacyModesEnabled);
+      setHideIpViaRelay(loadedPrefs.hideIpViaRelay);
+      setInvisibleStatus(loadedPrefs.invisibleStatus);
       setAntiSpyBlur(loadedPrefs.antiSpyBlurDefault);
       setNotificationSettings(loadedPrefs.notificationSettings);
       setStreamConfig(loadedPrefs.streamConfig);
@@ -1708,8 +1731,18 @@ export const App: React.FC = () => {
         });
         const curJoined = joinedVoiceChannelIdRef.current;
         const curWireRoom = curJoined ? toWireVoiceRoomId(curJoined) : null;
-        if (musicStateRef.current && musicStateRef.current.hostPeerId === sig.senderId) {
-          setMusicState(null);
+        if (remoteMusicSessionsRef.current[sig.senderId]) {
+          setRemoteMusicSessions((prev) => {
+            if (!prev[sig.senderId]) return prev;
+            const next = { ...prev };
+            delete next[sig.senderId];
+            return next;
+          });
+        }
+        if (listenedMusicHostIdRef.current === sig.senderId) {
+          listenedMusicHostIdRef.current = null;
+          setListenedMusicHostId(null);
+          voiceRtcRef.current?.listenToMusicHost(null);
         }
         const isCurrentDmCall = Boolean(
           curJoined &&
@@ -2030,6 +2063,17 @@ export const App: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [locked, mode, activeGuild, daemonStatus, joinedVoiceChannelId, outgoingCall, micMuted, deafened, applyGuildVoiceStates, toWireVoiceRoomId, queryPresenceNow]);
+
+  // Fast independent RAM-only online presence poller (every 5s) so friends appear online immediately
+  // after opening the app — never delayed by mailbox/guild sync and zero prior messages needed!
+  useEffect(() => {
+    if (locked || !daemonClient.isConnected()) return;
+    queryPresenceNow();
+    const timer = window.setInterval(() => {
+      queryPresenceNow();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [locked, daemonStatus, nodes.length, contacts.length, queryPresenceNow]);
 
   // Dedicated low-latency (450ms) sequential WebRTC signaling poller while in a call or ringing
   useEffect(() => {
@@ -3644,15 +3688,13 @@ export const App: React.FC = () => {
   }, [mediaSettings.audioOutputId]);
 
   const publishHostMusicState = useCallback((next: MusicRoomState | null) => {
-    musicStateRef.current = next;
-    setMusicState(next);
+    localMusicStateRef.current = next;
+    setLocalMusicState(next);
     voiceRtcRef.current?.broadcastMusicState(next);
   }, []);
 
-  const stopMusicSession = useCallback(() => {
-    const cur = musicStateRef.current;
-    const selfId = currentUserRef.current.runeId;
-    const wasHost = Boolean(cur && cur.hostPeerId === selfId);
+  const stopLocalMusicBroadcast = useCallback(() => {
+    const cur = localMusicStateRef.current;
     musicPlayerRef.current?.stop();
     for (const item of hostTrackUrlsRef.current.values()) {
       if (item.isObjectUrl) {
@@ -3664,43 +3706,83 @@ export const App: React.FC = () => {
       }
     }
     hostTrackUrlsRef.current.clear();
-    hostTrackHistoryRef.current = [];
     if (hostMusicVolBroadcastTimerRef.current !== null) {
       window.clearTimeout(hostMusicVolBroadcastTimerRef.current);
       hostMusicVolBroadcastTimerRef.current = null;
     }
     voiceRtcRef.current?.setMusicStream(null);
-    if (wasHost) {
+    if (cur) {
       voiceRtcRef.current?.broadcastMusicState(null);
     }
-    musicStateRef.current = null;
-    setMusicState(null);
+    localMusicStateRef.current = null;
+    setLocalMusicState(null);
     setMusicError(null);
   }, []);
+
+  const stopMusicSession = useCallback(() => {
+    stopLocalMusicBroadcast();
+    if (listenedMusicHostIdRef.current) {
+      listenedMusicHostIdRef.current = null;
+      setListenedMusicHostId(null);
+      voiceRtcRef.current?.listenToMusicHost(null);
+    }
+    remoteMusicSessionsRef.current = {};
+    setRemoteMusicSessions({});
+  }, [stopLocalMusicBroadcast]);
 
   useEffect(() => {
     stopMusicSessionRef.current = stopMusicSession;
   }, [stopMusicSession]);
 
-  const startHostTrackRef = useRef<
-    (track: MusicTrackMeta, nextQueue: MusicTrackMeta[], allowEveryone: boolean) => Promise<void>
+  const handleListenToMusicHost = useCallback(
+    (hostPeerId: string | null) => {
+      const selfId = currentUserRef.current.runeId;
+      const target = hostPeerId && hostPeerId !== selfId ? hostPeerId : null;
+      listenedMusicHostIdRef.current = target;
+      setListenedMusicHostId(target);
+      voiceRtcRef.current?.listenToMusicHost(target);
+
+      if (target) {
+        const remote = remoteMusicSessionsRef.current[target];
+        if (remote && musicSyncHostVolumeRef.current && typeof remote.hostVolume === 'number') {
+          const hv = Math.max(0, Math.min(100, Math.round(remote.hostVolume)));
+          setMusicVolume(hv);
+          musicVolumeRef.current = hv;
+        }
+        if (musicMuted) setMusicMuted(false);
+        voiceRtcRef.current?.setMusicPlaybackVolume(musicVolumeRef.current, false);
+        // Pause local music monitoring if user starts listening to another peer's music
+        if (localMusicStateRef.current?.playing) {
+          musicPlayerRef.current?.pause();
+        }
+      }
+    },
+    [musicMuted],
+  );
+
+  const playHostQueueIndexRef = useRef<
+    (index: number, queue: MusicTrackMeta[], allowEveryone: boolean) => Promise<void>
   >(async () => {});
 
   const ensureHostMusicPlayer = useCallback((): RuneMusicPlayer => {
     if (musicPlayerRef.current) return musicPlayerRef.current;
     const player = new RuneMusicPlayer({
       onTimeUpdate: (positionMs, durationSec) => {
-        const cur = musicStateRef.current;
-        if (!cur || cur.hostPeerId !== currentUserRef.current.runeId || !cur.current) return;
+        const cur = localMusicStateRef.current;
+        if (!cur || !cur.current) return;
         const roundedDur = Math.round(durationSec);
         const durChanged = roundedDur > 0 && cur.current.durationSec !== roundedDur;
         const now = Date.now();
         if (durChanged) {
+          const updatedQueue = cur.queue.map((t, i) =>
+            i === cur.currentIndex ? { ...t, durationSec: roundedDur } : t,
+          );
           const updated: MusicRoomState = {
             ...cur,
             seq: ++musicSeqRef.current,
             positionMs,
             updatedAtMs: now,
+            queue: updatedQueue,
             current: { ...cur.current, durationSec: roundedDur },
           };
           lastHostPosSyncRef.current = now;
@@ -3712,13 +3794,13 @@ export const App: React.FC = () => {
             positionMs,
             updatedAtMs: now,
           };
-          musicStateRef.current = updated;
-          setMusicState(updated);
+          localMusicStateRef.current = updated;
+          setLocalMusicState(updated);
         }
       },
       onPlayStateChange: (playing) => {
-        const cur = musicStateRef.current;
-        if (!cur || cur.hostPeerId !== currentUserRef.current.runeId || !cur.current) return;
+        const cur = localMusicStateRef.current;
+        if (!cur || !cur.current) return;
         if (cur.playing === playing) return;
         const updated: MusicRoomState = {
           ...cur,
@@ -3730,16 +3812,21 @@ export const App: React.FC = () => {
         publishHostMusicState(updated);
       },
       onEnded: () => {
-        const cur = musicStateRef.current;
-        if (!cur || cur.hostPeerId !== currentUserRef.current.runeId) return;
-        if (cur.current) {
-          hostTrackHistoryRef.current = [...hostTrackHistoryRef.current.slice(-14), cur.current];
-        }
-        if (cur.queue.length > 0) {
-          const [nextTrack, ...rest] = cur.queue;
-          void startHostTrackRef.current(nextTrack, rest, cur.allowEveryoneControl);
+        const cur = localMusicStateRef.current;
+        if (!cur || cur.queue.length === 0) return;
+        // Non-destructive queue: advance index without removing finished tracks!
+        const nextIdx = cur.currentIndex + 1;
+        if (nextIdx < cur.queue.length) {
+          void playHostQueueIndexRef.current(nextIdx, cur.queue, cur.allowEveryoneControl);
         } else {
-          stopMusicSessionRef.current();
+          // End of playlist: stay paused on last track so queue stays intact!
+          publishHostMusicState({
+            ...cur,
+            seq: ++musicSeqRef.current,
+            playing: false,
+            positionMs: cur.current ? cur.current.durationSec * 1000 : 0,
+            updatedAtMs: Date.now(),
+          });
         }
       },
       onError: (msg) => {
@@ -3760,16 +3847,26 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const startHostTrack = useCallback(
-    async (track: MusicTrackMeta, nextQueue: MusicTrackMeta[], allowEveryone: boolean) => {
+  const playHostQueueIndex = useCallback(
+    async (index: number, queue: MusicTrackMeta[], allowEveryone: boolean) => {
+      if (index < 0 || index >= queue.length) return;
+      const track = queue[index];
       const entry = hostTrackUrlsRef.current.get(track.id);
       if (!entry) {
         setMusicError(
-          locale === 'en' ? 'Audio source expired — add the track again' : 'Источник трека истёк — добавьте трек заново',
+          locale === 'en'
+            ? 'Audio source expired — add the track again'
+            : 'Источник трека истёк — добавьте трек заново',
         );
         return;
       }
       setMusicError(null);
+      // If we were listening to a remote peer's stream, unsubscribe cleanly when starting our own!
+      if (listenedMusicHostIdRef.current) {
+        listenedMusicHostIdRef.current = null;
+        setListenedMusicHostId(null);
+        voiceRtcRef.current?.listenToMusicHost(null);
+      }
       const player = ensureHostMusicPlayer();
       try {
         const outboundStream = await player.loadAndPlay(entry.playUrl, {
@@ -3786,7 +3883,8 @@ export const App: React.FC = () => {
           positionMs: 0,
           updatedAtMs: Date.now(),
           current: track,
-          queue: nextQueue,
+          queue,
+          currentIndex: index,
         };
         publishHostMusicState(nextState);
       } catch (err) {
@@ -3800,50 +3898,32 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
-    startHostTrackRef.current = startHostTrack;
-  }, [startHostTrack]);
+    playHostQueueIndexRef.current = playHostQueueIndex;
+  }, [playHostQueueIndex]);
 
   const enqueueResolvedOnHost = useCallback(
-    async (
-      track: MusicTrackMeta,
-      playUrl: string,
-      isObjectUrl: boolean,
-    ) => {
+    async (track: MusicTrackMeta, playUrl: string, isObjectUrl: boolean) => {
       hostTrackUrlsRef.current.set(track.id, { playUrl, isObjectUrl });
-      const cur = musicStateRef.current;
-      const selfId = currentUserRef.current.runeId;
-      if (!cur || !cur.current || cur.hostPeerId !== selfId) {
-        await startHostTrack(
-          track,
-          [],
-          cur?.hostPeerId === selfId ? cur.allowEveryoneControl : musicAllowEveryonePrefRef.current,
-        );
+      const cur = localMusicStateRef.current;
+      if (!cur || cur.queue.length === 0) {
+        await playHostQueueIndex(0, [track], musicAllowEveryonePrefRef.current);
       } else {
+        const nextQueue = [...cur.queue, track];
         const updated: MusicRoomState = {
           ...cur,
           seq: ++musicSeqRef.current,
           updatedAtMs: Date.now(),
-          queue: [...cur.queue, track],
+          queue: nextQueue,
         };
         publishHostMusicState(updated);
       }
     },
-    [publishHostMusicState, startHostTrack],
+    [playHostQueueIndex, publishHostMusicState],
   );
 
   const handleAddLocalAudioFiles = useCallback(
     async (files: File[]) => {
       if (files.length === 0) return;
-      const cur = musicStateRef.current;
-      const selfId = currentUserRef.current.runeId;
-      if (cur && cur.hostPeerId !== selfId) {
-        notify(
-          locale === 'en'
-            ? 'Another participant is currently hosting music'
-            : 'Сейчас музыку транслирует другой участник',
-        );
-        return;
-      }
       setMusicError(null);
       for (const file of files) {
         const blobUrl = URL.createObjectURL(file);
@@ -3859,7 +3939,7 @@ export const App: React.FC = () => {
         await enqueueResolvedOnHost(track, blobUrl, true);
       }
     },
-    [enqueueResolvedOnHost, locale, notify],
+    [enqueueResolvedOnHost],
   );
 
   const resolveAndEnqueueYoutubeOnHost = useCallback(
@@ -3890,25 +3970,20 @@ export const App: React.FC = () => {
     [enqueueResolvedOnHost],
   );
 
-  const isMusicHost = useMemo(() => {
-    if (!musicState) return true;
-    return musicState.hostPeerId === currentUser.runeId;
-  }, [currentUser.runeId, musicState]);
-
   const handleAddMusicUrl = useCallback(
-    (rawUrl: string) => {
-      const cur = musicStateRef.current;
+    (hostPeerId: string, rawUrl: string) => {
       const selfId = currentUserRef.current.runeId;
-      if (cur && cur.hostPeerId !== selfId) {
-        if (!cur.allowEveryoneControl) {
+      if (hostPeerId && hostPeerId !== selfId) {
+        const remote = remoteMusicSessionsRef.current[hostPeerId];
+        if (!remote?.allowEveryoneControl) {
           notify(
             locale === 'en'
-              ? 'Only the host can add tracks right now'
-              : 'Сейчас добавлять треки может только хост',
+              ? 'Only the host can add tracks to this stream'
+              : 'Добавлять треки в эту трансляцию может только её хост',
           );
           return;
         }
-        voiceRtcRef.current?.sendMusicCommand(cur.hostPeerId, {
+        voiceRtcRef.current?.sendMusicCommand(hostPeerId, {
           action: 'enqueue_url',
           url: rawUrl,
           requesterName: currentUserRef.current.displayName,
@@ -3923,9 +3998,13 @@ export const App: React.FC = () => {
 
   const executeHostMusicCommand = useCallback(
     (cmd: MusicControlCommand) => {
-      const cur = musicStateRef.current;
-      const selfId = currentUserRef.current.runeId;
-      if (!cur || cur.hostPeerId !== selfId) return;
+      const cur = localMusicStateRef.current;
+      if (!cur) {
+        if (cmd.action === 'enqueue_url') {
+          void resolveAndEnqueueYoutubeOnHost(cmd.url, cmd.requesterName);
+        }
+        return;
+      }
       const player = musicPlayerRef.current;
 
       if (cmd.action === 'toggle_play') {
@@ -3941,8 +4020,8 @@ export const App: React.FC = () => {
           });
         } else {
           void player.play().then(() => {
-            const latest = musicStateRef.current;
-            if (!latest || latest.hostPeerId !== selfId) return;
+            const latest = localMusicStateRef.current;
+            if (!latest) return;
             publishHostMusicState({
               ...latest,
               seq: ++musicSeqRef.current,
@@ -3966,15 +4045,9 @@ export const App: React.FC = () => {
         return;
       }
       if (cmd.action === 'next') {
-        if (cur.current) {
-          hostTrackHistoryRef.current = [...hostTrackHistoryRef.current.slice(-14), cur.current];
-        }
-        if (cur.queue.length > 0) {
-          const [nextTrack, ...rest] = cur.queue;
-          void startHostTrack(nextTrack, rest, cur.allowEveryoneControl);
-        } else {
-          stopMusicSession();
-        }
+        if (cur.queue.length === 0) return;
+        const nextIdx = (cur.currentIndex + 1) % cur.queue.length;
+        void playHostQueueIndex(nextIdx, cur.queue, cur.allowEveryoneControl);
         return;
       }
       if (cmd.action === 'previous') {
@@ -3988,10 +4061,9 @@ export const App: React.FC = () => {
           });
           return;
         }
-        const prevTrack = hostTrackHistoryRef.current.pop();
-        if (prevTrack && hostTrackUrlsRef.current.has(prevTrack.id)) {
-          const nextQueue = cur.current ? [cur.current, ...cur.queue] : cur.queue;
-          void startHostTrack(prevTrack, nextQueue, cur.allowEveryoneControl);
+        if (cur.queue.length > 1) {
+          const prevIdx = (cur.currentIndex - 1 + cur.queue.length) % cur.queue.length;
+          void playHostQueueIndex(prevIdx, cur.queue, cur.allowEveryoneControl);
         } else if (player) {
           player.seek(0);
           publishHostMusicState({
@@ -4004,10 +4076,12 @@ export const App: React.FC = () => {
         return;
       }
       if (cmd.action === 'stop') {
-        stopMusicSession();
+        stopLocalMusicBroadcast();
         return;
       }
       if (cmd.action === 'remove_queue') {
+        const rmIdx = cur.queue.findIndex((t) => t.id === cmd.trackId);
+        if (rmIdx < 0) return;
         const removed = hostTrackUrlsRef.current.get(cmd.trackId);
         if (removed?.isObjectUrl) {
           try {
@@ -4017,12 +4091,25 @@ export const App: React.FC = () => {
           }
         }
         hostTrackUrlsRef.current.delete(cmd.trackId);
-        publishHostMusicState({
-          ...cur,
-          seq: ++musicSeqRef.current,
-          updatedAtMs: Date.now(),
-          queue: cur.queue.filter((t) => t.id !== cmd.trackId),
-        });
+        const nextQueue = cur.queue.filter((t) => t.id !== cmd.trackId);
+        if (nextQueue.length === 0) {
+          stopLocalMusicBroadcast();
+          return;
+        }
+        if (rmIdx === cur.currentIndex) {
+          const nextIdx = Math.min(rmIdx, nextQueue.length - 1);
+          void playHostQueueIndex(nextIdx, nextQueue, cur.allowEveryoneControl);
+        } else {
+          const nextCurrentIndex = rmIdx < cur.currentIndex ? cur.currentIndex - 1 : cur.currentIndex;
+          publishHostMusicState({
+            ...cur,
+            seq: ++musicSeqRef.current,
+            updatedAtMs: Date.now(),
+            queue: nextQueue,
+            currentIndex: nextCurrentIndex,
+            current: nextQueue[nextCurrentIndex] ?? null,
+          });
+        }
         return;
       }
       if (cmd.action === 'reorder_queue') {
@@ -4039,54 +4126,58 @@ export const App: React.FC = () => {
         const nextQueue = [...cur.queue];
         const [moved] = nextQueue.splice(fromIndex, 1);
         nextQueue.splice(toIndex, 0, moved);
+        let nextCurrentIndex = cur.currentIndex;
+        if (cur.currentIndex === fromIndex) {
+          nextCurrentIndex = toIndex;
+        } else if (fromIndex < cur.currentIndex && toIndex >= cur.currentIndex) {
+          nextCurrentIndex = cur.currentIndex - 1;
+        } else if (fromIndex > cur.currentIndex && toIndex <= cur.currentIndex) {
+          nextCurrentIndex = cur.currentIndex + 1;
+        }
         publishHostMusicState({
           ...cur,
           seq: ++musicSeqRef.current,
           updatedAtMs: Date.now(),
           queue: nextQueue,
+          currentIndex: nextCurrentIndex,
+          current: nextQueue[nextCurrentIndex] ?? cur.current,
         });
         return;
       }
       if (cmd.action === 'play_queue_item') {
         const idx = cur.queue.findIndex((t) => t.id === cmd.trackId);
         if (idx < 0) return;
-        const chosen = cur.queue[idx];
-        if (cur.current) {
-          hostTrackHistoryRef.current = [...hostTrackHistoryRef.current.slice(-14), cur.current];
-        }
-        const remaining = [...cur.queue.slice(0, idx), ...cur.queue.slice(idx + 1)];
-        void startHostTrack(chosen, remaining, cur.allowEveryoneControl);
+        void playHostQueueIndex(idx, cur.queue, cur.allowEveryoneControl);
         return;
       }
       if (cmd.action === 'enqueue_url') {
         void resolveAndEnqueueYoutubeOnHost(cmd.url, cmd.requesterName);
       }
     },
-    [publishHostMusicState, resolveAndEnqueueYoutubeOnHost, startHostTrack, stopMusicSession],
+    [playHostQueueIndex, publishHostMusicState, resolveAndEnqueueYoutubeOnHost, stopLocalMusicBroadcast],
   );
 
   const sendOrExecMusicCmd = useCallback(
-    (cmd: MusicControlCommand) => {
-      const cur = musicStateRef.current;
+    (hostPeerId: string, cmd: MusicControlCommand) => {
       const selfId = currentUserRef.current.runeId;
-      if (!cur) return;
-      if (cur.hostPeerId === selfId) {
+      if (!hostPeerId || hostPeerId === selfId) {
         executeHostMusicCommand(cmd);
-      } else if (cur.allowEveryoneControl && cmd.action !== 'stop') {
-        voiceRtcRef.current?.sendMusicCommand(cur.hostPeerId, cmd);
+        return;
+      }
+      const remote = remoteMusicSessionsRef.current[hostPeerId];
+      if (remote && remote.allowEveryoneControl && cmd.action !== 'stop') {
+        voiceRtcRef.current?.sendMusicCommand(hostPeerId, cmd);
       }
     },
     [executeHostMusicCommand],
   );
 
   const handleToggleAllowEveryoneMusic = useCallback(() => {
-    const cur = musicStateRef.current;
-    const selfId = currentUserRef.current.runeId;
+    const cur = localMusicStateRef.current;
     if (!cur) {
       setMusicAllowEveryonePref((v) => !v);
       return;
     }
-    if (cur.hostPeerId !== selfId) return;
     const nextAllow = !cur.allowEveryoneControl;
     setMusicAllowEveryonePref(nextAllow);
     publishHostMusicState({
@@ -4104,22 +4195,20 @@ export const App: React.FC = () => {
       musicVolumeRef.current = clamped;
       if (clamped > 0 && musicMuted) setMusicMuted(false);
 
-      const cur = musicStateRef.current;
-      const selfId = currentUserRef.current.runeId;
-      if (cur && cur.hostPeerId !== selfId) {
+      if (listenedMusicHostIdRef.current) {
         // Listener manually adjusted volume -> switch off host-volume sync!
         setMusicSyncHostVolume(false);
         return;
       }
-      if (cur && cur.hostPeerId === selfId) {
+      if (localMusicStateRef.current) {
         // Host changed volume -> broadcast `hostVolume` smoothly (throttled ~120ms)
         if (hostMusicVolBroadcastTimerRef.current !== null) {
           window.clearTimeout(hostMusicVolBroadcastTimerRef.current);
         }
         hostMusicVolBroadcastTimerRef.current = window.setTimeout(() => {
           hostMusicVolBroadcastTimerRef.current = null;
-          const latest = musicStateRef.current;
-          if (!latest || latest.hostPeerId !== selfId) return;
+          const latest = localMusicStateRef.current;
+          if (!latest) return;
           publishHostMusicState({
             ...latest,
             seq: ++musicSeqRef.current,
@@ -4135,8 +4224,10 @@ export const App: React.FC = () => {
   const handleToggleSyncHostVolume = useCallback(() => {
     setMusicSyncHostVolume((prev) => {
       const next = !prev;
-      if (next && musicStateRef.current) {
-        const hv = musicStateRef.current.hostVolume ?? 80;
+      const targetId = listenedMusicHostIdRef.current;
+      const remote = targetId ? remoteMusicSessionsRef.current[targetId] : null;
+      if (next && remote) {
+        const hv = remote.hostVolume ?? 80;
         setMusicVolume(hv);
         musicVolumeRef.current = hv;
         if (hv > 0) setMusicMuted(false);
@@ -4145,50 +4236,81 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const getMusicEqBars = useCallback((barCount: number): number[] => {
-    const cur = musicStateRef.current;
-    if (!cur || !cur.playing) return new Array<number>(barCount).fill(0);
-    if (cur.hostPeerId === currentUserRef.current.runeId) {
+  const getMusicEqBars = useCallback((hostPeerId: string, barCount: number): number[] => {
+    const selfId = currentUserRef.current.runeId;
+    if (!hostPeerId || hostPeerId === selfId) {
+      const cur = localMusicStateRef.current;
+      if (!cur?.playing) return new Array<number>(barCount).fill(0);
       return musicPlayerRef.current?.getFrequencyBars(barCount) ?? new Array<number>(barCount).fill(0);
+    }
+    const remote = remoteMusicSessionsRef.current[hostPeerId];
+    if (!remote?.playing || listenedMusicHostIdRef.current !== hostPeerId) {
+      return new Array<number>(barCount).fill(0);
     }
     return voiceRtcRef.current?.getRemoteMusicFrequencyBars(barCount) ?? new Array<number>(barCount).fill(0);
   }, []);
 
   useEffect(() => {
     onMusicStateHandlerRef.current = (senderId, incoming) => {
-      const cur = musicStateRef.current;
       const selfId = currentUserRef.current.runeId;
-      if (!incoming) {
-        if (cur && cur.hostPeerId === senderId) {
-          setMusicState(null);
+      if (senderId === selfId) return;
+      if (!incoming || (!incoming.current && incoming.queue.length === 0)) {
+        setRemoteMusicSessions((prev) => {
+          if (!prev[senderId]) return prev;
+          const next = { ...prev };
+          delete next[senderId];
+          return next;
+        });
+        if (listenedMusicHostIdRef.current === senderId) {
+          listenedMusicHostIdRef.current = null;
+          setListenedMusicHostId(null);
+          voiceRtcRef.current?.listenToMusicHost(null);
         }
         return;
       }
       if (incoming.hostPeerId !== senderId) return;
-      if (cur && cur.hostPeerId === senderId && incoming.seq < cur.seq) return;
-      if (cur && cur.hostPeerId === selfId && cur.current) {
-        // Ignore remote music_state takeover while we are actively hosting locally.
-        return;
+      const prevForSender = remoteMusicSessionsRef.current[senderId];
+      if (prevForSender && incoming.seq < prevForSender.seq) return;
+
+      // Normalize older peer payloads lacking `currentIndex` so queue always includes `current`
+      let normQueue = Array.isArray(incoming.queue) ? [...incoming.queue] : [];
+      let normIndex =
+        typeof incoming.currentIndex === 'number' ? incoming.currentIndex : -1;
+      if (incoming.current && !normQueue.some((t) => t.id === incoming.current!.id)) {
+        normQueue = [incoming.current, ...normQueue];
+        normIndex = 0;
+      } else if (incoming.current && normIndex < 0) {
+        normIndex = normQueue.findIndex((t) => t.id === incoming.current!.id);
       }
+
+      const normalized: MusicRoomState = {
+        ...incoming,
+        queue: normQueue,
+        currentIndex: normIndex,
+        hostVolume: typeof incoming.hostVolume === 'number' ? incoming.hostVolume : 80,
+        updatedAtMs: Date.now(),
+      };
+
+      setRemoteMusicSessions((prev) => ({
+        ...prev,
+        [senderId]: normalized,
+      }));
+
       if (
+        listenedMusicHostIdRef.current === senderId &&
         musicSyncHostVolumeRef.current &&
-        typeof incoming.hostVolume === 'number' &&
-        Number.isFinite(incoming.hostVolume)
+        typeof normalized.hostVolume === 'number' &&
+        Number.isFinite(normalized.hostVolume)
       ) {
-        const hv = Math.max(0, Math.min(100, Math.round(incoming.hostVolume)));
+        const hv = Math.max(0, Math.min(100, Math.round(normalized.hostVolume)));
         setMusicVolume(hv);
         musicVolumeRef.current = hv;
       }
-      setMusicState({
-        ...incoming,
-        hostVolume: typeof incoming.hostVolume === 'number' ? incoming.hostVolume : 80,
-        updatedAtMs: Date.now(),
-      });
     };
     onMusicCommandHandlerRef.current = (senderId, cmd) => {
-      const cur = musicStateRef.current;
+      const cur = localMusicStateRef.current;
       const selfId = currentUserRef.current.runeId;
-      if (!cur || cur.hostPeerId !== selfId) return;
+      if (!cur) return;
       if (senderId !== selfId && !cur.allowEveryoneControl) return;
       if (cmd.action === 'stop' && senderId !== selfId) return;
       executeHostMusicCommand(cmd);
@@ -7399,6 +7521,8 @@ export const App: React.FC = () => {
         deafened={deafened}
         cameraEnabled={Boolean(localCameraStream)}
         screenSharing={screenSharing}
+        musicActive={Boolean(localMusicState?.current || listenedMusicHostId)}
+        invisibleStatus={invisibleStatus}
         audioPreset={audioPreset}
         streamConfig={streamConfig}
         peerVolumes={currentUser.privacySettings.peer_volumes}
@@ -7413,6 +7537,26 @@ export const App: React.FC = () => {
         onOpenScreenShareModal={() => {
           setStreamError(null);
           setShowScreenShareModal(true);
+        }}
+        onOpenMusicInRoom={() => setOpenMusicDrawerSignal((n) => n + 1)}
+        onToggleInvisibleStatus={(invis) => {
+          setInvisibleStatus(invis);
+          persistClientPrefs({ invisibleStatus: invis });
+          window.setTimeout(() => queryPresenceNow(), 150);
+          notify(
+            invis
+              ? locale === 'en'
+                ? 'Switched to Invisible'
+                : 'Статус: Невидимый'
+              : locale === 'en'
+                ? 'Switched to Online'
+                : 'Статус: В сети',
+          );
+        }}
+        onCopyOwnRuneId={() => {
+          const link = currentUser.contactRuneLink || `rune://user/${currentUser.runeId}`;
+          navigator.clipboard?.writeText(link).catch(() => {});
+          notify(locale === 'en' ? 'Personal Rune ID copied' : 'Личный Rune ID скопирован');
         }}
         onTransferVoiceToThisDevice={() => notify(t('toastVoiceTransferred'))}
         onSelectChannel={(chId) => {
@@ -7607,9 +7751,12 @@ export const App: React.FC = () => {
         streamConfig={streamConfig}
         mediaSettings={mediaSettings}
         watchedStreamPeerIds={watchedStreamPeerIds}
-        musicState={musicState}
-        isMusicHost={isMusicHost}
-        musicAllowEveryone={musicState ? musicState.allowEveryoneControl : musicAllowEveryonePref}
+        localMusicState={localMusicState}
+        remoteMusicSessions={remoteMusicSessions}
+        listenedMusicHostId={listenedMusicHostId}
+        musicAllowEveryone={
+          localMusicState ? localMusicState.allowEveryoneControl : musicAllowEveryonePref
+        }
         musicVolume={musicVolume}
         musicMuted={musicMuted}
         musicSyncHostVolume={musicSyncHostVolume}
@@ -7617,24 +7764,28 @@ export const App: React.FC = () => {
         musicError={musicError}
         youtubePlugin={youtubePlugin}
         pluginBusy={pluginBusyId !== null}
+        openMusicDrawerSignal={openMusicDrawerSignal}
         onInstallYoutubePlugin={() => {
           if (youtubePlugin) void handleInstallPlugin(youtubePlugin.id);
         }}
         onAddMusicUrl={handleAddMusicUrl}
         onAddLocalAudioFiles={(files) => void handleAddLocalAudioFiles(files)}
-        onMusicTogglePlay={() => sendOrExecMusicCmd({ action: 'toggle_play' })}
-        onMusicSeek={(posMs) => sendOrExecMusicCmd({ action: 'seek', positionMs: posMs })}
-        onMusicNext={() => sendOrExecMusicCmd({ action: 'next' })}
-        onMusicPrevious={() => sendOrExecMusicCmd({ action: 'previous' })}
-        onMusicStop={stopMusicSession}
-        onMusicRemoveQueueItem={(trackId) =>
-          sendOrExecMusicCmd({ action: 'remove_queue', trackId })
+        onMusicTogglePlay={(hostId) => sendOrExecMusicCmd(hostId, { action: 'toggle_play' })}
+        onMusicSeek={(hostId, posMs) =>
+          sendOrExecMusicCmd(hostId, { action: 'seek', positionMs: posMs })
         }
-        onMusicReorderQueue={(fromIndex, toIndex) =>
-          sendOrExecMusicCmd({ action: 'reorder_queue', fromIndex, toIndex })
+        onMusicNext={(hostId) => sendOrExecMusicCmd(hostId, { action: 'next' })}
+        onMusicPrevious={(hostId) => sendOrExecMusicCmd(hostId, { action: 'previous' })}
+        onMusicStopLocal={stopLocalMusicBroadcast}
+        onListenMusicHost={handleListenToMusicHost}
+        onMusicRemoveQueueItem={(hostId, trackId) =>
+          sendOrExecMusicCmd(hostId, { action: 'remove_queue', trackId })
         }
-        onMusicPlayQueueItem={(trackId) =>
-          sendOrExecMusicCmd({ action: 'play_queue_item', trackId })
+        onMusicReorderQueue={(hostId, fromIndex, toIndex) =>
+          sendOrExecMusicCmd(hostId, { action: 'reorder_queue', fromIndex, toIndex })
+        }
+        onMusicPlayQueueItem={(hostId, trackId) =>
+          sendOrExecMusicCmd(hostId, { action: 'play_queue_item', trackId })
         }
         onMusicToggleAllowEveryone={handleToggleAllowEveryoneMusic}
         onSetMusicVolume={handleSetMusicVolume}
@@ -7846,6 +7997,7 @@ export const App: React.FC = () => {
           blockedContacts={contacts.filter((c) => c.blocked)}
           advancedMode={advancedMode}
           privacyModesEnabled={privacyModesEnabled}
+          hideIpViaRelay={hideIpViaRelay}
           antiSpyDefault={antiSpyBlur}
           vaultMode={vaultMode}
           daemonStatus={daemonStatus}
@@ -7870,6 +8022,22 @@ export const App: React.FC = () => {
           onDisableBiometric={handleDisableBiometric}
           onToggleAdvancedMode={handleToggleAdvancedMode}
           onTogglePrivacyModes={handleTogglePrivacyModes}
+          onToggleHideIpViaRelay={() => {
+            setHideIpViaRelay((prev) => {
+              const next = !prev;
+              persistClientPrefs({ hideIpViaRelay: next });
+              notify(
+                next
+                  ? locale === 'en'
+                    ? 'IP Protection enabled (relay via nodes)'
+                    : 'Защита IP включена (трафик через ноды)'
+                  : locale === 'en'
+                    ? 'Direct P2P enabled (IP visible to peers)'
+                    : 'Прямой P2P включён (IP может быть виден собеседникам)',
+              );
+              return next;
+            });
+          }}
           onLockProfile={handleLockApp}
           onClose={() => {
             if (daemonClient.isConnected()) {

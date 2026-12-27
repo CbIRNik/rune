@@ -27,6 +27,7 @@ import {
   PhoneOff,
   Play,
   Plus,
+  Radio,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -39,6 +40,7 @@ import {
   VideoOff,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { PluginStatusWire } from '../api/daemonClient';
 import { useI18n } from '../i18n';
@@ -100,8 +102,10 @@ interface VoiceRoomStageProps {
   peerVolumes: Record<string, number>;
   invitableContacts: Contact[];
   watchedStreamPeerIds: string[];
-  musicState: MusicRoomState | null;
-  isMusicHost: boolean;
+  selfRuneId: string;
+  localMusicState: MusicRoomState | null;
+  remoteMusicSessions: Record<string, MusicRoomState>;
+  listenedMusicHostId: string | null;
   musicAllowEveryone: boolean;
   musicVolume: number;
   musicMuted: boolean;
@@ -110,22 +114,24 @@ interface VoiceRoomStageProps {
   musicError: string | null;
   youtubePlugin: PluginStatusWire | null;
   pluginBusy: boolean;
+  openMusicDrawerSignal?: number;
   onInstallYoutubePlugin: () => void;
-  onAddMusicUrl: (url: string) => void;
+  onAddMusicUrl: (hostPeerId: string, url: string) => void;
   onAddLocalAudioFiles: (files: File[]) => void;
-  onMusicTogglePlay: () => void;
-  onMusicSeek: (positionMs: number) => void;
-  onMusicNext: () => void;
-  onMusicPrevious: () => void;
-  onMusicStop: () => void;
-  onMusicRemoveQueueItem: (trackId: string) => void;
-  onMusicReorderQueue: (fromIndex: number, toIndex: number) => void;
-  onMusicPlayQueueItem: (trackId: string) => void;
+  onMusicTogglePlay: (hostPeerId: string) => void;
+  onMusicSeek: (hostPeerId: string, positionMs: number) => void;
+  onMusicNext: (hostPeerId: string) => void;
+  onMusicPrevious: (hostPeerId: string) => void;
+  onMusicStopLocal: () => void;
+  onListenMusicHost: (hostPeerId: string | null) => void;
+  onMusicRemoveQueueItem: (hostPeerId: string, trackId: string) => void;
+  onMusicReorderQueue: (hostPeerId: string, fromIndex: number, toIndex: number) => void;
+  onMusicPlayQueueItem: (hostPeerId: string, trackId: string) => void;
   onMusicToggleAllowEveryone: () => void;
   onSetMusicVolume: (volume: number) => void;
   onToggleMusicMute: () => void;
   onToggleSyncHostVolume: () => void;
-  getMusicEqBars: (barCount: number) => number[];
+  getMusicEqBars: (hostPeerId: string, barCount: number) => number[];
   onWatchStream: (peerId: string) => void;
   onStopWatchingStream: (peerId: string) => void;
   onShowChat: () => void;
@@ -221,7 +227,7 @@ function formatTrackTime(totalSec: number): string {
 const LiveMusicEqualizer: React.FC<{
   playing: boolean;
   barCount: number;
-  variant: 'compact' | 'panel' | 'stage';
+  variant: 'compact' | 'panel';
   getBars: (count: number) => number[];
 }> = ({ playing, barCount, variant, getBars }) => {
   const [levels, setLevels] = useState<number[]>(() => new Array<number>(barCount).fill(0.08));
@@ -243,7 +249,6 @@ const LiveMusicEqualizer: React.FC<{
         if (energy > 0.02) {
           setLevels(raw.map((v) => Math.max(0.08, Math.min(1, v))));
         } else {
-          // Gentle organic motion when stream is silent/warming up
           const t = ts * 0.0042;
           setLevels(
             Array.from({ length: barCount }, (_, i) => {
@@ -298,8 +303,10 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   peerVolumes,
   invitableContacts,
   watchedStreamPeerIds,
-  musicState,
-  isMusicHost,
+  selfRuneId,
+  localMusicState,
+  remoteMusicSessions,
+  listenedMusicHostId,
   musicAllowEveryone,
   musicVolume,
   musicMuted,
@@ -308,6 +315,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   musicError,
   youtubePlugin,
   pluginBusy,
+  openMusicDrawerSignal,
   onInstallYoutubePlugin,
   onAddMusicUrl,
   onAddLocalAudioFiles,
@@ -315,7 +323,8 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   onMusicSeek,
   onMusicNext,
   onMusicPrevious,
-  onMusicStop,
+  onMusicStopLocal,
+  onListenMusicHost,
   onMusicRemoveQueueItem,
   onMusicReorderQueue,
   onMusicPlayQueueItem,
@@ -346,7 +355,8 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const [hideLocalScreenPreview, setHideLocalScreenPreview] = useState(false);
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [showMusicPanel, setShowMusicPanel] = useState(false);
-  const [musicStageExpanded, setMusicStageExpanded] = useState(false);
+  const [showAddTrackModal, setShowAddTrackModal] = useState(false);
+  const [selectedDrawerHostId, setSelectedDrawerHostId] = useState<string>(selfRuneId);
   const [musicUrlInput, setMusicUrlInput] = useState('');
   const [musicDragOver, setMusicDragOver] = useState(false);
   const [dragQueueIdx, setDragQueueIdx] = useState<number | null>(null);
@@ -361,38 +371,104 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const musicPanelRef = useRef<HTMLDivElement | null>(null);
   const musicFileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // External trigger from Discord-style sidebar music button opens the drawer cleanly
   useEffect(() => {
-    if (!musicState?.current) {
-      setMusicStageExpanded(false);
+    if (openMusicDrawerSignal && openMusicDrawerSignal > 0) {
+      setShowMusicPanel(true);
     }
-  }, [musicState?.current]);
+  }, [openMusicDrawerSignal]);
+
+  // All active remote sessions (with at least 1 track)
+  const activeRemoteSessions = useMemo(
+    () =>
+      Object.values(remoteMusicSessions).filter(
+        (s) => Boolean(s.current) || s.queue.length > 0,
+      ),
+    [remoteMusicSessions],
+  );
+
+  // Keep selected drawer host valid when streams start/stop or when user opts in to a remote host
+  useEffect(() => {
+    if (listenedMusicHostId && remoteMusicSessions[listenedMusicHostId]) {
+      setSelectedDrawerHostId(listenedMusicHostId);
+    } else if (
+      selectedDrawerHostId !== selfRuneId &&
+      !remoteMusicSessions[selectedDrawerHostId]
+    ) {
+      setSelectedDrawerHostId(
+        localMusicState?.current
+          ? selfRuneId
+          : activeRemoteSessions[0]?.hostPeerId ?? selfRuneId,
+      );
+    }
+  }, [
+    activeRemoteSessions,
+    listenedMusicHostId,
+    localMusicState?.current,
+    remoteMusicSessions,
+    selectedDrawerHostId,
+    selfRuneId,
+  ]);
+
+  const viewedHostId = selectedDrawerHostId || selfRuneId;
+  const isViewingSelfStream = viewedHostId === selfRuneId;
+  const viewedSession: MusicRoomState | null = isViewingSelfStream
+    ? localMusicState
+    : (remoteMusicSessions[viewedHostId] ?? null);
+
+  // Active audible session for the collapsed bottom mini-player:
+  // Either the remote host we opted in to listen to, or our own local broadcast.
+  const audibleSession: MusicRoomState | null = useMemo(() => {
+    if (listenedMusicHostId && remoteMusicSessions[listenedMusicHostId]?.current) {
+      return remoteMusicSessions[listenedMusicHostId];
+    }
+    if (localMusicState?.current) return localMusicState;
+    return null;
+  }, [listenedMusicHostId, localMusicState, remoteMusicSessions]);
+
+  const anyPlaying = Boolean(
+    viewedSession?.playing || audibleSession?.playing || localMusicState?.playing,
+  );
 
   useEffect(() => {
-    if (!musicState?.current || !musicState.playing) return;
+    if (!anyPlaying) return;
     setMusicClockNow(Date.now());
     const timer = window.setInterval(() => setMusicClockNow(Date.now()), 500);
     return () => window.clearInterval(timer);
-  }, [musicState?.current, musicState?.playing]);
+  }, [anyPlaying]);
 
-  const currentTrack = musicState?.current ?? null;
-  const canControlMusic = Boolean(
-    !musicState || isMusicHost || musicState.allowEveryoneControl,
-  );
-  const livePositionSec = useMemo(() => {
-    if (!musicState?.current) return 0;
-    const baseMs = musicState.positionMs;
-    const elapsedMs = musicState.playing
-      ? Math.max(0, musicClockNow - musicState.updatedAtMs)
-      : 0;
-    const rawSec = (baseMs + elapsedMs) / 1000;
-    const dur = musicState.current.durationSec;
+  const computeLivePosSec = (sess: MusicRoomState | null): number => {
+    if (!sess?.current) return 0;
+    const elapsedMs = sess.playing ? Math.max(0, musicClockNow - sess.updatedAtMs) : 0;
+    const rawSec = (sess.positionMs + elapsedMs) / 1000;
+    const dur = sess.current.durationSec;
     return dur > 0 ? Math.min(dur, rawSec) : rawSec;
-  }, [musicClockNow, musicState]);
+  };
 
-  const progressPct = useMemo(() => {
-    if (!currentTrack || currentTrack.durationSec <= 0) return 0;
-    return Math.max(0, Math.min(100, (livePositionSec / currentTrack.durationSec) * 100));
-  }, [currentTrack, livePositionSec]);
+  const viewedTrack = viewedSession?.current ?? null;
+  const viewedPosSec = computeLivePosSec(viewedSession);
+  const viewedProgressPct =
+    viewedTrack && viewedTrack.durationSec > 0
+      ? Math.max(0, Math.min(100, (viewedPosSec / viewedTrack.durationSec) * 100))
+      : 0;
+
+  const audibleTrack = audibleSession?.current ?? null;
+  const audibleHostId = audibleSession?.hostPeerId ?? selfRuneId;
+  const audibleIsLocal = audibleHostId === selfRuneId;
+  const audibleCanControl = Boolean(
+    audibleSession && (audibleIsLocal || audibleSession.allowEveryoneControl),
+  );
+  const audiblePosSec = computeLivePosSec(audibleSession);
+  const audibleProgressPct =
+    audibleTrack && audibleTrack.durationSec > 0
+      ? Math.max(0, Math.min(100, (audiblePosSec / audibleTrack.durationSec) * 100))
+      : 0;
+
+  const canControlViewed = Boolean(
+    isViewingSelfStream || (viewedSession && viewedSession.allowEveryoneControl),
+  );
+  const isListeningViewedRemote =
+    !isViewingSelfStream && listenedMusicHostId === viewedHostId;
 
   const effectiveVolPct = musicMuted ? 0 : musicVolume;
 
@@ -400,274 +476,44 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     e?.preventDefault();
     const trimmed = musicUrlInput.trim();
     if (!trimmed || musicResolving) return;
-    onAddMusicUrl(trimmed);
+    onAddMusicUrl(viewedHostId, trimmed);
     setMusicUrlInput('');
+    setShowAddTrackModal(false);
   };
 
   const handleAudioFileList = (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const picked = Array.from(files);
     if (picked.length > 0) {
+      setSelectedDrawerHostId(selfRuneId);
       onAddLocalAudioFiles(picked);
+      setShowAddTrackModal(false);
     }
   };
 
   const handleDockMusicClick = () => {
-    if (isMusicHost && currentTrack) {
-      // Host clicking Music in the dock stops audio sharing cleanly (like Camera/Screen Share)
+    if (localMusicState?.current && !showMusicPanel && !listenedMusicHostId) {
+      // Host already sharing with drawer closed: clicking opens drawer to manage queue, or stops via explicit button?
+      // User requested: dock button toggles music sharing on/off when hosting, and opens queue panel otherwise.
       setShowMusicPanel(false);
-      setMusicStageExpanded(false);
-      onMusicStop();
+      onMusicStopLocal();
       return;
     }
-    // Starting a new session (or listener opening queue): toggle Music panel
+    if (!showMusicPanel) {
+      if (listenedMusicHostId && remoteMusicSessions[listenedMusicHostId]) {
+        setSelectedDrawerHostId(listenedMusicHostId);
+      } else if (localMusicState?.current) {
+        setSelectedDrawerHostId(selfRuneId);
+      } else if (activeRemoteSessions.length > 0) {
+        setSelectedDrawerHostId(activeRemoteSessions[0].hostPeerId);
+      } else {
+        setSelectedDrawerHostId(selfRuneId);
+      }
+    }
     setShowMusicPanel((v) => !v);
   };
 
-  const renderQueueBlock = () => (
-    <div className="ytm-queue">
-      <div className="ytm-queue-head">
-        <span>
-          {locale === 'en' ? 'Up next' : 'Далее'}
-          {musicState && musicState.queue.length > 0 ? ` · ${musicState.queue.length}` : ''}
-        </span>
-      </div>
-
-      {!musicState || musicState.queue.length === 0 ? (
-        <div className="ytm-queue-empty">
-          {locale === 'en'
-            ? 'Queue is empty — paste a YouTube link or add an audio file.'
-            : 'Очередь пуста — вставьте ссылку YouTube или выберите аудиофайл.'}
-        </div>
-      ) : (
-        <div className="ytm-queue-list">
-          {musicState.queue.map((tr, idx) => (
-            <div
-              key={tr.id}
-              className={`ytm-queue-item ${
-                dragOverQueueIdx === idx && dragQueueIdx !== idx ? 'drop-target' : ''
-              } ${dragQueueIdx === idx ? 'dragging' : ''}`}
-              draggable={canControlMusic}
-              onDragStart={() => setDragQueueIdx(idx)}
-              onDragOver={(e) => {
-                if (!canControlMusic || dragQueueIdx === null) return;
-                e.preventDefault();
-                setDragOverQueueIdx(idx);
-              }}
-              onDragLeave={() => {
-                if (dragOverQueueIdx === idx) setDragOverQueueIdx(null);
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                if (canControlMusic && dragQueueIdx !== null && dragQueueIdx !== idx) {
-                  onMusicReorderQueue(dragQueueIdx, idx);
-                }
-                setDragQueueIdx(null);
-                setDragOverQueueIdx(null);
-              }}
-              onDragEnd={() => {
-                setDragQueueIdx(null);
-                setDragOverQueueIdx(null);
-              }}
-            >
-              {canControlMusic && (
-                <span
-                  className="ytm-queue-grip"
-                  title={locale === 'en' ? 'Drag to reorder' : 'Перетащите для смены порядка'}
-                >
-                  <GripVertical size={13} />
-                </span>
-              )}
-
-              <button
-                type="button"
-                className="ytm-queue-main-btn"
-                disabled={!canControlMusic}
-                onClick={() => canControlMusic && onMusicPlayQueueItem(tr.id)}
-                title={canControlMusic ? (locale === 'en' ? 'Play now' : 'Включить сейчас') : tr.title}
-              >
-                <div className="ytm-queue-thumb">
-                  {tr.thumbnailUrl ? (
-                    <img src={tr.thumbnailUrl} alt="" />
-                  ) : (
-                    <Music size={13} color="var(--text-muted)" />
-                  )}
-                </div>
-                <div className="ytm-queue-meta">
-                  <span className="ytm-queue-title">{tr.title}</span>
-                  <span className="ytm-queue-sub">
-                    {tr.author}
-                    {tr.durationSec > 0 ? ` · ${formatTrackTime(tr.durationSec)}` : ''}
-                  </span>
-                </div>
-              </button>
-
-              {canControlMusic && (
-                <div className="ytm-queue-actions">
-                  {idx > 0 && (
-                    <button
-                      type="button"
-                      className="ytm-queue-icon-btn"
-                      onClick={() => onMusicReorderQueue(idx, idx - 1)}
-                      title={locale === 'en' ? 'Move up' : 'Выше'}
-                    >
-                      <ArrowUp size={12} />
-                    </button>
-                  )}
-                  {idx < musicState.queue.length - 1 && (
-                    <button
-                      type="button"
-                      className="ytm-queue-icon-btn"
-                      onClick={() => onMusicReorderQueue(idx, idx + 1)}
-                      title={locale === 'en' ? 'Move down' : 'Ниже'}
-                    >
-                      <ArrowDown size={12} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="ytm-queue-icon-btn danger"
-                    onClick={() => onMusicRemoveQueueItem(tr.id)}
-                    title={locale === 'en' ? 'Remove from queue' : 'Удалить из очереди'}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-
-  const renderAddTrackControls = () => {
-    if (!canControlMusic && musicState) {
-      return (
-        <div className="ytm-readonly-note">
-          <Lock size={13} color="var(--gold-hover)" style={{ flexShrink: 0, marginTop: 1 }} />
-          <span>
-            {locale === 'en'
-              ? `Hosted by ${musicState.hostDisplayName}. Only the host can edit the queue right now.`
-              : `Ведущий: ${musicState.hostDisplayName}. Сейчас управлять очередью может только хост.`}
-          </span>
-        </div>
-      );
-    }
-
-    return (
-      <div className="ytm-add-section">
-        <form className="ytm-url-row" onSubmit={handleSubmitMusicUrl}>
-          <input
-            type="url"
-            className="field-input ytm-url-input"
-            value={musicUrlInput}
-            onChange={(e) => setMusicUrlInput(e.target.value)}
-            placeholder={
-              locale === 'en'
-                ? 'YouTube link…'
-                : 'Ссылка YouTube…'
-            }
-            disabled={musicResolving}
-          />
-          <button
-            type="submit"
-            className="btn-primary ytm-url-add-btn"
-            disabled={!musicUrlInput.trim() || musicResolving}
-            title={locale === 'en' ? 'Add to queue' : 'Добавить в очередь'}
-          >
-            {musicResolving ? <Loader2 size={14} className="spin" /> : <Plus size={15} />}
-          </button>
-        </form>
-
-        {isMusicHost && youtubePlugin && !youtubePlugin.installed && (
-          <div className="ytm-plugin-card">
-            <div className="ytm-plugin-copy">
-              <div className="ytm-plugin-title">
-                {locale === 'en'
-                  ? `YouTube plugin (${youtubePlugin.engine})`
-                  : `Плагин YouTube (${youtubePlugin.engine})`}
-              </div>
-              <div className="ytm-plugin-desc">
-                {youtubePlugin.platform === 'android'
-                  ? locale === 'en'
-                    ? 'Android uses NewPipeExtractor. Listeners need zero plugins.'
-                    : 'На Android используется NewPipeExtractor. Слушателям плагин не нужен.'
-                  : locale === 'en'
-                    ? 'Desktop uses yt-dlp (no Python). Listeners need zero plugins.'
-                    : 'На Desktop используется yt-dlp. Слушателям плагин не нужен.'}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="btn-primary ytm-plugin-btn"
-              disabled={pluginBusy}
-              onClick={onInstallYoutubePlugin}
-            >
-              {pluginBusy ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
-              <span>
-                {pluginBusy
-                  ? locale === 'en'
-                    ? 'Installing…'
-                    : 'Установка…'
-                  : locale === 'en'
-                    ? 'Install'
-                    : 'Установить'}
-              </span>
-            </button>
-          </div>
-        )}
-
-        {isMusicHost && (
-          <div className="ytm-host-row">
-            <input
-              ref={musicFileInputRef}
-              type="file"
-              accept="audio/*,.mp3,.flac,.ogg,.opus,.wav,.m4a"
-              multiple
-              hidden
-              onChange={(e) => {
-                handleAudioFileList(e.target.files);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              className="btn-ghost ytm-file-btn"
-              onClick={() => musicFileInputRef.current?.click()}
-            >
-              <Upload size={13} color="var(--gold-hover)" />
-              <span>{locale === 'en' ? 'Local file' : 'Файл с устройства'}</span>
-            </button>
-
-            <button
-              type="button"
-              className={`ytm-perm-btn ${musicAllowEveryone ? 'active' : ''}`}
-              onClick={onMusicToggleAllowEveryone}
-              title={
-                locale === 'en'
-                  ? 'Who can control playback & queue'
-                  : 'Кто может управлять очередью'
-              }
-            >
-              {musicAllowEveryone ? <Unlock size={12.5} /> : <Lock size={12.5} />}
-              <span>
-                {musicAllowEveryone
-                  ? locale === 'en'
-                    ? 'Everyone'
-                    : 'Все'
-                  : locale === 'en'
-                    ? 'Host only'
-                    : 'Только я'}
-              </span>
-            </button>
-          </div>
-        )}
-      </div>
-    );
-  };
-
-  const renderVolumeControls = (compact = false) => (
+  const renderVolumeControls = (compact = false, forRemoteListener = false) => (
     <div className={`ytm-vol-wrap ${compact ? 'compact' : ''}`}>
       <button
         type="button"
@@ -696,7 +542,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
         onChange={(e) => onSetMusicVolume(Number(e.target.value))}
         aria-label={locale === 'en' ? 'Music volume' : 'Громкость музыки'}
       />
-      {!isMusicHost && musicState && (
+      {forRemoteListener && (
         <button
           type="button"
           className={`ytm-sync-btn ${musicSyncHostVolume ? 'active' : ''}`}
@@ -717,6 +563,192 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
       )}
     </div>
   );
+
+  const renderQueueBlock = () => {
+    const queueList = viewedSession?.queue ?? [];
+    const activeIdx = viewedSession?.currentIndex ?? -1;
+
+    return (
+      <div className="ytm-queue">
+        <div className="ytm-queue-head">
+          <span>
+            {locale === 'en' ? 'Queue' : 'Очередь'}
+            {queueList.length > 0 ? ` · ${queueList.length}` : ''}
+          </span>
+          {canControlViewed && (
+            <button
+              type="button"
+              className="ytm-add-trigger-btn"
+              onClick={() => setShowAddTrackModal(true)}
+            >
+              <Plus size={13.5} />
+              <span>{locale === 'en' ? 'Add to queue' : 'Добавить в очередь'}</span>
+            </button>
+          )}
+        </div>
+
+        {queueList.length === 0 ? (
+          <div className="ytm-queue-empty">
+            <div className="ytm-queue-empty-icon">
+              <Music size={22} color="var(--gold-hover)" strokeWidth={1.6} />
+            </div>
+            <div className="ytm-queue-empty-title">
+              {locale === 'en' ? 'Queue is empty' : 'Очередь пока пуста'}
+            </div>
+            <div className="ytm-queue-empty-sub">
+              {isViewingSelfStream
+                ? locale === 'en'
+                  ? 'Add a YouTube link or local audio file to start broadcasting.'
+                  : 'Добавьте ссылку YouTube или файл с устройства, чтобы запустить трансляцию.'
+                : locale === 'en'
+                  ? 'No tracks queued in this stream yet.'
+                  : 'В этой трансляции пока нет треков.'}
+            </div>
+            {canControlViewed && (
+              <button
+                type="button"
+                className="btn-primary ytm-queue-empty-cta"
+                onClick={() => setShowAddTrackModal(true)}
+              >
+                <Plus size={14} />
+                <span>{locale === 'en' ? 'Add first track' : 'Добавить первый трек'}</span>
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="ytm-queue-list">
+            {queueList.map((tr, idx) => {
+              const isCurrent =
+                idx === activeIdx || (activeIdx < 0 && viewedTrack?.id === tr.id);
+              return (
+                <div
+                  key={tr.id}
+                  className={`ytm-queue-item ${isCurrent ? 'playing-now' : ''} ${
+                    dragOverQueueIdx === idx && dragQueueIdx !== idx ? 'drop-target' : ''
+                  } ${dragQueueIdx === idx ? 'dragging' : ''}`}
+                  draggable={canControlViewed}
+                  onDragStart={() => setDragQueueIdx(idx)}
+                  onDragOver={(e) => {
+                    if (!canControlViewed || dragQueueIdx === null) return;
+                    e.preventDefault();
+                    setDragOverQueueIdx(idx);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverQueueIdx === idx) setDragOverQueueIdx(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (canControlViewed && dragQueueIdx !== null && dragQueueIdx !== idx) {
+                      onMusicReorderQueue(viewedHostId, dragQueueIdx, idx);
+                    }
+                    setDragQueueIdx(null);
+                    setDragOverQueueIdx(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragQueueIdx(null);
+                    setDragOverQueueIdx(null);
+                  }}
+                >
+                  {canControlViewed && (
+                    <span
+                      className="ytm-queue-grip"
+                      title={locale === 'en' ? 'Drag to reorder' : 'Перетащите для смены порядка'}
+                    >
+                      <GripVertical size={13} />
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    className="ytm-queue-main-btn"
+                    disabled={!canControlViewed}
+                    onClick={() => canControlViewed && onMusicPlayQueueItem(viewedHostId, tr.id)}
+                    title={
+                      canControlViewed
+                        ? locale === 'en'
+                          ? 'Play now'
+                          : 'Включить сейчас'
+                        : tr.title
+                    }
+                  >
+                    <div className="ytm-queue-thumb">
+                      {tr.thumbnailUrl ? (
+                        <img src={tr.thumbnailUrl} alt="" />
+                      ) : (
+                        <Music
+                          size={13}
+                          color={isCurrent ? 'var(--gold-hover)' : 'var(--text-muted)'}
+                        />
+                      )}
+                      {isCurrent && viewedSession?.playing && (
+                        <span className="ytm-queue-playing-overlay" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                      )}
+                    </div>
+                    <div className="ytm-queue-meta">
+                      <span className="ytm-queue-title">{tr.title}</span>
+                      <span className="ytm-queue-sub">
+                        {isCurrent && (
+                          <span className="ytm-now-label">
+                            {viewedSession?.playing
+                              ? locale === 'en'
+                                ? 'Playing'
+                                : 'Играет'
+                              : locale === 'en'
+                                ? 'Paused'
+                                : 'Пауза'}
+                            {' · '}
+                          </span>
+                        )}
+                        {tr.author}
+                        {tr.durationSec > 0 ? ` · ${formatTrackTime(tr.durationSec)}` : ''}
+                      </span>
+                    </div>
+                  </button>
+
+                  {canControlViewed && (
+                    <div className="ytm-queue-actions">
+                      {idx > 0 && (
+                        <button
+                          type="button"
+                          className="ytm-queue-icon-btn"
+                          onClick={() => onMusicReorderQueue(viewedHostId, idx, idx - 1)}
+                          title={locale === 'en' ? 'Move up' : 'Выше'}
+                        >
+                          <ArrowUp size={12} />
+                        </button>
+                      )}
+                      {idx < queueList.length - 1 && (
+                        <button
+                          type="button"
+                          className="ytm-queue-icon-btn"
+                          onClick={() => onMusicReorderQueue(viewedHostId, idx, idx + 1)}
+                          title={locale === 'en' ? 'Move down' : 'Ниже'}
+                        >
+                          <ArrowDown size={12} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="ytm-queue-icon-btn danger"
+                        onClick={() => onMusicRemoveQueueItem(viewedHostId, tr.id)}
+                        title={locale === 'en' ? 'Remove from queue' : 'Удалить из очереди'}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   useEffect(() => {
     if (!outgoingCall) return;
@@ -743,7 +775,6 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const selfParticipant = participants.find((p) => p.isSelf);
   const watchedSet = useMemo(() => new Set(watchedStreamPeerIds), [watchedStreamPeerIds]);
 
-  // Remote peers who currently have an active screen share (opt-in separate Discord-style window)
   const remoteScreenBroadcasters = useMemo(() => {
     const out: Array<{
       peerId: string;
@@ -788,7 +819,6 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     return out;
   }, [participants, peerNameMap, remoteMedia, watchedSet]);
 
-  // Build unified list of ALL live video feeds currently being watched/displayed (screens + cameras)
   const allFeeds = useMemo<StageFeed[]>(() => {
     const list: StageFeed[] = [];
 
@@ -854,7 +884,6 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     watchedSet,
   ]);
 
-  // If the currently focused stream stopped, return cleanly to Room Grid
   useEffect(() => {
     if (focusedFeedKey && !allFeeds.some((f) => f.key === focusedFeedKey)) {
       setFocusedFeedKey(null);
@@ -874,8 +903,12 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isStageFullscreen) {
-        setIsStageFullscreen(false);
+      if (e.key === 'Escape') {
+        if (showAddTrackModal) {
+          setShowAddTrackModal(false);
+        } else if (isStageFullscreen) {
+          setIsStageFullscreen(false);
+        }
       }
     };
     document.addEventListener('fullscreenchange', syncFs);
@@ -886,7 +919,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
       document.removeEventListener('webkitfullscreenchange', syncFs as EventListener);
       window.removeEventListener('keydown', onKey);
     };
-  }, [isStageFullscreen]);
+  }, [isStageFullscreen, showAddTrackModal]);
 
   const requestElementFullscreen = (
     el: (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null,
@@ -923,7 +956,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
       if (typeof doc.exitFullscreen === 'function') {
         void doc.exitFullscreen().catch(() => {});
       } else if (typeof doc.webkitExitFullscreen === 'function') {
-        void doc.webkitExitFullscreen();
+        doc.webkitExitFullscreen();
       }
       setIsStageFullscreen(false);
       return;
@@ -945,24 +978,14 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     return allFeeds.find((f) => f.key === key) ?? null;
   };
 
-  const renderConnectionBadge = (p: VoiceStageParticipant) => {
-    if (p.isSelf) return null;
+  const getPeerConnectionPhase = (
+    p: VoiceStageParticipant,
+  ): 'connected' | 'connecting' | 'reconnecting' => {
+    if (p.isSelf) return 'connected';
     const st = p.connectionState;
-    if (!st || st === 'new' || st === 'connecting') {
-      return (
-        <span className="voice-tile-badge" title="WebRTC ICE">
-          {locale === 'en' ? 'Connecting…' : 'Подключение…'}
-        </span>
-      );
-    }
-    if (st === 'failed' || st === 'disconnected') {
-      return (
-        <span className="voice-tile-badge danger" title={`WebRTC: ${st}`}>
-          {locale === 'en' ? 'Reconnecting…' : 'Переподключение…'}
-        </span>
-      );
-    }
-    return null;
+    if (st === 'connected') return 'connected';
+    if (st === 'failed' || st === 'disconnected') return 'reconnecting';
+    return 'connecting';
   };
 
   const hasScreenCards =
@@ -980,7 +1003,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
       className={`voice-full-room ${isStageFullscreen ? 'stage-fullscreen' : ''}`}
       onClick={() => onUnlockAudio()}
     >
-      {/* Minimal Top Bar (Discord / Element Call style: room title + member count only) */}
+      {/* Top Bar */}
       <header className="voice-full-topbar">
         <div className="voice-full-topbar-left">
           <button
@@ -1028,23 +1051,622 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
         </div>
       </header>
 
-      {/* Main Stage Body: Optional Left Music Sidebar (Desktop) / Bottom Sheet (Mobile) + Center Stage */}
+      {/* Main Stage Body: Center Stage + Animated Right Music Drawer (Desktop) / Bottom Sheet (Mobile) */}
       <div className="voice-stage-body">
-        {!outgoingCall && showMusicPanel && !musicStageExpanded && (
+        {/* Main Center Stage */}
+        <div className="voice-full-canvas">
+          {outgoingCall ? (
+            <div className="voice-ringing-stage">
+              <div className="voice-ringing-avatar-wrap">
+                <span className="voice-ringing-pulse" aria-hidden="true" />
+                <span className="voice-ringing-pulse delay" aria-hidden="true" />
+                <AvatarMark
+                  name={outgoingCall.targetName}
+                  crystalSeed={outgoingCall.targetCrystalSeed}
+                  avatarUrl={outgoingCall.targetAvatarUrl}
+                  size={88}
+                  ringColor="var(--gold-hover)"
+                />
+              </div>
+              <h2 className="voice-ringing-name">{outgoingCall.targetName}</h2>
+              <div className="voice-ringing-sub">
+                <span>
+                  {outgoingCall.isGroup
+                    ? locale === 'en'
+                      ? 'Calling group members…'
+                      : 'Вызов участников группы…'
+                    : locale === 'en'
+                      ? 'Calling…'
+                      : 'Идёт вызов…'}
+                </span>
+                <span className="voice-ringing-clock">
+                  {formatRingElapsed(outgoingCall.startedAt, ringNow)}
+                </span>
+              </div>
+              <div className="voice-ringing-hint">
+                {locale === 'en'
+                  ? 'Waiting for answer before opening the voice room'
+                  : 'Ожидание ответа собеседника…'}
+              </div>
+            </div>
+          ) : focusedFeed ? (
+            /* ==================== FOCUS / HERO VIEW ==================== */
+            <>
+              <div className="voice-focus-shell">
+                <div className="voice-focus-head">
+                  <div className="voice-feed-switcher">
+                    {allFeeds.map((feed) => {
+                      const isSelected = feed.key === focusedFeed.key;
+                      return (
+                        <button
+                          key={feed.key}
+                          type="button"
+                          className={`voice-feed-pill ${isSelected ? 'active' : ''}`}
+                          onClick={() => setFocusedFeedKey(feed.key)}
+                        >
+                          {feed.kind === 'screen' ? (
+                            <MonitorUp size={12} />
+                          ) : (
+                            <Video size={12} />
+                          )}
+                          <span>{feed.shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="voice-focus-actions">
+                    {focusedFeed.key === 'local:screen' && (
+                      <>
+                        <button
+                          type="button"
+                          className="voice-focus-action-btn"
+                          onClick={onOpenScreenShare}
+                          title={locale === 'en' ? 'Stream quality' : 'Настройки стрима'}
+                        >
+                          <SlidersHorizontal size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="voice-focus-action-btn danger"
+                          onClick={onStopScreenShare}
+                          title={locale === 'en' ? 'Stop screen share' : 'Остановить стрим'}
+                        >
+                          <Square size={11.5} />
+                          <span>{locale === 'en' ? 'Stop' : 'Стоп'}</span>
+                        </button>
+                      </>
+                    )}
+                    {!focusedFeed.isSelf && focusedFeed.kind === 'screen' && (
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn danger"
+                        onClick={() => {
+                          onStopWatchingStream(focusedFeed.peerId);
+                          setFocusedFeedKey(null);
+                        }}
+                        title={locale === 'en' ? 'Leave stream' : 'Закрыть просмотр'}
+                      >
+                        <EyeOff size={13} />
+                        <span>{locale === 'en' ? 'Leave' : 'Выйти'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="voice-focus-action-btn"
+                      onClick={() => setFocusedFeedKey(null)}
+                      title={locale === 'en' ? 'Back to room grid' : 'Вернуться в сетку'}
+                    >
+                      <LayoutGrid size={13} />
+                      <span>{locale === 'en' ? 'Grid' : 'Сетка'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="voice-focus-video-wrap">
+                  <LiveVideoElement
+                    key={focusedFeed.key}
+                    stream={focusedFeed.stream}
+                    className="voice-focus-video-el"
+                    mirror={focusedFeed.mirror}
+                    videoRefOut={focusedVideoRef}
+                  />
+                </div>
+              </div>
+
+              <div className="voice-full-cards-grid compact-strip">
+                {participants.map((p) => {
+                  const camFeed = getParticipantCameraFeed(p);
+                  const isFocusedCam = camFeed && focusedFeed.key === camFeed.key;
+                  const vol = peerVolumes[p.id] ?? 100;
+                  const isVolOpen = !p.isSelf && volumeOpenId === p.id;
+                  return (
+                    <div
+                      key={p.id}
+                      className={`voice-full-card compact ${p.speaking && !p.muted ? 'speaking' : ''} ${
+                        camFeed ? 'has-video' : ''
+                      } ${isFocusedCam ? 'focused-tile' : ''}`}
+                      onClick={() => {
+                        if (camFeed) {
+                          setFocusedFeedKey(camFeed.key);
+                        } else if (!p.isSelf) {
+                          setVolumeOpenId((curr) => (curr === p.id ? null : p.id));
+                        }
+                      }}
+                    >
+                      {camFeed ? (
+                        <LiveVideoElement
+                          stream={camFeed.stream}
+                          className="voice-card-bg-video"
+                          mirror={camFeed.mirror}
+                        />
+                      ) : (
+                        <div
+                          className={`voice-full-card-avatar ${
+                            p.speaking && !p.muted ? 'speaking' : ''
+                          }`}
+                        >
+                          <AvatarMark
+                            name={p.displayName}
+                            crystalSeed={p.crystalSeed}
+                            avatarUrl={p.avatarUrl}
+                            size={40}
+                            ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
+                          />
+                        </div>
+                      )}
+
+                      <div className="voice-full-card-footer">
+                        <span className="voice-full-name-pill">
+                          <span>{p.displayName}</span>
+                          {p.isSelf && (
+                            <span className="voice-tile-self">
+                              {locale === 'en' ? 'You' : 'Вы'}
+                            </span>
+                          )}
+                        </span>
+                        {(p.deafened || p.muted) && (
+                          <span className="voice-full-status-pills">
+                            {p.deafened ? (
+                              <span className="voice-status-icon-pill danger">
+                                <HeadphoneOff size={12} />
+                              </span>
+                            ) : (
+                              <span className="voice-status-icon-pill muted">
+                                <MicOff size={12} />
+                              </span>
+                            )}
+                          </span>
+                        )}
+                      </div>
+
+                      {isVolOpen && (
+                        <div
+                          className="voice-full-volume-popover"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span>{vol}%</span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={200}
+                            step={5}
+                            value={vol}
+                            style={{ '--slider-pct': `${Math.min(100, vol / 2)}%` } as React.CSSProperties}
+                            onChange={(e) => onSetPeerVolume(p.id, Number(e.target.value))}
+                            className="rune-slider"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            /* ==================== ROOM GRID VIEW ==================== */
+            <div className={`voice-full-cards-grid ${participantGridMode}`}>
+              {/* Remote Screen Shares: Separate Discord-style opt-in window */}
+              {remoteScreenBroadcasters.map((br) => {
+                const feedKey = `remote:${br.peerId}:screen`;
+                if (!br.watching) {
+                  return (
+                    <div
+                      key={feedKey}
+                      className="voice-full-card screen-optin-card span-full-mobile"
+                      onClick={() => onWatchStream(br.peerId)}
+                    >
+                      <div className="voice-card-top-overlay">
+                        <span className="stream-live-pill">
+                          <span className="stream-live-dot" />
+                          <span>LIVE</span>
+                        </span>
+                      </div>
+                      <div className="screen-optin-center">
+                        <AvatarMark
+                          name={br.displayName}
+                          crystalSeed={br.crystalSeed}
+                          avatarUrl={br.avatarUrl}
+                          size={52}
+                          ringColor="var(--gold-hover)"
+                        />
+                        <div className="screen-optin-title">
+                          {br.displayName}{' '}
+                          {locale === 'en' ? 'is sharing their screen' : 'ведёт стрим экрана'}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-primary screen-watch-cta"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onWatchStream(br.peerId);
+                          }}
+                        >
+                          <Eye size={14} />
+                          <span>{locale === 'en' ? 'Watch Stream' : 'Смотреть стрим'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={feedKey}
+                    className={`voice-full-card screen-grid-card span-full-mobile ${br.stream ? 'has-video' : ''}`}
+                    onClick={() => {
+                      if (br.stream) setFocusedFeedKey(feedKey);
+                    }}
+                  >
+                    {br.stream ? (
+                      <LiveVideoElement
+                        stream={br.stream}
+                        className="voice-card-bg-video contain"
+                      />
+                    ) : (
+                      <div className="screen-optin-center">
+                        <div className="voice-connecting-orb" aria-hidden="true">
+                          <MonitorUp size={24} color="var(--gold-hover)" />
+                        </div>
+                        <div className="voice-connecting-dots" aria-label="Connecting">
+                          <span />
+                          <span />
+                          <span />
+                        </div>
+                      </div>
+                    )}
+                    <div className="voice-card-top-overlay">
+                      <span className="stream-live-pill">
+                        <span className="stream-live-dot" />
+                        <span>{br.displayName}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn danger"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onStopWatchingStream(br.peerId);
+                        }}
+                        title={locale === 'en' ? 'Stop watching' : 'Закрыть просмотр'}
+                      >
+                        <EyeOff size={12.5} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Local Screen Share */}
+              {hasLiveVideoTrack(localScreenStream) && (
+                <div
+                  key="local:screen"
+                  className={`voice-full-card screen-grid-card span-full-mobile ${!hideLocalScreenPreview ? 'has-video' : ''}`}
+                  onClick={() => {
+                    if (!hideLocalScreenPreview) setFocusedFeedKey('local:screen');
+                  }}
+                >
+                  {!hideLocalScreenPreview ? (
+                    <LiveVideoElement
+                      stream={localScreenStream}
+                      className="voice-card-bg-video contain"
+                    />
+                  ) : (
+                    <div className="screen-optin-center">
+                      <MonitorUp size={26} color="var(--gold-hover)" />
+                      <div className="screen-optin-title">
+                        {locale === 'en'
+                          ? 'Screen is live (preview hidden)'
+                          : 'Экран транслируется (превью скрыто)'}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ height: 32, fontSize: 12 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setHideLocalScreenPreview(false);
+                        }}
+                      >
+                        <Eye size={13} />
+                        <span>{locale === 'en' ? 'Show preview' : 'Показать превью'}</span>
+                      </button>
+                    </div>
+                  )}
+                  <div className="voice-card-top-overlay">
+                    <span className="stream-live-pill">
+                      <span className="stream-live-dot" />
+                      <span>{locale === 'en' ? 'Your Screen' : 'Ваш экран'}</span>
+                    </span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setHideLocalScreenPreview((v) => !v);
+                        }}
+                        title={
+                          hideLocalScreenPreview
+                            ? locale === 'en'
+                              ? 'Show preview'
+                              : 'Показать превью'
+                            : locale === 'en'
+                              ? 'Hide preview'
+                              : 'Скрыть превью'
+                        }
+                      >
+                        {hideLocalScreenPreview ? <Eye size={12.5} /> : <EyeOff size={12.5} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenScreenShare();
+                        }}
+                        title={locale === 'en' ? 'Stream quality' : 'Качество стрима'}
+                      >
+                        <SlidersHorizontal size={12.5} />
+                      </button>
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn danger"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onStopScreenShare();
+                        }}
+                        title={locale === 'en' ? 'Stop screen share' : 'Остановить стрим'}
+                      >
+                        <Square size={11.5} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Participant Cards */}
+              {participants.map((p) => {
+                const camFeed = getParticipantCameraFeed(p);
+                const vol = peerVolumes[p.id] ?? 100;
+                const isVolOpen = !p.isSelf && volumeOpenId === p.id;
+                const connPhase = getPeerConnectionPhase(p);
+                const peerMusic = p.isSelf ? localMusicState : remoteMusicSessions[p.id];
+                const peerHasMusic = Boolean(peerMusic?.current);
+                const isListeningThisPeer = !p.isSelf && listenedMusicHostId === p.id;
+
+                return (
+                  <div
+                    key={p.id}
+                    className={`voice-full-card ${p.speaking && !p.muted ? 'speaking' : ''} ${
+                      camFeed ? 'has-video' : ''
+                    } ${connPhase !== 'connected' ? `phase-${connPhase}` : ''}`}
+                    onClick={() => {
+                      if (camFeed) {
+                        setFocusedFeedKey(camFeed.key);
+                      } else if (!p.isSelf) {
+                        setVolumeOpenId((curr) => (curr === p.id ? null : p.id));
+                      }
+                    }}
+                  >
+                    {camFeed ? (
+                      <LiveVideoElement
+                        stream={camFeed.stream}
+                        className="voice-card-bg-video"
+                        mirror={camFeed.mirror}
+                      />
+                    ) : (
+                      <div
+                        className={`voice-full-card-avatar ${
+                          p.speaking && !p.muted ? 'speaking' : ''
+                        } ${connPhase !== 'connected' ? `is-${connPhase}` : ''}`}
+                      >
+                        {connPhase !== 'connected' && (
+                          <span
+                            className={`voice-avatar-connecting-ring ${connPhase}`}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <AvatarMark
+                          name={p.displayName}
+                          crystalSeed={p.crystalSeed}
+                          avatarUrl={p.avatarUrl}
+                          size={72}
+                          ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
+                        />
+                        {connPhase !== 'connected' && (
+                          <span
+                            className={`voice-connecting-dots floating ${connPhase}`}
+                            title={
+                              connPhase === 'reconnecting'
+                                ? locale === 'en'
+                                  ? 'Reconnecting'
+                                  : 'Переподключение'
+                                : locale === 'en'
+                                  ? 'Connecting'
+                                  : 'Подключение'
+                            }
+                          >
+                            <span />
+                            <span />
+                            <span />
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Top-right opt-in Music Share badge on participant's tile (like Stream Watch!) */}
+                    {peerHasMusic && (
+                      <div className="voice-card-top-overlay right-align">
+                        {p.isSelf ? (
+                          <button
+                            type="button"
+                            className="voice-tile-music-pill active"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedDrawerHostId(selfRuneId);
+                              setShowMusicPanel(true);
+                            }}
+                            title={peerMusic?.current?.title}
+                          >
+                            <AudioLines size={12} />
+                            <span>{locale === 'en' ? 'Sharing music' : 'Музыка'}</span>
+                          </button>
+                        ) : isListeningThisPeer ? (
+                          <button
+                            type="button"
+                            className="voice-tile-music-pill active"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedDrawerHostId(p.id);
+                              setShowMusicPanel(true);
+                            }}
+                            title={peerMusic?.current?.title}
+                          >
+                            <AudioLines size={12} />
+                            <span>{locale === 'en' ? 'Listening' : 'Слушаю'}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="voice-tile-music-pill"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onListenMusicHost(p.id);
+                              setSelectedDrawerHostId(p.id);
+                            }}
+                            title={`${locale === 'en' ? 'Listen to' : 'Слушать'} ${peerMusic?.current?.title ?? ''}`}
+                          >
+                            <Headphones size={12} />
+                            <span>{locale === 'en' ? 'Listen' : 'Слушать'}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="voice-full-card-footer">
+                      <span className="voice-full-name-pill">
+                        <span>{p.displayName}</span>
+                        {p.isSelf && (
+                          <span className="voice-tile-self">
+                            {locale === 'en' ? 'You' : 'Вы'}
+                          </span>
+                        )}
+                      </span>
+
+                      {(p.deafened || p.muted) && (
+                        <span className="voice-full-status-pills">
+                          {p.deafened ? (
+                            <span
+                              className="voice-status-icon-pill danger"
+                              title={locale === 'en' ? 'Deafened' : 'Звук выключен'}
+                            >
+                              <HeadphoneOff size={12.5} />
+                            </span>
+                          ) : (
+                            <span
+                              className="voice-status-icon-pill muted"
+                              title={locale === 'en' ? 'Muted' : 'Микрофон выключен'}
+                            >
+                              <MicOff size={12.5} />
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+
+                    {isVolOpen && (
+                      <div
+                        className="voice-full-volume-popover"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Volume2 size={12} color="var(--gold-hover)" />
+                        <span>{vol}%</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={200}
+                          step={5}
+                          value={vol}
+                          style={{ '--slider-pct': `${Math.min(100, vol / 2)}%` } as React.CSSProperties}
+                          onChange={(e) => onSetPeerVolume(p.id, Number(e.target.value))}
+                          className="rune-slider"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* Companion Invite Card when sitting alone in a Guild Voice Channel */}
+              {isGuildVoiceChannel && participants.length === 1 && !hasScreenCards && (
+                <div className="voice-full-card voice-full-invite-card">
+                  <div className="voice-invite-emblem">
+                    <UserPlus size={26} color="var(--gold-hover)" strokeWidth={1.6} />
+                  </div>
+                  <div className="voice-invite-caption">
+                    {locale === 'en'
+                      ? 'You are alone in this voice channel'
+                      : 'В голосовом канале пока никого нет'}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost voice-invite-cta"
+                    onClick={() => setShowInvitePopover(true)}
+                  >
+                    <UserPlus size={14} color="var(--gold-hover)" />
+                    <span>
+                      {locale === 'en'
+                        ? 'Invite to voice chat'
+                        : 'Пригласить в голосовой чат'}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Animated Right-Side Music Drawer (Desktop) / Bottom Sheet (Mobile) — always mounted for smooth open/close! */}
+        {!outgoingCall && (
           <>
             <div
-              className="voice-music-sheet-backdrop"
+              className={`voice-music-sheet-backdrop ${showMusicPanel ? 'open' : ''}`}
               onClick={() => setShowMusicPanel(false)}
-              aria-hidden="true"
+              aria-hidden={!showMusicPanel}
             />
             <aside
               ref={musicPanelRef}
-              className={`voice-music-drawer ${musicDragOver ? 'drag-over' : ''}`}
+              className={`voice-music-drawer right-side ${showMusicPanel ? 'open' : ''} ${
+                musicDragOver ? 'drag-over' : ''
+              }`}
               style={
-                sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined
+                showMusicPanel && sheetDragY > 0
+                  ? { transform: `translateY(${sheetDragY}px)`, transition: 'none' }
+                  : undefined
               }
+              aria-hidden={!showMusicPanel}
               onDragOver={(e) => {
-                if (!isMusicHost && musicState) return;
+                if (!isViewingSelfStream) return;
                 e.preventDefault();
                 setMusicDragOver(true);
               }}
@@ -1052,7 +1674,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
               onDrop={(e) => {
                 e.preventDefault();
                 setMusicDragOver(false);
-                if (!isMusicHost && musicState) return;
+                if (!isViewingSelfStream) return;
                 handleAudioFileList(e.dataTransfer.files);
               }}
             >
@@ -1087,53 +1709,138 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                   </span>
                 </div>
                 <div className="ytm-drawer-head-actions">
-                  {currentTrack && (
+                  {isViewingSelfStream && (
                     <button
                       type="button"
-                      className="ytm-stage-btn"
-                      onClick={() => {
-                        setMusicStageExpanded(true);
-                        setShowMusicPanel(false);
-                      }}
-                      title={locale === 'en' ? 'Open full music stage' : 'Открыть на сцене'}
+                      className={`ytm-perm-btn compact ${musicAllowEveryone ? 'active' : ''}`}
+                      onClick={onMusicToggleAllowEveryone}
+                      title={
+                        locale === 'en'
+                          ? 'Who can control your music queue'
+                          : 'Кто может управлять вашей очередью'
+                      }
                     >
-                      <Maximize2 size={12.5} />
-                      <span>{locale === 'en' ? 'Stage' : 'На сцену'}</span>
+                      {musicAllowEveryone ? <Unlock size={12} /> : <Lock size={12} />}
+                      <span>
+                        {musicAllowEveryone
+                          ? locale === 'en'
+                            ? 'All'
+                            : 'Все'
+                          : locale === 'en'
+                            ? 'Only me'
+                            : 'Только я'}
+                      </span>
                     </button>
                   )}
                   <button
                     type="button"
                     className="ytm-icon-btn"
                     onClick={() => setShowMusicPanel(false)}
-                    aria-label={locale === 'en' ? 'Collapse player' : 'Свернуть панель'}
+                    aria-label={locale === 'en' ? 'Close music panel' : 'Свернуть панель'}
                     title={locale === 'en' ? 'Collapse' : 'Свернуть'}
                   >
-                    <ChevronDown size={16} />
+                    <X size={15} />
                   </button>
                 </div>
               </div>
 
-              {currentTrack && (
+              {/* Multi-Host Stream Switcher: lets multiple users broadcast music & lets listeners pick any stream! */}
+              {activeRemoteSessions.length > 0 && (
+                <div className="ytm-host-tabs">
+                  <button
+                    type="button"
+                    className={`ytm-host-tab ${isViewingSelfStream ? 'active' : ''}`}
+                    onClick={() => setSelectedDrawerHostId(selfRuneId)}
+                  >
+                    <Radio size={12} />
+                    <span>
+                      {localMusicState?.current
+                        ? locale === 'en'
+                          ? 'My stream'
+                          : 'Моя музыка'
+                        : locale === 'en'
+                          ? 'Start mine'
+                          : 'Запустить свою'}
+                    </span>
+                  </button>
+                  {activeRemoteSessions.map((sess) => {
+                    const isTabActive = viewedHostId === sess.hostPeerId;
+                    const isListening = listenedMusicHostId === sess.hostPeerId;
+                    return (
+                      <button
+                        key={sess.hostPeerId}
+                        type="button"
+                        className={`ytm-host-tab ${isTabActive ? 'active' : ''} ${
+                          isListening ? 'listening' : ''
+                        }`}
+                        onClick={() => setSelectedDrawerHostId(sess.hostPeerId)}
+                      >
+                        <Headphones size={12} />
+                        <span>{sess.hostDisplayName}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Opt-In Listen / Disconnect Banner for Remote Music Streams */}
+              {!isViewingSelfStream && viewedSession && (
+                <div className={`ytm-listen-banner ${isListeningViewedRemote ? 'active' : ''}`}>
+                  <div className="ytm-listen-banner-copy">
+                    <div className="ytm-listen-banner-title">
+                      {isListeningViewedRemote
+                        ? locale === 'en'
+                          ? `Listening to ${viewedSession.hostDisplayName}`
+                          : `Вы слушаете ${viewedSession.hostDisplayName}`
+                        : locale === 'en'
+                          ? `${viewedSession.hostDisplayName} is sharing music`
+                          : `${viewedSession.hostDisplayName} транслирует музыку`}
+                    </div>
+                  </div>
+                  {isListeningViewedRemote ? (
+                    <button
+                      type="button"
+                      className="btn-ghost ytm-listen-btn danger"
+                      onClick={() => onListenMusicHost(null)}
+                    >
+                      <VolumeX size={13} />
+                      <span>{locale === 'en' ? 'Leave' : 'Отключиться'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary ytm-listen-btn"
+                      onClick={() => onListenMusicHost(viewedHostId)}
+                    >
+                      <Headphones size={13} />
+                      <span>{locale === 'en' ? 'Listen' : 'Слушать'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Compact Now-Playing Hero */}
+              {viewedTrack && (
                 <div className="ytm-hero">
                   <div className="ytm-hero-top">
                     <div className="ytm-hero-art">
-                      {currentTrack.thumbnailUrl ? (
-                        <img src={currentTrack.thumbnailUrl} alt="" />
+                      {viewedTrack.thumbnailUrl ? (
+                        <img src={viewedTrack.thumbnailUrl} alt="" />
                       ) : (
                         <Music size={22} color="var(--gold-hover)" />
                       )}
                     </div>
                     <div className="ytm-hero-meta">
-                      <div className="ytm-hero-title">{currentTrack.title}</div>
-                      <div className="ytm-hero-sub">{currentTrack.author}</div>
+                      <div className="ytm-hero-title">{viewedTrack.title}</div>
+                      <div className="ytm-hero-sub">{viewedTrack.author}</div>
                     </div>
                   </div>
 
                   <LiveMusicEqualizer
-                    playing={Boolean(musicState?.playing)}
+                    playing={Boolean(viewedSession?.playing && (isViewingSelfStream || isListeningViewedRemote))}
                     barCount={24}
                     variant="panel"
-                    getBars={getMusicEqBars}
+                    getBars={(c) => getMusicEqBars(viewedHostId, c)}
                   />
 
                   <div className="ytm-seek-block">
@@ -1141,33 +1848,33 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                       type="range"
                       className="rune-slider ytm-seek-slider"
                       min={0}
-                      max={Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1)}
+                      max={Math.max(1, viewedTrack.durationSec || Math.ceil(viewedPosSec) || 1)}
                       step={1}
                       value={Math.min(
-                        Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1),
-                        Math.floor(livePositionSec),
+                        Math.max(1, viewedTrack.durationSec || Math.ceil(viewedPosSec) || 1),
+                        Math.floor(viewedPosSec),
                       )}
-                      style={{ '--slider-pct': `${progressPct}%` } as React.CSSProperties}
-                      disabled={!canControlMusic || currentTrack.durationSec <= 0}
-                      onChange={(e) => onMusicSeek(Number(e.target.value) * 1000)}
+                      style={{ '--slider-pct': `${viewedProgressPct}%` } as React.CSSProperties}
+                      disabled={!canControlViewed || viewedTrack.durationSec <= 0}
+                      onChange={(e) => onMusicSeek(viewedHostId, Number(e.target.value) * 1000)}
                       aria-label={locale === 'en' ? 'Seek track' : 'Перемотка трека'}
                     />
                     <div className="ytm-seek-times">
-                      <span>{formatTrackTime(livePositionSec)}</span>
+                      <span>{formatTrackTime(viewedPosSec)}</span>
                       <span>
-                        {currentTrack.durationSec > 0
-                          ? formatTrackTime(currentTrack.durationSec)
+                        {viewedTrack.durationSec > 0
+                          ? formatTrackTime(viewedTrack.durationSec)
                           : 'LIVE'}
                       </span>
                     </div>
                   </div>
 
-                  {canControlMusic && (
+                  {canControlViewed && (
                     <div className="ytm-transport">
                       <button
                         type="button"
                         className="ytm-icon-btn"
-                        onClick={onMusicPrevious}
+                        onClick={() => onMusicPrevious(viewedHostId)}
                         title={locale === 'en' ? 'Previous' : 'Назад'}
                       >
                         <SkipBack size={16} />
@@ -1175,9 +1882,9 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                       <button
                         type="button"
                         className="ytm-play-circle"
-                        onClick={onMusicTogglePlay}
+                        onClick={() => onMusicTogglePlay(viewedHostId)}
                         title={
-                          musicState?.playing
+                          viewedSession?.playing
                             ? locale === 'en'
                               ? 'Pause'
                               : 'Пауза'
@@ -1186,13 +1893,13 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                               : 'Воспроизвести'
                         }
                       >
-                        {musicState?.playing ? <Pause size={17} /> : <Play size={17} />}
+                        {viewedSession?.playing ? <Pause size={17} /> : <Play size={17} />}
                       </button>
                       <button
                         type="button"
                         className="ytm-icon-btn"
-                        disabled={(musicState?.queue.length ?? 0) === 0}
-                        onClick={onMusicNext}
+                        disabled={(viewedSession?.queue.length ?? 0) <= 1}
+                        onClick={() => onMusicNext(viewedHostId)}
                         title={locale === 'en' ? 'Next' : 'Далее'}
                       >
                         <SkipForward size={16} />
@@ -1200,11 +1907,10 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                     </div>
                   )}
 
-                  {renderVolumeControls(false)}
+                  {(isViewingSelfStream || isListeningViewedRemote) &&
+                    renderVolumeControls(false, isListeningViewedRemote)}
                 </div>
               )}
-
-              {renderAddTrackControls()}
 
               {musicError && (
                 <div className="voice-music-error">
@@ -1217,686 +1923,152 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
             </aside>
           </>
         )}
+      </div>
 
-      {/* Main Center Stage */}
-      <div className="voice-full-canvas">
-        {!outgoingCall && musicStageExpanded && currentTrack ? (
-          <>
-            {/* Variant C: Full-Stage Music Visualizer Scene (like focused stream!) */}
-            <div className="voice-music-stage-shell">
-              <div className="voice-focus-head">
-                <div className="voice-feed-switcher">
-                  <span className="ytm-stage-heading">
-                    <AudioLines size={14} color="var(--gold-hover)" />
-                    <span>{locale === 'en' ? 'Music Room' : 'Музыкальная сцена'}</span>
-                  </span>
-                </div>
-                <div className="voice-focus-actions">
-                  <button
-                    type="button"
-                    className="voice-focus-action-btn"
-                    onClick={() => setMusicStageExpanded(false)}
-                  >
-                    <LayoutGrid size={13} />
-                    <span>{locale === 'en' ? 'Participants' : 'К участникам'}</span>
-                  </button>
-                </div>
+      {/* Add-to-Queue Modal Dialog (YouTube link or Local audio file) */}
+      {showAddTrackModal && (
+        <div
+          className="modal-backdrop ytm-add-modal-backdrop"
+          onClick={() => setShowAddTrackModal(false)}
+        >
+          <div
+            className="modal-card ytm-add-modal"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={locale === 'en' ? 'Add to queue' : 'Добавить в очередь'}
+          >
+            <div className="modal-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <AudioLines size={16} color="var(--gold-hover)" />
+                <h3 style={{ margin: 0, fontSize: 15, color: 'var(--text-strong)' }}>
+                  {locale === 'en' ? 'Add to queue' : 'Добавить в очередь'}
+                </h3>
               </div>
-
-              <div className="voice-music-stage-grid">
-                <div className="voice-music-stage-player">
-                  <div className="ytm-stage-art">
-                    {currentTrack.thumbnailUrl ? (
-                      <img src={currentTrack.thumbnailUrl} alt="" />
-                    ) : (
-                      <Music size={42} color="var(--gold-hover)" strokeWidth={1.5} />
-                    )}
-                  </div>
-                  <div className="ytm-stage-track-meta">
-                    <div className="ytm-stage-title">{currentTrack.title}</div>
-                    <div className="ytm-stage-sub">
-                      {currentTrack.author} · {musicState?.hostDisplayName}
-                    </div>
-                  </div>
-
-                  <LiveMusicEqualizer
-                    playing={Boolean(musicState?.playing)}
-                    barCount={40}
-                    variant="stage"
-                    getBars={getMusicEqBars}
-                  />
-
-                  <div className="ytm-seek-block" style={{ width: '100%', maxWidth: 440 }}>
-                    <input
-                      type="range"
-                      className="rune-slider ytm-seek-slider"
-                      min={0}
-                      max={Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1)}
-                      step={1}
-                      value={Math.min(
-                        Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1),
-                        Math.floor(livePositionSec),
-                      )}
-                      style={{ '--slider-pct': `${progressPct}%` } as React.CSSProperties}
-                      disabled={!canControlMusic || currentTrack.durationSec <= 0}
-                      onChange={(e) => onMusicSeek(Number(e.target.value) * 1000)}
-                      aria-label={locale === 'en' ? 'Seek track' : 'Перемотка трека'}
-                    />
-                    <div className="ytm-seek-times">
-                      <span>{formatTrackTime(livePositionSec)}</span>
-                      <span>
-                        {currentTrack.durationSec > 0
-                          ? formatTrackTime(currentTrack.durationSec)
-                          : 'LIVE'}
-                      </span>
-                    </div>
-                  </div>
-
-                  {canControlMusic && (
-                    <div className="ytm-transport large">
-                      <button
-                        type="button"
-                        className="ytm-icon-btn"
-                        onClick={onMusicPrevious}
-                        title={locale === 'en' ? 'Previous' : 'Назад'}
-                      >
-                        <SkipBack size={18} />
-                      </button>
-                      <button
-                        type="button"
-                        className="ytm-play-circle large"
-                        onClick={onMusicTogglePlay}
-                      >
-                        {musicState?.playing ? <Pause size={20} /> : <Play size={20} />}
-                      </button>
-                      <button
-                        type="button"
-                        className="ytm-icon-btn"
-                        disabled={(musicState?.queue.length ?? 0) === 0}
-                        onClick={onMusicNext}
-                        title={locale === 'en' ? 'Next' : 'Далее'}
-                      >
-                        <SkipForward size={18} />
-                      </button>
-                    </div>
-                  )}
-
-                  <div style={{ width: '100%', maxWidth: 320 }}>
-                    {renderVolumeControls(false)}
-                  </div>
-                </div>
-
-                <div className="voice-music-stage-sidebar">
-                  {renderAddTrackControls()}
-                  {musicError && (
-                    <div className="voice-music-error">
-                      <AlertTriangle size={13} style={{ flexShrink: 0 }} />
-                      <span>{musicError}</span>
-                    </div>
-                  )}
-                  {renderQueueBlock()}
-                </div>
-              </div>
-            </div>
-
-            {/* Compact participant filmstrip beneath Music Stage */}
-            <div className="voice-full-cards-grid compact-strip">
-              {participants.map((p) => (
-                <div
-                  key={p.id}
-                  className={`voice-full-card compact ${p.speaking && !p.muted ? 'speaking' : ''}`}
-                >
-                  <div
-                    className={`voice-full-card-avatar ${p.speaking && !p.muted ? 'speaking' : ''}`}
-                  >
-                    <AvatarMark
-                      name={p.displayName}
-                      crystalSeed={p.crystalSeed}
-                      avatarUrl={p.avatarUrl}
-                      size={42}
-                      ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
-                    />
-                  </div>
-                  <div className="voice-full-card-footer">
-                    <span className="voice-full-name-pill">
-                      <span>{p.displayName}</span>
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </>
-        ) : outgoingCall ? (
-          <div className="voice-ringing-stage">
-            <div className="voice-ringing-avatar-wrap">
-              <span className="voice-ringing-pulse" aria-hidden="true" />
-              <span className="voice-ringing-pulse delay" aria-hidden="true" />
-              <AvatarMark
-                name={outgoingCall.targetName}
-                crystalSeed={outgoingCall.targetCrystalSeed}
-                avatarUrl={outgoingCall.targetAvatarUrl}
-                size={88}
-                ringColor="var(--gold-hover)"
-              />
-            </div>
-            <h2 className="voice-ringing-name">{outgoingCall.targetName}</h2>
-            <div className="voice-ringing-sub">
-              <span>
-                {outgoingCall.isGroup
-                  ? locale === 'en'
-                    ? 'Calling group members…'
-                    : 'Вызов участников группы…'
-                  : locale === 'en'
-                    ? 'Calling…'
-                    : 'Идёт вызов…'}
-              </span>
-              <span className="voice-ringing-clock">
-                {formatRingElapsed(outgoingCall.startedAt, ringNow)}
-              </span>
-            </div>
-            <div className="voice-ringing-hint">
-              {locale === 'en'
-                ? 'Waiting for answer before opening the voice room'
-                : 'Ожидание ответа собеседника…'}
-            </div>
-          </div>
-        ) : focusedFeed ? (
-          /* ==================== FOCUS / HERO VIEW ==================== */
-          <>
-            <div className="voice-focus-shell">
-              <div className="voice-focus-head">
-                <div className="voice-feed-switcher">
-                  {allFeeds.map((feed) => {
-                    const isSelected = feed.key === focusedFeed.key;
-                    return (
-                      <button
-                        key={feed.key}
-                        type="button"
-                        className={`voice-feed-pill ${isSelected ? 'active' : ''}`}
-                        onClick={() => setFocusedFeedKey(feed.key)}
-                      >
-                        {feed.kind === 'screen' ? (
-                          <MonitorUp size={12} />
-                        ) : (
-                          <Video size={12} />
-                        )}
-                        <span>{feed.shortLabel}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="voice-focus-actions">
-                  {focusedFeed.key === 'local:screen' && (
-                    <>
-                      <button
-                        type="button"
-                        className="voice-focus-action-btn"
-                        onClick={onOpenScreenShare}
-                        title={locale === 'en' ? 'Stream quality' : 'Настройки стрима'}
-                      >
-                        <SlidersHorizontal size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className="voice-focus-action-btn danger"
-                        onClick={onStopScreenShare}
-                        title={locale === 'en' ? 'Stop screen share' : 'Остановить стрим'}
-                      >
-                        <Square size={11.5} />
-                        <span>{locale === 'en' ? 'Stop' : 'Стоп'}</span>
-                      </button>
-                    </>
-                  )}
-                  {!focusedFeed.isSelf && focusedFeed.kind === 'screen' && (
-                    <button
-                      type="button"
-                      className="voice-focus-action-btn danger"
-                      onClick={() => {
-                        onStopWatchingStream(focusedFeed.peerId);
-                        setFocusedFeedKey(null);
-                      }}
-                      title={locale === 'en' ? 'Leave stream' : 'Закрыть просмотр'}
-                    >
-                      <EyeOff size={13} />
-                      <span>{locale === 'en' ? 'Leave' : 'Выйти'}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="voice-focus-action-btn"
-                    onClick={() => setFocusedFeedKey(null)}
-                    title={locale === 'en' ? 'Back to room grid' : 'Вернуться в сетку'}
-                  >
-                    <LayoutGrid size={13} />
-                    <span>{locale === 'en' ? 'Grid' : 'Сетка'}</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="voice-focus-video-wrap">
-                <LiveVideoElement
-                  key={focusedFeed.key}
-                  stream={focusedFeed.stream}
-                  className="voice-focus-video-el"
-                  mirror={focusedFeed.mirror}
-                  videoRefOut={focusedVideoRef}
-                />
-              </div>
-            </div>
-
-            {/* Horizontal Participant Filmstrip (Discord / Element Call style) */}
-            <div className="voice-full-cards-grid compact-strip">
-              {participants.map((p) => {
-                const camFeed = getParticipantCameraFeed(p);
-                const isFocusedCam = camFeed && focusedFeed.key === camFeed.key;
-                const vol = peerVolumes[p.id] ?? 100;
-                const isVolOpen = !p.isSelf && volumeOpenId === p.id;
-                return (
-                  <div
-                    key={p.id}
-                    className={`voice-full-card compact ${p.speaking && !p.muted ? 'speaking' : ''} ${
-                      camFeed ? 'has-video' : ''
-                    } ${isFocusedCam ? 'focused-tile' : ''}`}
-                    onClick={() => {
-                      if (camFeed) {
-                        setFocusedFeedKey(camFeed.key);
-                      } else if (!p.isSelf) {
-                        setVolumeOpenId((curr) => (curr === p.id ? null : p.id));
-                      }
-                    }}
-                  >
-                    {camFeed ? (
-                      <LiveVideoElement
-                        stream={camFeed.stream}
-                        className="voice-card-bg-video"
-                        mirror={camFeed.mirror}
-                      />
-                    ) : (
-                      <div
-                        className={`voice-full-card-avatar ${
-                          p.speaking && !p.muted ? 'speaking' : ''
-                        }`}
-                      >
-                        <AvatarMark
-                          name={p.displayName}
-                          crystalSeed={p.crystalSeed}
-                          avatarUrl={p.avatarUrl}
-                          size={40}
-                          ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
-                        />
-                      </div>
-                    )}
-
-                    <div className="voice-full-card-footer">
-                      <span className="voice-full-name-pill">
-                        <span>{p.displayName}</span>
-                        {p.isSelf && (
-                          <span className="voice-tile-self">
-                            {locale === 'en' ? 'You' : 'Вы'}
-                          </span>
-                        )}
-                      </span>
-                      {(p.deafened || p.muted) && (
-                        <span className="voice-full-status-pills">
-                          {p.deafened ? (
-                            <span className="voice-status-icon-pill danger">
-                              <HeadphoneOff size={12} />
-                            </span>
-                          ) : (
-                            <span className="voice-status-icon-pill muted">
-                              <MicOff size={12} />
-                            </span>
-                          )}
-                        </span>
-                      )}
-                    </div>
-
-                    {isVolOpen && (
-                      <div
-                        className="voice-full-volume-popover"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <span>{vol}%</span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={200}
-                          step={5}
-                          value={vol}
-                          onChange={(e) => onSetPeerVolume(p.id, Number(e.target.value))}
-                          className="rune-slider"
-                        />
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </>
-        ) : (
-          /* ==================== ROOM GRID VIEW (Discord / Element Call Adaptive Grid) ==================== */
-          <div className={`voice-full-cards-grid ${participantGridMode}`}>
-            {/* Remote Screen Shares: Separate Discord-style opt-in window in the room grid */}
-            {remoteScreenBroadcasters.map((br) => {
-              const feedKey = `remote:${br.peerId}:screen`;
-              if (!br.watching) {
-                return (
-                  <div
-                    key={feedKey}
-                    className="voice-full-card screen-optin-card span-full-mobile"
-                    onClick={() => onWatchStream(br.peerId)}
-                  >
-                    <div className="voice-card-top-overlay">
-                      <span className="stream-live-pill">
-                        <span className="stream-live-dot" />
-                        <span>LIVE</span>
-                      </span>
-                    </div>
-                    <div className="screen-optin-center">
-                      <AvatarMark
-                        name={br.displayName}
-                        crystalSeed={br.crystalSeed}
-                        avatarUrl={br.avatarUrl}
-                        size={52}
-                        ringColor="var(--gold-hover)"
-                      />
-                      <div className="screen-optin-title">
-                        {br.displayName}{' '}
-                        {locale === 'en' ? 'is sharing their screen' : 'ведёт стрим экрана'}
-                      </div>
-                      <button
-                        type="button"
-                        className="btn-primary screen-watch-cta"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onWatchStream(br.peerId);
-                        }}
-                      >
-                        <Eye size={14} />
-                        <span>{locale === 'en' ? 'Watch Stream' : 'Смотреть стрим'}</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              }
-
-              return (
-                <div
-                  key={feedKey}
-                  className={`voice-full-card screen-grid-card span-full-mobile ${br.stream ? 'has-video' : ''}`}
-                  onClick={() => {
-                    if (br.stream) setFocusedFeedKey(feedKey);
-                  }}
-                >
-                  {br.stream ? (
-                    <LiveVideoElement
-                      stream={br.stream}
-                      className="voice-card-bg-video contain"
-                    />
-                  ) : (
-                    <div className="screen-optin-center">
-                      <MonitorUp size={28} color="var(--gold-hover)" />
-                      <div className="screen-optin-title">
-                        {locale === 'en'
-                          ? `Connecting to ${br.displayName}'s stream…`
-                          : `Подключение к стриму ${br.displayName}…`}
-                      </div>
-                    </div>
-                  )}
-                  <div className="voice-card-top-overlay">
-                    <span className="stream-live-pill">
-                      <span className="stream-live-dot" />
-                      <span>{br.displayName}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="voice-focus-action-btn danger"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onStopWatchingStream(br.peerId);
-                      }}
-                      title={locale === 'en' ? 'Stop watching' : 'Закрыть просмотр'}
-                    >
-                      <EyeOff size={12.5} />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-
-            {/* Local Screen Share: Clean separate window without viewer count */}
-            {hasLiveVideoTrack(localScreenStream) && (
-              <div
-                key="local:screen"
-                className={`voice-full-card screen-grid-card span-full-mobile ${!hideLocalScreenPreview ? 'has-video' : ''}`}
-                onClick={() => {
-                  if (!hideLocalScreenPreview) setFocusedFeedKey('local:screen');
-                }}
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setShowAddTrackModal(false)}
               >
-                {!hideLocalScreenPreview ? (
-                  <LiveVideoElement
-                    stream={localScreenStream}
-                    className="voice-card-bg-video contain"
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="ytm-add-modal-body">
+              <div className="ytm-add-option-block">
+                <div className="ytm-add-option-label">
+                  {locale === 'en' ? 'YouTube link' : 'Ссылка YouTube'}
+                </div>
+                <form className="ytm-url-row" onSubmit={handleSubmitMusicUrl}>
+                  <input
+                    type="url"
+                    className="field-input ytm-url-input"
+                    autoFocus
+                    value={musicUrlInput}
+                    onChange={(e) => setMusicUrlInput(e.target.value)}
+                    placeholder="https://youtube.com/watch?v=…"
+                    disabled={musicResolving}
                   />
-                ) : (
-                  <div className="screen-optin-center">
-                    <MonitorUp size={26} color="var(--gold-hover)" />
-                    <div className="screen-optin-title">
-                      {locale === 'en'
-                        ? 'Screen is live (preview hidden)'
-                        : 'Экран транслируется (превью скрыто)'}
+                  <button
+                    type="submit"
+                    className="btn-primary ytm-url-add-btn"
+                    disabled={!musicUrlInput.trim() || musicResolving}
+                  >
+                    {musicResolving ? <Loader2 size={14} className="spin" /> : <Plus size={15} />}
+                    <span>{locale === 'en' ? 'Add' : 'Добавить'}</span>
+                  </button>
+                </form>
+
+                {isViewingSelfStream && youtubePlugin && !youtubePlugin.installed && (
+                  <div className="ytm-plugin-card" style={{ marginTop: 10 }}>
+                    <div className="ytm-plugin-copy">
+                      <div className="ytm-plugin-title">
+                        {locale === 'en'
+                          ? `YouTube plugin (${youtubePlugin.engine})`
+                          : `Плагин YouTube (${youtubePlugin.engine})`}
+                      </div>
+                      <div className="ytm-plugin-desc">
+                        {youtubePlugin.platform === 'android'
+                          ? locale === 'en'
+                            ? 'Android uses NewPipeExtractor. Listeners need zero plugins.'
+                            : 'На Android используется NewPipeExtractor. Слушателям плагин не нужен.'
+                          : locale === 'en'
+                            ? 'Desktop uses yt-dlp. Listeners need zero plugins.'
+                            : 'На Desktop используется yt-dlp. Слушателям плагин не нужен.'}
+                      </div>
                     </div>
                     <button
                       type="button"
-                      className="btn-ghost"
-                      style={{ height: 32, fontSize: 12 }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setHideLocalScreenPreview(false);
-                      }}
+                      className="btn-primary ytm-plugin-btn"
+                      disabled={pluginBusy}
+                      onClick={onInstallYoutubePlugin}
                     >
-                      <Eye size={13} />
-                      <span>{locale === 'en' ? 'Show preview' : 'Показать превью'}</span>
+                      {pluginBusy ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
+                      <span>
+                        {pluginBusy
+                          ? locale === 'en'
+                            ? 'Installing…'
+                            : 'Установка…'
+                          : locale === 'en'
+                            ? 'Install'
+                            : 'Установить'}
+                      </span>
                     </button>
                   </div>
                 )}
-                <div className="voice-card-top-overlay">
-                  <span className="stream-live-pill">
-                    <span className="stream-live-dot" />
-                    <span>{locale === 'en' ? 'Your Screen' : 'Ваш экран'}</span>
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="voice-focus-action-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setHideLocalScreenPreview((v) => !v);
-                      }}
-                      title={
-                        hideLocalScreenPreview
-                          ? locale === 'en'
-                            ? 'Show preview'
-                            : 'Показать превью'
-                          : locale === 'en'
-                            ? 'Hide preview'
-                            : 'Скрыть превью'
-                      }
-                    >
-                      {hideLocalScreenPreview ? <Eye size={12.5} /> : <EyeOff size={12.5} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="voice-focus-action-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenScreenShare();
-                      }}
-                      title={locale === 'en' ? 'Stream quality' : 'Качество стрима'}
-                    >
-                      <SlidersHorizontal size={12.5} />
-                    </button>
-                    <button
-                      type="button"
-                      className="voice-focus-action-btn danger"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onStopScreenShare();
-                      }}
-                      title={locale === 'en' ? 'Stop screen share' : 'Остановить стрим'}
-                    >
-                      <Square size={11.5} />
-                    </button>
-                  </div>
-                </div>
               </div>
-            )}
 
-            {/* Participant Cards: Minimal Discord/Element overlay (name + mute/deafen ONLY) */}
-            {participants.map((p) => {
-              const camFeed = getParticipantCameraFeed(p);
-              const vol = peerVolumes[p.id] ?? 100;
-              const isVolOpen = !p.isSelf && volumeOpenId === p.id;
-              return (
-                <div
-                  key={p.id}
-                  className={`voice-full-card ${p.speaking && !p.muted ? 'speaking' : ''} ${
-                    camFeed ? 'has-video' : ''
-                  }`}
-                  onClick={() => {
-                    if (camFeed) {
-                      setFocusedFeedKey(camFeed.key);
-                    } else if (!p.isSelf) {
-                      setVolumeOpenId((curr) => (curr === p.id ? null : p.id));
-                    }
-                  }}
-                >
-                  {camFeed ? (
-                    <LiveVideoElement
-                      stream={camFeed.stream}
-                      className="voice-card-bg-video"
-                      mirror={camFeed.mirror}
+              {isViewingSelfStream && (
+                <>
+                  <div className="ytm-modal-divider">
+                    <span>{locale === 'en' ? 'or' : 'или'}</span>
+                  </div>
+                  <div className="ytm-add-option-block">
+                    <input
+                      ref={musicFileInputRef}
+                      type="file"
+                      accept="audio/*,.mp3,.flac,.ogg,.opus,.wav,.m4a"
+                      multiple
+                      hidden
+                      onChange={(e) => {
+                        handleAudioFileList(e.target.files);
+                        e.target.value = '';
+                      }}
                     />
-                  ) : (
-                    <div
-                      className={`voice-full-card-avatar ${
-                        p.speaking && !p.muted ? 'speaking' : ''
-                      }`}
+                    <button
+                      type="button"
+                      className="btn-ghost ytm-modal-file-btn"
+                      onClick={() => musicFileInputRef.current?.click()}
                     >
-                      <AvatarMark
-                        name={p.displayName}
-                        crystalSeed={p.crystalSeed}
-                        avatarUrl={p.avatarUrl}
-                        size={72}
-                        ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
-                      />
-                    </div>
-                  )}
-
-                  {renderConnectionBadge(p) && (
-                    <div className="voice-card-top-overlay">{renderConnectionBadge(p)}</div>
-                  )}
-
-                  <div className="voice-full-card-footer">
-                    <span className="voice-full-name-pill">
-                      <span>{p.displayName}</span>
-                      {p.isSelf && (
-                        <span className="voice-tile-self">
-                          {locale === 'en' ? 'You' : 'Вы'}
-                        </span>
-                      )}
-                    </span>
-
-                    {(p.deafened || p.muted) && (
-                      <span className="voice-full-status-pills">
-                        {p.deafened ? (
-                          <span
-                            className="voice-status-icon-pill danger"
-                            title={locale === 'en' ? 'Deafened' : 'Звук выключен'}
-                          >
-                            <HeadphoneOff size={12.5} />
-                          </span>
-                        ) : (
-                          <span
-                            className="voice-status-icon-pill muted"
-                            title={locale === 'en' ? 'Muted' : 'Микрофон выключен'}
-                          >
-                            <MicOff size={12.5} />
-                          </span>
-                        )}
+                      <Upload size={15} color="var(--gold-hover)" />
+                      <span>
+                        {locale === 'en'
+                          ? 'Choose audio files from device (MP3, FLAC, WAV, M4A)'
+                          : 'Выбрать аудиофайлы с устройства (MP3, FLAC, WAV, M4A)'}
                       </span>
-                    )}
+                    </button>
                   </div>
-
-                  {isVolOpen && (
-                    <div
-                      className="voice-full-volume-popover"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <Volume2 size={12} color="var(--gold-hover)" />
-                      <span>{vol}%</span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={200}
-                        step={5}
-                        value={vol}
-                        style={{ '--slider-pct': `${Math.min(100, vol / 2)}%` } as React.CSSProperties}
-                        onChange={(e) => onSetPeerVolume(p.id, Number(e.target.value))}
-                        className="rune-slider"
-                      />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-
-            {/* Companion Invite Card when sitting alone in a Guild Voice Channel */}
-            {isGuildVoiceChannel && participants.length === 1 && !hasScreenCards && (
-              <div className="voice-full-card voice-full-invite-card">
-                <div className="voice-invite-emblem">
-                  <UserPlus size={26} color="var(--gold-hover)" strokeWidth={1.6} />
-                </div>
-                <div className="voice-invite-caption">
-                  {locale === 'en'
-                    ? 'You are alone in this voice channel'
-                    : 'В голосовом канале пока никого нет'}
-                </div>
-                <button
-                  type="button"
-                  className="btn-ghost voice-invite-cta"
-                  onClick={() => setShowInvitePopover(true)}
-                >
-                  <UserPlus size={14} color="var(--gold-hover)" />
-                  <span>
-                    {locale === 'en'
-                      ? 'Invite to voice chat'
-                      : 'Пригласить в голосовой чат'}
-                  </span>
-                </button>
-              </div>
-            )}
+                </>
+              )}
+            </div>
           </div>
-        )}
-      </div>
-      </div>
+        </div>
+      )}
 
-      {/* YouTube Music–style Collapsed Mini-Player Bar above dock */}
-      {!outgoingCall && currentTrack && !musicStageExpanded && (
+      {/* YouTube Music–style Collapsed Mini-Player Bar (shown when hosting OR actively listening) */}
+      {!outgoingCall && audibleTrack && (
         <div className="ytm-minibar">
-          {/* Razor-thin 2px full-width progress bar along the top edge (YouTube Music style) */}
           <div className="ytm-minibar-progress-track">
-            <div className="ytm-minibar-progress-fill" style={{ width: `${progressPct}%` }} />
-            {canControlMusic && currentTrack.durationSec > 0 && (
+            <div className="ytm-minibar-progress-fill" style={{ width: `${audibleProgressPct}%` }} />
+            {audibleCanControl && audibleTrack.durationSec > 0 && (
               <input
                 type="range"
                 className="ytm-minibar-progress-input"
                 min={0}
-                max={currentTrack.durationSec}
+                max={audibleTrack.durationSec}
                 step={1}
-                value={Math.min(currentTrack.durationSec, Math.floor(livePositionSec))}
-                onChange={(e) => onMusicSeek(Number(e.target.value) * 1000)}
+                value={Math.min(audibleTrack.durationSec, Math.floor(audiblePosSec))}
+                onChange={(e) => onMusicSeek(audibleHostId, Number(e.target.value) * 1000)}
                 aria-label={locale === 'en' ? 'Seek track' : 'Перемотка трека'}
               />
             )}
@@ -1906,7 +2078,10 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
             <button
               type="button"
               className="ytm-minibar-info"
-              onClick={() => setShowMusicPanel((v) => !v)}
+              onClick={() => {
+                setSelectedDrawerHostId(audibleHostId);
+                setShowMusicPanel((v) => !v);
+              }}
               title={
                 showMusicPanel
                   ? locale === 'en'
@@ -1918,35 +2093,35 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
               }
             >
               <div className="ytm-minibar-art">
-                {currentTrack.thumbnailUrl ? (
-                  <img src={currentTrack.thumbnailUrl} alt="" />
+                {audibleTrack.thumbnailUrl ? (
+                  <img src={audibleTrack.thumbnailUrl} alt="" />
                 ) : (
                   <Music size={14} color="var(--gold-hover)" />
                 )}
               </div>
               <LiveMusicEqualizer
-                playing={Boolean(musicState?.playing)}
+                playing={Boolean(audibleSession?.playing)}
                 barCount={4}
                 variant="compact"
-                getBars={getMusicEqBars}
+                getBars={(c) => getMusicEqBars(audibleHostId, c)}
               />
               <div className="ytm-minibar-text">
-                <div className="ytm-minibar-title">{currentTrack.title}</div>
+                <div className="ytm-minibar-title">{audibleTrack.title}</div>
                 <div className="ytm-minibar-sub">
-                  {currentTrack.author} · {formatTrackTime(livePositionSec)}
-                  {currentTrack.durationSec > 0
-                    ? ` / ${formatTrackTime(currentTrack.durationSec)}`
+                  {audibleTrack.author} · {formatTrackTime(audiblePosSec)}
+                  {audibleTrack.durationSec > 0
+                    ? ` / ${formatTrackTime(audibleTrack.durationSec)}`
                     : ''}
                 </div>
               </div>
             </button>
 
-            {canControlMusic && (
+            {audibleCanControl && (
               <div className="ytm-minibar-controls">
                 <button
                   type="button"
                   className="ytm-icon-btn desktop-only-btn"
-                  onClick={onMusicPrevious}
+                  onClick={() => onMusicPrevious(audibleHostId)}
                   title={locale === 'en' ? 'Previous' : 'Назад'}
                 >
                   <SkipBack size={14} />
@@ -1954,9 +2129,9 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                 <button
                   type="button"
                   className="ytm-play-circle small"
-                  onClick={onMusicTogglePlay}
+                  onClick={() => onMusicTogglePlay(audibleHostId)}
                   title={
-                    musicState?.playing
+                    audibleSession?.playing
                       ? locale === 'en'
                         ? 'Pause'
                         : 'Пауза'
@@ -1965,13 +2140,13 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                         : 'Воспроизвести'
                   }
                 >
-                  {musicState?.playing ? <Pause size={13.5} /> : <Play size={13.5} />}
+                  {audibleSession?.playing ? <Pause size={13.5} /> : <Play size={13.5} />}
                 </button>
-                {(musicState?.queue.length ?? 0) > 0 && (
+                {(audibleSession?.queue.length ?? 0) > 1 && (
                   <button
                     type="button"
                     className="ytm-icon-btn"
-                    onClick={onMusicNext}
+                    onClick={() => onMusicNext(audibleHostId)}
                     title={locale === 'en' ? 'Next' : 'Далее'}
                   >
                     <SkipForward size={14} />
@@ -1981,11 +2156,24 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
             )}
 
             <div className="ytm-minibar-right">
-              {renderVolumeControls(true)}
+              {renderVolumeControls(true, !audibleIsLocal)}
+              {!audibleIsLocal && (
+                <button
+                  type="button"
+                  className="ytm-icon-btn muted"
+                  onClick={() => onListenMusicHost(null)}
+                  title={locale === 'en' ? 'Stop listening' : 'Отключиться от музыки'}
+                >
+                  <X size={14} />
+                </button>
+              )}
               <button
                 type="button"
                 className="ytm-icon-btn"
-                onClick={() => setShowMusicPanel((v) => !v)}
+                onClick={() => {
+                  setSelectedDrawerHostId(audibleHostId);
+                  setShowMusicPanel((v) => !v);
+                }}
                 aria-label={
                   showMusicPanel
                     ? locale === 'en'
@@ -2003,7 +2191,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
         </div>
       )}
 
-      {/* Bottom Floating Control Dock (Discord / Element Call: core controls, zero duplicates) */}
+      {/* Bottom Floating Control Dock */}
       <footer className="voice-full-dock">
         <div className="voice-dock-side" ref={inviteMenuRef} style={{ position: 'relative' }}>
           {!outgoingCall && (
@@ -2129,25 +2317,20 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
               </button>
               <button
                 type="button"
-                className={`voice-dock-btn ${showMusicPanel || Boolean(currentTrack) ? 'active-gold' : ''}`}
+                className={`voice-dock-btn ${
+                  showMusicPanel || Boolean(localMusicState?.current) || Boolean(listenedMusicHostId)
+                    ? 'active-gold'
+                    : ''
+                }`}
                 onClick={handleDockMusicClick}
                 title={
-                  isMusicHost && currentTrack
+                  localMusicState?.current && !showMusicPanel && !listenedMusicHostId
                     ? locale === 'en'
                       ? 'Stop audio sharing'
                       : 'Остановить трансляцию музыки'
                     : locale === 'en'
-                      ? 'Audio Share (Music)'
-                      : 'Совместная музыка'
-                }
-                aria-label={
-                  isMusicHost && currentTrack
-                    ? locale === 'en'
-                      ? 'Stop audio sharing'
-                      : 'Остановить трансляцию музыки'
-                    : locale === 'en'
-                      ? 'Audio Share (Music)'
-                      : 'Совместная музыка'
+                      ? 'Music queue & streams'
+                      : 'Музыка и очередь'
                 }
               >
                 <Music size={17} />

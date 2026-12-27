@@ -282,10 +282,24 @@ impl NodeHttpClient {
         identity: &IdentityKeyPair,
         recipient: &RuneId,
     ) -> Result<Vec<RemoteEphemeralRelayPacket>, DaemonError> {
+        self.poll_ephemeral_relay_with_presence(node, identity, recipient, true)
+            .await
+    }
+
+    pub async fn poll_ephemeral_relay_with_presence(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        recipient: &RuneId,
+        announce_self: bool,
+    ) -> Result<Vec<RemoteEphemeralRelayPacket>, DaemonError> {
         let base = Self::base_url(node)?;
         self.check_backoff(&base)?;
         let path = format!("/v1/relay/{}/poll", recipient.to_hex());
-        let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        let mut headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        if !announce_self {
+            headers.insert("x-rune-presence", "invisible".parse().unwrap());
+        }
         let resp = self
             .http
             .get(format!("{base}{path}"))
@@ -303,10 +317,14 @@ impl NodeHttpClient {
     pub fn prepare_presence_query(
         identity: &IdentityKeyPair,
         peers: &[RuneId],
+        announce_self: bool,
     ) -> Result<(HeaderMap, Vec<u8>), DaemonError> {
         let path = "/v1/presence/query";
-        let body = serde_json::to_vec(&serde_json::json!({ "rune_ids": peers }))
-            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "rune_ids": peers,
+            "announce_self": announce_self
+        }))
+        .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
         let headers = Self::signed_headers(identity, "POST", path, &body, None)?;
         Ok((headers, body))
     }

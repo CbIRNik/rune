@@ -546,18 +546,18 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
         <div className="setting-row">
           <div>
             <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
-              {locale === 'en' ? 'Echo Cancellation (Calls)' : 'Эхоподавление в звонках'}
+              {locale === 'en' ? 'Hardware Echo Cancellation (Speakers Only)' : 'Аппаратное эхоподавление (только для динамиков)'}
             </div>
             <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>
               {locale === 'en'
-                ? 'Always disabled for voice notes so macOS/Bluetooth mics stay in high-fidelity 48 kHz mode.'
-                : 'Для голосовых сообщений всегда отключено, чтобы Bluetooth и macOS не сбрасывали качество в телефонный режим.'}
+                ? 'Off by default so macOS, Android, and Bluetooth headsets stay in crisp Hi-Fi audio without telephone "barrel" filtering. Enable only when speaking through loudspeakers.'
+                : 'Выключено по умолчанию, чтобы macOS, Android и Bluetooth-наушники не включали телефонный «эффект бочки». Включайте только при разговоре через громкие динамики без наушников.'}
             </div>
           </div>
           <button
             type="button"
             className={settings.echoCancellationInCalls ? 'btn-primary' : 'btn-ghost'}
-            style={{ height: 28, fontSize: 12, flexShrink: 0 }}
+            style={{ height: 30, fontSize: 12, flexShrink: 0 }}
             onClick={() =>
               onChange({ echoCancellationInCalls: !settings.echoCancellationInCalls })
             }
@@ -744,6 +744,27 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
               onChange={(e) => setTurnPass(e.target.value)}
               placeholder={locale === 'en' ? 'Credential' : 'Пароль'}
             />
+          </div>
+          <div className="setting-row" style={{ marginTop: 10 }}>
+            <div>
+              <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>
+                {locale === 'en' ? 'Hide IP in Calls (TURN Relay Only)' : 'Скрывать IP в звонках (только через TURN)'}
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                {locale === 'en'
+                  ? 'Forces all WebRTC voice/video media through your TURN server so call peers never see your real IP.'
+                  : 'Пускает весь медиатрафик WebRTC строго через ваш TURN-сервер, чтобы участники звонка не видели ваш реальный IP.'}
+              </div>
+            </div>
+            <button
+              type="button"
+              className={settings.forceTurnRelay ? 'btn-primary' : 'btn-ghost'}
+              style={{ height: 30, fontSize: 12, flexShrink: 0 }}
+              disabled={!turnUrl.trim() && !settings.turnServerUrl}
+              onClick={() => onChange({ forceTurnRelay: !settings.forceTurnRelay })}
+            >
+              {settings.forceTurnRelay ? t('on') : t('off')}
+            </button>
           </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 8 }}>
             <button

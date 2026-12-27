@@ -170,6 +170,12 @@ pub struct DaemonEngine {
     peer_addrs: HashMap<RuneId, EndpointAddr>,
     /// Rate-limits periodic `UserProfileCard` background fetches per `RuneId` (seconds).
     profile_fetch_ts: HashMap<RuneId, i64>,
+    /// IP-privacy safeguard (default `true`): never announce local/public `iroh` `SocketAddr`s
+    /// to peers and never dial peer IPs directly — route all E2EE P2P control/DM frames strictly
+    /// through `rune-node` RAM-only ephemeral relays.
+    hide_ip_relay_only: bool,
+    /// When `true` (user picked "Invisible" status), omit self from RAM-only online presence heartbeats.
+    invisible_status: bool,
     p2p_bind_addr: Option<SocketAddr>,
     events_tx: broadcast::Sender<DaemonEvent>,
     updater: DaemonUpdater,
@@ -199,6 +205,8 @@ impl DaemonEngine {
             voice_session_seq: 0,
             peer_addrs: HashMap::new(),
             profile_fetch_ts: HashMap::new(),
+            hide_ip_relay_only: true,
+            invisible_status: false,
             p2p_bind_addr,
             events_tx,
             updater,
@@ -224,8 +232,9 @@ impl DaemonEngine {
         self.ephemeral_super_secret_chats.values().cloned().collect()
     }
 
-    /// Pre-signs a lock-free RAM-only presence query for `peers` across all external known nodes.
-    /// Avoids cloning private keys or holding `Mutex<DaemonEngine>` across network I/O.
+    /// Pre-signs a lock-free RAM-only presence query for `peers` across ALL external known nodes,
+    /// friends' routing hint nodes, and guild home nodes so presence resolves immediately even
+    /// before peers have exchanged any message or P2P handshake.
     pub fn prepare_presence_query(
         &self,
         peers: &[RuneId],
@@ -234,23 +243,57 @@ impl DaemonEngine {
             .profiles
             .active_session()
             .ok_or(DaemonError::ProfileLocked)?;
-        let mut nodes: Vec<NodeEndpoint> = s
+        let mut nodes: Vec<NodeEndpoint> = Vec::new();
+        let push_unique = |list: &mut Vec<NodeEndpoint>, ep: &NodeEndpoint| {
+            let Some(url) = ep.api_url.as_deref() else {
+                return;
+            };
+            let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if norm.is_empty() {
+                return;
+            }
+            if !list.iter().any(|existing| {
+                existing.node_id == ep.node_id
+                    || existing
+                        .api_url
+                        .as_deref()
+                        .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase() == norm)
+                        .unwrap_or(false)
+            }) {
+                list.push(ep.clone());
+            }
+        };
+        for n in s
             .social_graph
             .known_nodes
             .iter()
-            .filter(|n| !is_loopback_node(n) && n.api_url.is_some())
-            .cloned()
-            .collect();
-        if nodes.is_empty() {
-            nodes = s
-                .social_graph
-                .known_nodes
-                .iter()
-                .filter(|n| n.api_url.is_some())
-                .cloned()
-                .collect();
+            .filter(|n| !is_loopback_node(n))
+        {
+            push_unique(&mut nodes, n);
         }
-        let (headers, body) = NodeHttpClient::prepare_presence_query(&s.identity, peers)?;
+        for peer in peers {
+            if let Some(f) = s.social_graph.friends.get(peer) {
+                for n in f.routing_hints.iter().filter(|n| !is_loopback_node(n)) {
+                    push_unique(&mut nodes, n);
+                }
+            }
+        }
+        for g in s.social_graph.guilds.values() {
+            if !is_loopback_node(&g.primary_node) {
+                push_unique(&mut nodes, &g.primary_node);
+            }
+            for bn in g.backup_nodes.iter().filter(|n| !is_loopback_node(n)) {
+                push_unique(&mut nodes, bn);
+            }
+        }
+        if nodes.is_empty() {
+            for n in &s.social_graph.known_nodes {
+                push_unique(&mut nodes, n);
+            }
+        }
+        let announce_self = !self.invisible_status;
+        let (headers, body) =
+            NodeHttpClient::prepare_presence_query(&s.identity, peers, announce_self)?;
         let mut local_online = Vec::new();
         for peer in peers {
             if self
@@ -287,10 +330,59 @@ impl DaemonEngine {
         self.updater.settings_event()
     }
 
-    pub async fn save_client_prefs(&self, prefs_json: &str) -> Result<(), DaemonError> {
+    fn apply_runtime_privacy_prefs_from_json(&mut self, prefs_json: &str) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(prefs_json) {
+            if let Some(hide_ip) = val.get("hideIpViaRelay").and_then(|v| v.as_bool()) {
+                self.hide_ip_relay_only = hide_ip;
+                if hide_ip {
+                    self.peer_addrs.clear();
+                }
+            }
+            if let Some(invis) = val.get("invisibleStatus").and_then(|v| v.as_bool()) {
+                self.invisible_status = invis;
+            }
+        }
+    }
+
+    pub async fn save_client_prefs(&mut self, prefs_json: &str) -> Result<(), DaemonError> {
+        let was_invisible = self.invisible_status;
+        self.apply_runtime_privacy_prefs_from_json(prefs_json);
         self.profiles
             .save_client_prefs_json(prefs_json, unix_now())
-            .await
+            .await?;
+        // If user just switched into Invisible mode, immediately wipe RAM-only presence on nodes.
+        if self.invisible_status && !was_invisible {
+            self.clear_own_presence_now().await;
+        }
+        Ok(())
+    }
+
+    async fn clear_own_presence_now(&self) {
+        let clear_ctx = self.profiles.active_session().and_then(|s| {
+            let my_id = s.identity.rune_id();
+            let nodes: Vec<NodeEndpoint> = s
+                .social_graph
+                .known_nodes
+                .iter()
+                .filter(|n| !is_loopback_node(n) && n.api_url.is_some())
+                .cloned()
+                .collect();
+            let (path, headers) =
+                NodeHttpClient::prepare_clear_presence(&s.identity, &my_id).ok()?;
+            Some((nodes, path, headers))
+        });
+        if let Some((nodes, path, headers)) = clear_ctx {
+            let client = self.node_client.clone();
+            let futs = nodes.into_iter().map(|node| {
+                let c = client.clone();
+                let p = path.clone();
+                let h = headers.clone();
+                async move {
+                    let _ = c.clear_presence_presigned(&node, &p, h).await;
+                }
+            });
+            let _ = tokio::time::timeout(Duration::from_millis(900), join_all(futs)).await;
+        }
     }
 
     pub async fn load_client_prefs(&self) -> Result<Option<String>, DaemonError> {
@@ -433,7 +525,16 @@ impl DaemonEngine {
         self.p2p.as_ref().map(|p| p.endpoint_addr())
     }
 
+    pub fn set_hide_ip_relay_only(&mut self, hide_ip: bool) {
+        self.hide_ip_relay_only = hide_ip;
+        if hide_ip {
+            self.peer_addrs.clear();
+        }
+    }
+
     pub fn register_peer_addr(&mut self, peer: RuneId, addr: EndpointAddr) {
+        // Explicit manual/test registration enables direct iroh P2P for this engine instance.
+        self.hide_ip_relay_only = false;
         self.peer_addrs.insert(peer, addr);
     }
 
@@ -477,6 +578,13 @@ impl DaemonEngine {
             self.updater.set_settings(parsed);
         } else {
             self.updater.reset_to_default_settings();
+        }
+
+        // Default IP protection ON (`hide_ip_relay_only = true`) and visible presence unless prefs override.
+        self.hide_ip_relay_only = true;
+        self.invisible_status = false;
+        if let Ok(Some(raw_prefs)) = self.profiles.load_client_prefs_json().await {
+            self.apply_runtime_privacy_prefs_from_json(&raw_prefs);
         }
 
         self.mls_groups.clear();
@@ -1198,7 +1306,9 @@ impl DaemonEngine {
             )
         };
         self.profiles.save_active_social_graph(now).await?;
-        if let Some(addr) = peer_p2p_addr {
+        if !self.hide_ip_relay_only
+            && let Some(addr) = peer_p2p_addr
+        {
             self.peer_addrs.insert(friend_id, addr);
         }
 
@@ -1277,6 +1387,10 @@ impl DaemonEngine {
     }
 
     async fn announce_my_endpoint_to_peer(&mut self, peer: &RuneId) {
+        if self.hide_ip_relay_only {
+            // IP-protection active: NEVER publish local or public iroh socket addresses to peers.
+            return;
+        }
         let Some(addr_json) = self.p2p_addr().and_then(|a| serde_json::to_string(&a).ok()) else {
             return;
         };
@@ -1290,9 +1404,9 @@ impl DaemonEngine {
         .await;
     }
 
-    /// Sends a signed `PeerWireRequest` over direct `iroh` QUIC first; if direct UDP punching
-    /// is unavailable (e.g. symmetric NAT), falls back to a shared node's strictly RAM-only
-    /// ephemeral relay (NEVER written to SQLite/disk; enforces live recipient heartbeat when `require_online_relay == true`).
+    /// Sends a signed `PeerWireRequest` over direct `iroh` QUIC when IP-hiding relay mode is
+    /// disabled; otherwise routes strictly through a shared node's RAM-only E2EE ephemeral relay
+    /// (NEVER written to SQLite/disk; never reveals peer IP addresses!).
     async fn send_peer_wire_request_direct_or_relay(
         &mut self,
         peer: &RuneId,
@@ -1300,7 +1414,8 @@ impl DaemonEngine {
         require_online_relay: bool,
         preferred_node: Option<&NodeEndpoint>,
     ) -> Result<(), DaemonError> {
-        if let (Some(p2p), Some(addr)) = (self.p2p.as_ref(), self.peer_addrs.get(peer).cloned())
+        if !self.hide_ip_relay_only
+            && let (Some(p2p), Some(addr)) = (self.p2p.as_ref(), self.peer_addrs.get(peer).cloned())
             && matches!(
                 tokio::time::timeout(
                     std::time::Duration::from_millis(600),
@@ -1492,6 +1607,9 @@ impl DaemonEngine {
                 sign_peer_chat_control(&s.identity, peer, &control, now)?,
             )
         };
+        // Delivery/Read receipts queue in the RAM-only relay even if the sender hasn't polled yet;
+        // other controls (like `GroupEnvelope`) require live online relay so offline peers fall back to Mailbox!
+        let require_online = !matches!(control, PeerChatControlKind::DeliveryReceipt { .. });
         let req = PeerWireRequest::ChatControl {
             sender_rune_id: my_id,
             recipient_rune_id: *peer,
@@ -1499,7 +1617,7 @@ impl DaemonEngine {
             timestamp: now,
             signature: sig,
         };
-        self.send_peer_wire_request_direct_or_relay(peer, &req, true, preferred_node)
+        self.send_peer_wire_request_direct_or_relay(peer, &req, require_online, preferred_node)
             .await
     }
 
@@ -3180,20 +3298,22 @@ impl DaemonEngine {
             }
         }
 
-        // 2. Best-effort direct P2P broadcast bounded tightly so unreachable NAT peers never block.
-        let peers: Vec<RuneId> = self.peer_addrs.keys().copied().collect();
-        if !peers.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_millis(450), async {
-                for peer in peers {
-                    let _ = self
-                        .send_peer_chat_control(
-                            &peer,
-                            PeerChatControlKind::VoiceStateUpdate(Box::new(state.clone())),
-                        )
-                        .await;
-                }
-            })
-            .await;
+        // 2. Best-effort direct P2P broadcast ONLY when IP-protection relay-only mode is disabled.
+        if !self.hide_ip_relay_only {
+            let peers: Vec<RuneId> = self.peer_addrs.keys().copied().collect();
+            if !peers.is_empty() {
+                let _ = tokio::time::timeout(Duration::from_millis(450), async {
+                    for peer in peers {
+                        let _ = self
+                            .send_peer_chat_control(
+                                &peer,
+                                PeerChatControlKind::VoiceStateUpdate(Box::new(state.clone())),
+                            )
+                            .await;
+                    }
+                })
+                .await;
+            }
         }
 
         let _ = self.events_tx.send(DaemonEvent::VoiceStateUpdated {
@@ -5468,7 +5588,8 @@ impl DaemonEngine {
                     }
                 }
                 BlobLocation::Peer(_) => {
-                    if let (Some(peer_id), Some(p2p)) = (peer_owner, self.p2p.as_ref())
+                    if !self.hide_ip_relay_only
+                        && let (Some(peer_id), Some(p2p)) = (peer_owner, self.p2p.as_ref())
                         && let Some(addr) = self.peer_addrs.get(peer_id).cloned()
                         && let Ok(PeerWireResponse::BlobData(ct)) = p2p
                             .send_request(addr, &PeerWireRequest::FetchP2pBlob { blob_id: ext.blob_id })
@@ -7225,7 +7346,7 @@ impl DaemonEngine {
                 Ok(None)
             }
             PeerChatControlKind::PeerEndpointAnnounce { endpoint_addr_json } => {
-                if !is_friend {
+                if !is_friend || self.hide_ip_relay_only {
                     return Ok(None);
                 }
                 if let Ok(addr) = serde_json::from_str::<EndpointAddr>(&endpoint_addr_json) {
@@ -7360,13 +7481,14 @@ impl DaemonEngine {
                 .ok_or(DaemonError::ProfileLocked)?;
             (s.profile_id, s.identity.rune_id())
         };
+        let announce_self = !self.invisible_status;
         let res = {
             let s = self
                 .profiles
                 .active_session()
                 .ok_or(DaemonError::ProfileLocked)?;
             self.node_client
-                .poll_ephemeral_relay(node, &s.identity, &my_id)
+                .poll_ephemeral_relay_with_presence(node, &s.identity, &my_id, announce_self)
                 .await
         };
         let packets = match self.handle_node_result(res).await {

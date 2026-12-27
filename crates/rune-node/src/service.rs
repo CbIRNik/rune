@@ -42,7 +42,7 @@ pub const DOMAIN_NODE_AUTH: &[u8] = b"rune:v1:node-auth:";
 const MLS_ENVELOPE_FRAMING_OVERHEAD: usize = 16 * 1024;
 /// Strictly RAM-only ephemeral relay limits (ZERO disk/SQLite writes for Shadow/Secret/SuperSecret!).
 const EPHEMERAL_RELAY_TTL_SECS: i64 = 60;
-const EPHEMERAL_RELAY_ONLINE_WINDOW_SECS: i64 = 30;
+const EPHEMERAL_RELAY_ONLINE_WINDOW_SECS: i64 = 65;
 const MAX_PRESENCE_QUERY_PEERS: usize = 256;
 const EPHEMERAL_RELAY_MAX_PACKET_BYTES: usize = 1024 * 1024; // 1 MiB
 const EPHEMERAL_RELAY_MAX_PER_USER: usize = 64;
@@ -1186,6 +1186,17 @@ impl NodeService {
         recipient: &RuneId,
         now: i64,
     ) -> Result<Vec<EphemeralRelayPacket>, NodeError> {
+        self.poll_ephemeral_relay_with_presence(requester, recipient, true, now)
+            .await
+    }
+
+    pub async fn poll_ephemeral_relay_with_presence(
+        &self,
+        requester: &RuneId,
+        recipient: &RuneId,
+        announce_self: bool,
+        now: i64,
+    ) -> Result<Vec<EphemeralRelayPacket>, NodeError> {
         self.ensure_relay_enabled()?;
         self.ensure_not_tombstoned(requester).await?;
         if requester != recipient {
@@ -1196,7 +1207,11 @@ impl NodeService {
 
         let mut state = self.ephemeral_relay.lock().await;
         state.prune(now);
-        state.last_poll.insert(*recipient, now);
+        if announce_self {
+            state.last_poll.insert(*recipient, now);
+        } else {
+            state.last_poll.remove(recipient);
+        }
         let packets = state
             .queues
             .remove(recipient)
@@ -1223,7 +1238,7 @@ impl NodeService {
     }
 
     /// Returns the strictly RAM-only subset of `peers` currently active on this node
-    /// (polled ephemeral relay within `EPHEMERAL_RELAY_ONLINE_WINDOW_SECS` OR active in a voice room).
+    /// (polled ephemeral relay or presence within `EPHEMERAL_RELAY_ONLINE_WINDOW_SECS` OR active in a voice room).
     /// Zero SQLite / disk writes and zero historical `last_seen` timestamps.
     pub async fn query_online_presence(
         &self,
@@ -1231,9 +1246,27 @@ impl NodeService {
         peers: &[RuneId],
         now: i64,
     ) -> Result<Vec<RuneId>, NodeError> {
+        self.query_online_presence_with_announce(requester, peers, true, now)
+            .await
+    }
+
+    pub async fn query_online_presence_with_announce(
+        &self,
+        requester: &RuneId,
+        peers: &[RuneId],
+        announce_self: bool,
+        now: i64,
+    ) -> Result<Vec<RuneId>, NodeError> {
         self.ensure_not_tombstoned(requester).await?;
         let mut relay_state = self.ephemeral_relay.lock().await;
         relay_state.prune(now);
+        // Register requester's live RAM-only heartbeat immediately on presence query so friends
+        // sharing a node see each other online right away without needing a prior message/connection.
+        if announce_self {
+            relay_state.last_poll.insert(*requester, now);
+        } else {
+            relay_state.last_poll.remove(requester);
+        }
         let mut voice_state = self.live_voice.lock().await;
         voice_state.prune(now);
 

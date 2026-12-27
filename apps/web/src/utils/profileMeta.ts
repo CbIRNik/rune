@@ -144,6 +144,8 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
 export interface EncryptedClientPrefs {
   advancedMode: boolean;
   privacyModesEnabled: boolean;
+  hideIpViaRelay: boolean;
+  invisibleStatus: boolean;
   antiSpyBlurDefault: boolean;
   notificationSettings: NotificationSettings;
   streamConfig: ScreenStreamConfig;
@@ -156,6 +158,8 @@ export interface EncryptedClientPrefs {
 export const DEFAULT_CLIENT_PREFS: EncryptedClientPrefs = {
   advancedMode: false,
   privacyModesEnabled: false,
+  hideIpViaRelay: true,
+  invisibleStatus: false,
   antiSpyBlurDefault: true,
   notificationSettings: DEFAULT_NOTIFICATION_SETTINGS,
   streamConfig: DEFAULT_SCREEN_STREAM_CONFIG,
@@ -195,6 +199,10 @@ export function parseEncryptedClientPrefs(
         typeof parsed.advancedMode === 'boolean' ? parsed.advancedMode : false,
       privacyModesEnabled:
         typeof parsed.privacyModesEnabled === 'boolean' ? parsed.privacyModesEnabled : false,
+      hideIpViaRelay:
+        typeof parsed.hideIpViaRelay === 'boolean' ? parsed.hideIpViaRelay : true,
+      invisibleStatus:
+        typeof parsed.invisibleStatus === 'boolean' ? parsed.invisibleStatus : false,
       antiSpyBlurDefault:
         typeof parsed.antiSpyBlurDefault === 'boolean' ? parsed.antiSpyBlurDefault : true,
       notificationSettings: {
@@ -329,24 +337,29 @@ function getVoiceSoundEngine(): { ctx: AudioContext; bus: AudioNode } | null {
   if (!AudioCtx) return null;
   if (!sharedVoiceSoundCtx || sharedVoiceSoundCtx.state === 'closed') {
     const ctx = new AudioCtx();
-    // Clean high-pass + gentle limiter bus so every cue sounds crisp, punchy, and distortion-free
-    // across laptop speakers, headphones, and mobile phones.
+    // Warm melodic bus: gentle low-pass rounds off harsh digital beeps while high-pass keeps clarity.
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
-    hp.frequency.value = 180;
+    hp.frequency.value = 110;
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 2600;
+    lp.Q.value = 0.65;
 
     const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -14;
-    comp.knee.value = 12;
-    comp.ratio.value = 4;
-    comp.attack.value = 0.002;
-    comp.release.value = 0.09;
+    comp.threshold.value = -16;
+    comp.knee.value = 16;
+    comp.ratio.value = 3;
+    comp.attack.value = 0.006;
+    comp.release.value = 0.12;
 
     const master = ctx.createGain();
     master.gain.value = 1.0;
 
     master.connect(hp);
-    hp.connect(comp);
+    hp.connect(lp);
+    lp.connect(comp);
     comp.connect(ctx.destination);
 
     sharedVoiceSoundCtx = ctx;
@@ -358,18 +371,19 @@ function getVoiceSoundEngine(): { ctx: AudioContext; bus: AudioNode } | null {
   return sharedSoundBus ? { ctx: sharedVoiceSoundCtx, bus: sharedSoundBus } : null;
 }
 
-interface CrispToneStep {
+interface MelodicToneStep {
   freq: number;
   endFreq?: number;
   delay: number;
   dur: number;
   gain: number;
+  attack?: number;
   type?: OscillatorType;
-  /** Optional 2nd harmonic shimmer (0..0.5) for crystalline clarity. */
+  /** Subtle warm overtone shimmer (0..0.25) for marimba/kalimba fullness without harshness. */
   harmonic?: number;
 }
 
-function playCrispCueSteps(steps: CrispToneStep[]): void {
+function playMelodicCueSteps(steps: MelodicToneStep[]): void {
   try {
     const eng = getVoiceSoundEngine();
     if (!eng) return;
@@ -379,24 +393,24 @@ function playCrispCueSteps(steps: CrispToneStep[]): void {
     for (const step of steps) {
       const startAt = now + step.delay;
       const endAt = startAt + step.dur;
+      const attack = Math.min(step.dur * 0.35, step.attack ?? 0.011);
 
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
-      osc.type = step.type ?? 'triangle';
+      osc.type = step.type ?? 'sine';
       osc.frequency.setValueAtTime(step.freq, startAt);
       if (step.endFreq && step.endFreq !== step.freq) {
         osc.frequency.exponentialRampToValueAtTime(step.endFreq, endAt);
       }
 
-      // Snappy 3 ms attack + clean exponential decay for crisp, unmistakable definition
       g.gain.setValueAtTime(0.0001, startAt);
-      g.gain.linearRampToValueAtTime(step.gain, startAt + 0.003);
+      g.gain.linearRampToValueAtTime(step.gain, startAt + attack);
       g.gain.exponentialRampToValueAtTime(0.0001, endAt);
 
       osc.connect(g);
       g.connect(bus);
       osc.start(startAt);
-      osc.stop(endAt + 0.015);
+      osc.stop(endAt + 0.02);
 
       if (step.harmonic && step.harmonic > 0) {
         const overtone = ctx.createOscillator();
@@ -407,12 +421,12 @@ function playCrispCueSteps(steps: CrispToneStep[]): void {
           overtone.frequency.exponentialRampToValueAtTime(step.endFreq * 2, endAt);
         }
         og.gain.setValueAtTime(0.0001, startAt);
-        og.gain.linearRampToValueAtTime(step.gain * step.harmonic, startAt + 0.0025);
-        og.gain.exponentialRampToValueAtTime(0.0001, startAt + step.dur * 0.72);
+        og.gain.linearRampToValueAtTime(step.gain * step.harmonic, startAt + attack * 0.9);
+        og.gain.exponentialRampToValueAtTime(0.0001, startAt + step.dur * 0.62);
         overtone.connect(og);
         og.connect(bus);
         overtone.start(startAt);
-        overtone.stop(endAt + 0.015);
+        overtone.stop(endAt + 0.02);
       }
     }
   } catch {
@@ -420,31 +434,32 @@ function playCrispCueSteps(steps: CrispToneStep[]): void {
   }
 }
 
-/** Plays a crisp crystalline WebAudio notification chime (message, whisper, or call). */
+/** Plays a warm, melodic acoustic WebAudio notification chime (message, whisper, or call). */
 export function playNotificationChime(kind: 'message' | 'whisper' | 'call' = 'message'): void {
   if (kind === 'call') {
-    playCrispCueSteps([
-      { freq: 659.25, delay: 0, dur: 0.14, gain: 0.2, type: 'triangle', harmonic: 0.35 },
-      { freq: 880.0, delay: 0.11, dur: 0.14, gain: 0.22, type: 'triangle', harmonic: 0.35 },
-      { freq: 1174.66, delay: 0.22, dur: 0.26, gain: 0.2, type: 'sine', harmonic: 0.3 },
+    // Soft warm major-9th harp arpeggio
+    playMelodicCueSteps([
+      { freq: 440.0, delay: 0, dur: 0.24, gain: 0.16, attack: 0.012, harmonic: 0.15 },
+      { freq: 554.37, delay: 0.09, dur: 0.24, gain: 0.17, attack: 0.012, harmonic: 0.15 },
+      { freq: 659.25, delay: 0.18, dur: 0.34, gain: 0.18, attack: 0.014, harmonic: 0.12 },
     ]);
     return;
   }
   if (kind === 'whisper') {
-    playCrispCueSteps([
-      { freq: 739.99, delay: 0, dur: 0.11, gain: 0.16, type: 'sine', harmonic: 0.3 },
-      { freq: 1108.73, delay: 0.085, dur: 0.19, gain: 0.17, type: 'sine', harmonic: 0.25 },
+    playMelodicCueSteps([
+      { freq: 523.25, delay: 0, dur: 0.16, gain: 0.13, attack: 0.012, harmonic: 0.1 },
+      { freq: 659.25, delay: 0.08, dur: 0.24, gain: 0.14, attack: 0.014, harmonic: 0.08 },
     ]);
     return;
   }
-  // Crisp glass-bell two-note message chime
-  playCrispCueSteps([
-    { freq: 880.0, delay: 0, dur: 0.1, gain: 0.17, type: 'triangle', harmonic: 0.35 },
-    { freq: 1318.51, delay: 0.075, dur: 0.2, gain: 0.18, type: 'sine', harmonic: 0.28 },
+  // Gentle marimba two-note message chime (G5 -> B5)
+  playMelodicCueSteps([
+    { freq: 587.33, delay: 0, dur: 0.16, gain: 0.15, attack: 0.01, harmonic: 0.14 },
+    { freq: 783.99, delay: 0.075, dur: 0.28, gain: 0.16, attack: 0.012, harmonic: 0.1 },
   ]);
 }
 
-/** Plays crisp, zero-latency Discord-style WebAudio cues for voice room lifecycle events. */
+/** Plays warm melodic voice-room cues + classic Discord-style mute/unmute double-pops. */
 export function playVoiceSound(
   kind:
     | 'join'
@@ -457,49 +472,61 @@ export function playVoiceSound(
     | 'ring_outgoing'
     | 'ring_incoming',
 ): void {
-  const specs: Record<typeof kind, CrispToneStep[]> = {
+  const specs: Record<typeof kind, MelodicToneStep[]> = {
+    // Warm ascending major triad (C5 -> E5 -> G5)
     join: [
-      { freq: 587.33, delay: 0, dur: 0.1, gain: 0.2, type: 'triangle', harmonic: 0.35 },
-      { freq: 880.0, delay: 0.07, dur: 0.18, gain: 0.22, type: 'triangle', harmonic: 0.3 },
+      { freq: 523.25, delay: 0, dur: 0.18, gain: 0.17, attack: 0.01, harmonic: 0.14 },
+      { freq: 659.25, delay: 0.065, dur: 0.2, gain: 0.18, attack: 0.01, harmonic: 0.12 },
+      { freq: 783.99, delay: 0.13, dur: 0.28, gain: 0.16, attack: 0.012, harmonic: 0.1 },
     ],
+    // Warm descending gentle fifth (G5 -> D5 -> C5)
     leave: [
-      { freq: 659.25, delay: 0, dur: 0.1, gain: 0.2, type: 'triangle', harmonic: 0.25 },
-      { freq: 392.0, delay: 0.075, dur: 0.19, gain: 0.2, type: 'triangle', harmonic: 0.2 },
+      { freq: 659.25, delay: 0, dur: 0.16, gain: 0.16, attack: 0.01, harmonic: 0.1 },
+      { freq: 493.88, delay: 0.075, dur: 0.18, gain: 0.16, attack: 0.01, harmonic: 0.08 },
+      { freq: 392.0, delay: 0.15, dur: 0.26, gain: 0.15, attack: 0.012, harmonic: 0.06 },
     ],
+    // Soft pleasant fifth when a friend enters the voice room
     peer_join: [
-      { freq: 783.99, delay: 0, dur: 0.085, gain: 0.16, type: 'triangle', harmonic: 0.32 },
-      { freq: 1174.66, delay: 0.065, dur: 0.14, gain: 0.18, type: 'sine', harmonic: 0.25 },
+      { freq: 493.88, delay: 0, dur: 0.15, gain: 0.14, attack: 0.01, harmonic: 0.12 },
+      { freq: 739.99, delay: 0.075, dur: 0.24, gain: 0.15, attack: 0.012, harmonic: 0.1 },
     ],
+    // Soft warm downward fourth when a friend leaves
     peer_leave: [
-      { freq: 587.33, delay: 0, dur: 0.085, gain: 0.16, type: 'triangle', harmonic: 0.22 },
-      { freq: 440.0, delay: 0.065, dur: 0.15, gain: 0.16, type: 'sine', harmonic: 0.18 },
+      { freq: 523.25, delay: 0, dur: 0.14, gain: 0.13, attack: 0.01, harmonic: 0.08 },
+      { freq: 392.0, delay: 0.075, dur: 0.22, gain: 0.13, attack: 0.012, harmonic: 0.06 },
     ],
+    // Classic Discord-style Mute: crisp soft low descending double-pluck (ba-dum down)
     mute: [
-      { freq: 480, endFreq: 270, delay: 0, dur: 0.068, gain: 0.19, type: 'triangle', harmonic: 0.15 },
+      { freq: 330.0, endFreq: 295.0, delay: 0, dur: 0.065, gain: 0.18, attack: 0.005, type: 'sine', harmonic: 0.08 },
+      { freq: 245.0, endFreq: 205.0, delay: 0.055, dur: 0.085, gain: 0.19, attack: 0.005, type: 'sine', harmonic: 0.06 },
     ],
+    // Classic Discord-style Unmute: crisp soft ascending double-pluck (da-dum up)
     unmute: [
-      { freq: 360, endFreq: 680, delay: 0, dur: 0.072, gain: 0.19, type: 'triangle', harmonic: 0.22 },
+      { freq: 262.0, endFreq: 295.0, delay: 0, dur: 0.06, gain: 0.17, attack: 0.005, type: 'sine', harmonic: 0.1 },
+      { freq: 392.0, endFreq: 440.0, delay: 0.052, dur: 0.09, gain: 0.19, attack: 0.005, type: 'sine', harmonic: 0.12 },
     ],
     record_start: [
-      { freq: 880, endFreq: 1175, delay: 0, dur: 0.062, gain: 0.16, type: 'sine', harmonic: 0.25 },
+      { freq: 587.33, endFreq: 739.99, delay: 0, dur: 0.095, gain: 0.14, attack: 0.008, harmonic: 0.1 },
     ],
+    // Soft warm melodic ringback
     ring_outgoing: [
-      { freq: 523.25, delay: 0, dur: 0.24, gain: 0.14, type: 'triangle', harmonic: 0.22 },
-      { freq: 659.25, delay: 0.2, dur: 0.32, gain: 0.14, type: 'sine', harmonic: 0.2 },
+      { freq: 440.0, delay: 0, dur: 0.34, gain: 0.12, attack: 0.018, harmonic: 0.1 },
+      { freq: 554.37, delay: 0.22, dur: 0.42, gain: 0.12, attack: 0.02, harmonic: 0.08 },
     ],
+    // Melodic warm kalimba-like incoming call phrase
     ring_incoming: [
-      { freq: 587.33, delay: 0, dur: 0.14, gain: 0.22, type: 'triangle', harmonic: 0.35 },
-      { freq: 739.99, delay: 0.12, dur: 0.14, gain: 0.22, type: 'triangle', harmonic: 0.35 },
-      { freq: 880.0, delay: 0.24, dur: 0.14, gain: 0.23, type: 'triangle', harmonic: 0.35 },
-      { freq: 1174.66, delay: 0.36, dur: 0.26, gain: 0.22, type: 'sine', harmonic: 0.3 },
-      { freq: 587.33, delay: 0.72, dur: 0.14, gain: 0.2, type: 'triangle', harmonic: 0.32 },
-      { freq: 739.99, delay: 0.84, dur: 0.14, gain: 0.2, type: 'triangle', harmonic: 0.32 },
-      { freq: 880.0, delay: 0.96, dur: 0.14, gain: 0.21, type: 'triangle', harmonic: 0.32 },
-      { freq: 1174.66, delay: 1.08, dur: 0.26, gain: 0.2, type: 'sine', harmonic: 0.28 },
+      { freq: 440.0, delay: 0, dur: 0.22, gain: 0.17, attack: 0.012, harmonic: 0.16 },
+      { freq: 554.37, delay: 0.13, dur: 0.22, gain: 0.18, attack: 0.012, harmonic: 0.16 },
+      { freq: 659.25, delay: 0.26, dur: 0.24, gain: 0.19, attack: 0.012, harmonic: 0.15 },
+      { freq: 880.0, delay: 0.39, dur: 0.38, gain: 0.17, attack: 0.015, harmonic: 0.12 },
+      { freq: 440.0, delay: 0.85, dur: 0.22, gain: 0.15, attack: 0.012, harmonic: 0.14 },
+      { freq: 554.37, delay: 0.98, dur: 0.22, gain: 0.16, attack: 0.012, harmonic: 0.14 },
+      { freq: 659.25, delay: 1.11, dur: 0.24, gain: 0.17, attack: 0.012, harmonic: 0.13 },
+      { freq: 880.0, delay: 1.24, dur: 0.38, gain: 0.15, attack: 0.015, harmonic: 0.1 },
     ],
   };
 
-  playCrispCueSteps(specs[kind]);
+  playMelodicCueSteps(specs[kind]);
 }
 
 export interface RuneAndroidBridge {
@@ -507,6 +534,7 @@ export interface RuneAndroidBridge {
   installApk?: (apkPath: string) => void;
   requestPermissions?: () => void;
   openExternalUrl?: (url: string) => void;
+  setAudioMode?: (mode: 'idle' | 'voice' | 'music') => void;
 }
 
 export function getAndroidBridge(): RuneAndroidBridge | null {
