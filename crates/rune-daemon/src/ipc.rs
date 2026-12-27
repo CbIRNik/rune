@@ -230,6 +230,10 @@ pub fn build_ipc_router(state: IpcState) -> Router {
             "/v1/audio-share/register",
             post(audio_share_register_handler).options(cors_preflight),
         )
+        .route(
+            "/v1/voice/leave-active",
+            post(voice_leave_active_handler).options(cors_preflight),
+        )
         .layer(DefaultBodyLimit::max(MAX_IPC_HTTP_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -533,6 +537,21 @@ async fn command_handler(
     )
     .await;
     attach_cors(Json(events).into_response(), origin)
+}
+
+async fn voice_leave_active_handler(
+    State(state): State<IpcState>,
+    headers: HeaderMap,
+) -> Response {
+    let origin = match verify_request_security(&state, &headers, false) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    let left = {
+        let mut eng = state.engine.lock().await;
+        eng.leave_active_voice_now().await
+    };
+    attach_cors(Json(serde_json::json!({ "ok": true, "left": left })).into_response(), origin)
 }
 
 #[derive(Deserialize)]

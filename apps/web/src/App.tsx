@@ -3428,6 +3428,115 @@ export const App: React.FC = () => {
     leaveActiveVoiceRoomRef.current = leaveActiveVoiceRoom;
   }, [leaveActiveVoiceRoom]);
 
+  // Guarantee automatic clean voice/call exit when closing window, tab, or WebView (`Cmd+Q` / X / reload)
+  useEffect(() => {
+    const handleAppExitCleanup = () => {
+      const leavingRoomKey = joinedVoiceChannelIdRef.current;
+      const pendingOut = outgoingCallRef.current;
+      if (!leavingRoomKey && !pendingOut) return;
+
+      const cfg = daemonClient.getConfig();
+      const canPost = daemonClient.isConnected() && Boolean(cfg.baseUrl && cfg.token);
+
+      if (pendingOut && canPost) {
+        const cancelPayload = JSON.stringify({
+          kind: 'call_cancel',
+          callId: pendingOut.callId,
+          senderName: currentUserRef.current.displayName,
+        });
+        for (const tid of pendingOut.targetIds) {
+          if (!isHex64(tid)) continue;
+          try {
+            void fetch(`${cfg.baseUrl.replace(/\/+$/, '')}/v1/command`, {
+              method: 'POST',
+              keepalive: true,
+              headers: {
+                Authorization: `Bearer ${cfg.token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                type: 'send_call_signal',
+                room_id: pendingOut.wireRoomId,
+                target: tid,
+                signal_json: cancelPayload,
+                node: null,
+              }),
+            }).catch(() => {});
+          } catch {
+            // Ignore unload fetch errors.
+          }
+        }
+      }
+
+      if (leavingRoomKey) {
+        const wireRoom = toWireVoiceRoomId(leavingRoomKey);
+        const selfId = currentUserRef.current.runeId;
+        const peerSet = new Set<string>();
+        for (const s of voiceStatesByRoomRef.current[wireRoom] ?? []) {
+          if (s.active && s.rune_id && s.rune_id !== selfId) peerSet.add(s.rune_id);
+        }
+        for (const pid of Object.keys(remoteVoiceMediaRef.current)) {
+          if (pid && pid !== selfId) peerSet.add(pid);
+        }
+        if (activeDmCallMetaRef.current?.peerRuneId && isHex64(activeDmCallMetaRef.current.peerRuneId)) {
+          peerSet.add(activeDmCallMetaRef.current.peerRuneId);
+        }
+        if (canPost) {
+          const base = cfg.baseUrl.replace(/\/+$/, '');
+          const leaveSignal = JSON.stringify({
+            kind: 'call_leave',
+            callId: activeCallIdRef.current ?? undefined,
+          });
+          for (const pid of peerSet) {
+            if (!isHex64(pid)) continue;
+            try {
+              void fetch(`${base}/v1/command`, {
+                method: 'POST',
+                keepalive: true,
+                headers: {
+                  Authorization: `Bearer ${cfg.token}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  type: 'send_call_signal',
+                  room_id: wireRoom,
+                  target: pid,
+                  signal_json: leaveSignal,
+                  node: null,
+                }),
+              }).catch(() => {});
+            } catch {
+              // Ignore unload fetch errors.
+            }
+          }
+          try {
+            void fetch(`${base}/v1/voice/leave-active`, {
+              method: 'POST',
+              keepalive: true,
+              headers: {
+                Authorization: `Bearer ${cfg.token}`,
+                'Content-Type': 'application/json',
+              },
+              body: '{}',
+            }).catch(() => {});
+          } catch {
+            // Ignore unload fetch errors.
+          }
+        }
+        stopMusicSessionRef.current();
+        voiceRtcRef.current?.leaveRoom();
+        joinedVoiceChannelIdRef.current = null;
+      }
+    };
+
+    window.addEventListener('beforeunload', handleAppExitCleanup);
+    window.addEventListener('pagehide', handleAppExitCleanup);
+    return () => {
+      window.removeEventListener('beforeunload', handleAppExitCleanup);
+      window.removeEventListener('pagehide', handleAppExitCleanup);
+    };
+  }, [toWireVoiceRoomId]);
+
   // ---------------------------------------------------------------------------
   // Rune Plugin System v1 & Host/Listener Audio Stream Sharing (`musicAudio`)
   // ---------------------------------------------------------------------------

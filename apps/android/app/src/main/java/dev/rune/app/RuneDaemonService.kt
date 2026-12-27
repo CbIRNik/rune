@@ -72,11 +72,44 @@ class RuneDaemonService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // User swiped Rune away from Android Recents: immediately leave any active voice call
+        // and send `call_leave` to peers so no ghost participant lingers in the voice room!
+        val boot = bootstrap
+        if (boot != null) {
+            executor.execute {
+                notifyLeaveActiveVoice(boot)
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        // NativeDaemon.stop() gracefully calls `lock_profile()` -> `leave_active_voice_now()`
+        // on the embedded Rust Tokio runtime (off the Android main thread).
         NativeDaemon.stop()
         bootstrap = null
         readyLatch = CountDownLatch(1)
         super.onDestroy()
+    }
+
+    private fun notifyLeaveActiveVoice(boot: DaemonBootstrap) {
+        try {
+            val conn = (java.net.URL("${boot.baseUrl}/v1/voice/leave-active").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 1500
+                readTimeout = 2500
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer ${boot.token}")
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Origin", boot.uiUrl)
+            }
+            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            conn.responseCode
+            conn.disconnect()
+        } catch (_: Throwable) {
+            // Best-effort cleanup on app swipe-away.
+        }
     }
 
     private fun startForegroundSafe() {

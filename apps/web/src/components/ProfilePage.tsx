@@ -231,7 +231,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.17';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.18';
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -2090,104 +2090,6 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </div>
                 )}
               </div>
-
-              {biometricStatus.supported && (
-                <div className="security-block" style={{ marginTop: 12 }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                    }}
-                  >
-                    <div className="security-block-head" style={{ marginBottom: 0 }}>
-                      <Fingerprint size={15} color="var(--gold-hover)" />
-                      <span>{biometricStatus.label}</span>
-                    </div>
-                    <span
-                      className={`daemon-badge ${biometricStatus.enrolled ? 'live' : ''}`}
-                      style={{ fontSize: 11 }}
-                    >
-                      {biometricStatus.enrolled
-                        ? locale === 'en'
-                          ? 'Active'
-                          : 'Включено'
-                        : locale === 'en'
-                          ? 'Off'
-                          : 'Выключено'}
-                    </span>
-                  </div>
-                  <p className="security-block-desc" style={{ marginTop: 6 }}>
-                    {locale === 'en'
-                      ? `Unlock this profile using ${biometricStatus.label}. Your device password is stored strictly in hardware-backed system storage (Keychain / Android Keystore) and never enters JS.`
-                      : `Разблокировка этого профиля через ${biometricStatus.label}. Пароль устройства хранится в защищённом системном хранилище (Keychain / Android Keystore) и не передаётся в интерфейс.`}
-                  </p>
-                  {biometricStatus.enrolled ? (
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ height: 34, padding: '0 14px', fontSize: 12.5 }}
-                      disabled={bioBusy}
-                      onClick={() => {
-                        setBioBusy(true);
-                        setBioError(null);
-                        void onDisableBiometric().finally(() => setBioBusy(false));
-                      }}
-                    >
-                      <span>
-                        {locale === 'en'
-                          ? `Disable ${biometricStatus.label}`
-                          : `Отключить ${biometricStatus.label}`}
-                      </span>
-                    </button>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <input
-                          type="password"
-                          className="field-input"
-                          style={{ height: 34, fontSize: 12.5, flex: 1, minWidth: 180 }}
-                          value={bioPass}
-                          onChange={(e) => {
-                            setBioPass(e.target.value);
-                            setBioError(null);
-                          }}
-                          placeholder={t('confirmDevicePassPlaceholder')}
-                        />
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          style={{ height: 34, padding: '0 14px', fontSize: 12.5 }}
-                          disabled={bioBusy || !bioPass.trim()}
-                          onClick={() => {
-                            setBioBusy(true);
-                            setBioError(null);
-                            void onEnrollBiometric(bioPass)
-                              .then((res) => {
-                                if (res.ok) setBioPass('');
-                                else setBioError(res.error ?? 'Failed');
-                              })
-                              .finally(() => setBioBusy(false));
-                          }}
-                        >
-                          <Fingerprint size={13.5} />
-                          <span>
-                            {bioBusy
-                              ? '…'
-                              : locale === 'en'
-                                ? `Enable ${biometricStatus.label}`
-                                : `Включить ${biometricStatus.label}`}
-                          </span>
-                        </button>
-                      </div>
-                      {bioError && (
-                        <div style={{ fontSize: 12, color: '#e08b84' }}>{bioError}</div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
 
               {advancedMode && (
                 <>

@@ -999,20 +999,12 @@ impl DaemonEngine {
     }
 
     pub async fn lock_profile(&mut self) {
-        // Leave any active voice room immediately before wiping keys so peers never see a ghost user.
-        if let Some(active_room) = self.profiles.active_session().and_then(|s| {
-            let my_id = s.identity.rune_id();
-            self.voice_tracker
-                .latest_for_user(&my_id)
-                .filter(|st| st.active)
-                .map(|st| st.room_id.clone())
-        }) {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(1200),
-                self.leave_voice(active_room),
-            )
-            .await;
-        }
+        // Leave any active voice room & notify peers immediately before wiping keys so peers never see a ghost user.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(2000),
+            self.leave_active_voice_now(),
+        )
+        .await;
         // Best-effort immediate RAM-only offline signal so friends see us go offline at once.
         let clear_ctx = self.profiles.active_session().and_then(|s| {
             let my_id = s.identity.rune_id();
@@ -3050,6 +3042,23 @@ impl DaemonEngine {
         Ok(st)
     }
 
+    /// Leaves whichever voice room the active profile is currently in (if any) and broadcasts
+    /// both `VoiceState { active: false }` and immediate `call_leave` signals to peers.
+    pub async fn leave_active_voice_now(&mut self) -> bool {
+        let active_room = self.profiles.active_session().and_then(|s| {
+            let my_id = s.identity.rune_id();
+            self.voice_tracker
+                .latest_for_user(&my_id)
+                .filter(|st| st.active)
+                .map(|st| st.room_id.clone())
+        });
+        let Some(room_id) = active_room else {
+            return false;
+        };
+        let _ = self.leave_voice(room_id).await;
+        true
+    }
+
     async fn publish_local_voice_state(
         &mut self,
         room_id: String,
@@ -3059,7 +3068,7 @@ impl DaemonEngine {
         screen_sharing: bool,
     ) -> Result<(VoiceState, bool), DaemonError> {
         let now = unix_now();
-        let next_seq = {
+        let (my_id, next_seq) = {
             let s = self
                 .profiles
                 .active_session()
@@ -3070,8 +3079,29 @@ impl DaemonEngine {
                 .latest_for_user(&my_id)
                 .map(|v| v.session_seq)
                 .unwrap_or(0);
-            self.voice_session_seq.max(known_max).saturating_add(1)
+            (my_id, self.voice_session_seq.max(known_max).saturating_add(1))
         };
+        // Snapshot peers currently in this room BEFORE applying `active = false` so we can
+        // immediately notify them with a `call_leave` signal even on abrupt app close!
+        let mut notify_leave_peers: BTreeSet<RuneId> = BTreeSet::new();
+        if !active {
+            for st in self.voice_tracker.active_in_room(&room_id) {
+                if st.rune_id != my_id {
+                    notify_leave_peers.insert(st.rune_id);
+                }
+            }
+            if let Some(rest) = room_id.strip_prefix("voice:dm:") {
+                for part in rest.split(':') {
+                    if let Ok(pk) = rune_proto::PublicKeyBytes::from_hex(part) {
+                        let candidate = RuneId(pk);
+                        if candidate != my_id {
+                            notify_leave_peers.insert(candidate);
+                        }
+                    }
+                }
+            }
+        }
+
         self.voice_session_seq = next_seq;
         let state = {
             let s = self
@@ -3093,18 +3123,9 @@ impl DaemonEngine {
         let outcome = self.voice_tracker.apply(state.clone())?;
         let transferred = outcome == VoiceStateOutcome::TransferredFromOtherDevice;
 
-        // Broadcast to online peers best-effort.
-        let peers: Vec<RuneId> = self.peer_addrs.keys().copied().collect();
-        for peer in peers {
-            let _ = self
-                .send_peer_chat_control(
-                    &peer,
-                    PeerChatControlKind::VoiceStateUpdate(Box::new(state.clone())),
-                )
-                .await;
-        }
-        // Publish signed VoiceState in parallel across all candidate voice signaling nodes
-        // so one unreachable private/Tailnet node never delays or blocks calls!
+        // 1. Publish signed VoiceState (and instant `call_leave` signals on disconnect) in
+        //    parallel across all candidate voice signaling nodes FIRST so slow/offline QUIC peers
+        //    NEVER stall or time out call exit during window close!
         let voice_nodes = self.resolve_voice_nodes(&state.room_id);
         if !voice_nodes.is_empty()
             && let Some(id_bytes) = self
@@ -3114,19 +3135,42 @@ impl DaemonEngine {
         {
             let client = self.node_client.clone();
             let st_clone = state.clone();
-            let futs = voice_nodes.into_iter().map(|node| {
+            let state_futs = voice_nodes.iter().cloned().map(|node| {
                 let c = client.clone();
                 let st = st_clone.clone();
                 let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
                 async move {
                     tokio::time::timeout(
-                        Duration::from_secs(3),
+                        Duration::from_secs(2),
                         c.post_voice_state(&node, &id_copy, &st, None),
                     )
                     .await
                 }
             });
-            for res in join_all(futs).await {
+
+            let leave_signal_json = r#"{"kind":"call_leave"}"#;
+            let mut signal_futs = Vec::new();
+            if !active && !notify_leave_peers.is_empty() {
+                for peer in &notify_leave_peers {
+                    for node in &voice_nodes {
+                        let c = client.clone();
+                        let n = node.clone();
+                        let rid = state.room_id.clone();
+                        let target = *peer;
+                        let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
+                        signal_futs.push(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                c.post_call_signal(&n, &id_copy, &rid, &target, leave_signal_json),
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+
+            let (state_results, _) = tokio::join!(join_all(state_futs), join_all(signal_futs));
+            for res in state_results {
                 let Ok(node_res) = res else { continue };
                 if let Err(DaemonError::AccountTombstoned) =
                     self.handle_node_result(node_res).await
@@ -3135,6 +3179,23 @@ impl DaemonEngine {
                 }
             }
         }
+
+        // 2. Best-effort direct P2P broadcast bounded tightly so unreachable NAT peers never block.
+        let peers: Vec<RuneId> = self.peer_addrs.keys().copied().collect();
+        if !peers.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(450), async {
+                for peer in peers {
+                    let _ = self
+                        .send_peer_chat_control(
+                            &peer,
+                            PeerChatControlKind::VoiceStateUpdate(Box::new(state.clone())),
+                        )
+                        .await;
+                }
+            })
+            .await;
+        }
+
         let _ = self.events_tx.send(DaemonEvent::VoiceStateUpdated {
             state: state.clone(),
             transferred_from_other_device: transferred,

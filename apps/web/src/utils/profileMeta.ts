@@ -318,62 +318,130 @@ export async function compressAvatarFile(file: File): Promise<string> {
   }
 }
 
-/** Plays a subtle obsidian-minimalist WebAudio chime (message or incoming call). */
-export function playNotificationChime(kind: 'message' | 'whisper' | 'call' = 'message'): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
-    const gain = ctx.createGain();
-    gain.connect(ctx.destination);
-
-    const notes =
-      kind === 'call'
-        ? [523.25, 659.25, 783.99]
-        : kind === 'whisper'
-          ? [587.33, 493.88]
-          : [523.25, 659.25];
-
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.065, now + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + notes.length * 0.13 + 0.12);
-
-    notes.forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.12);
-      osc.connect(gain);
-      osc.start(now + idx * 0.12);
-      osc.stop(now + idx * 0.12 + 0.15);
-    });
-
-    window.setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 900);
-  } catch {
-    // Ignore autoplay-blocked audio context errors.
-  }
-}
-
 let sharedVoiceSoundCtx: AudioContext | null = null;
+let sharedSoundBus: GainNode | null = null;
 
-function getVoiceSoundCtx(): AudioContext | null {
+function getVoiceSoundEngine(): { ctx: AudioContext; bus: AudioNode } | null {
   if (typeof window === 'undefined') return null;
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return null;
   if (!sharedVoiceSoundCtx || sharedVoiceSoundCtx.state === 'closed') {
-    sharedVoiceSoundCtx = new AudioCtx();
+    const ctx = new AudioCtx();
+    // Clean high-pass + gentle limiter bus so every cue sounds crisp, punchy, and distortion-free
+    // across laptop speakers, headphones, and mobile phones.
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 180;
+
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -14;
+    comp.knee.value = 12;
+    comp.ratio.value = 4;
+    comp.attack.value = 0.002;
+    comp.release.value = 0.09;
+
+    const master = ctx.createGain();
+    master.gain.value = 1.0;
+
+    master.connect(hp);
+    hp.connect(comp);
+    comp.connect(ctx.destination);
+
+    sharedVoiceSoundCtx = ctx;
+    sharedSoundBus = master;
   }
   if (sharedVoiceSoundCtx.state === 'suspended') {
     void sharedVoiceSoundCtx.resume().catch(() => {});
   }
-  return sharedVoiceSoundCtx;
+  return sharedSoundBus ? { ctx: sharedVoiceSoundCtx, bus: sharedSoundBus } : null;
+}
+
+interface CrispToneStep {
+  freq: number;
+  endFreq?: number;
+  delay: number;
+  dur: number;
+  gain: number;
+  type?: OscillatorType;
+  /** Optional 2nd harmonic shimmer (0..0.5) for crystalline clarity. */
+  harmonic?: number;
+}
+
+function playCrispCueSteps(steps: CrispToneStep[]): void {
+  try {
+    const eng = getVoiceSoundEngine();
+    if (!eng) return;
+    const { ctx, bus } = eng;
+    const now = ctx.currentTime;
+
+    for (const step of steps) {
+      const startAt = now + step.delay;
+      const endAt = startAt + step.dur;
+
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = step.type ?? 'triangle';
+      osc.frequency.setValueAtTime(step.freq, startAt);
+      if (step.endFreq && step.endFreq !== step.freq) {
+        osc.frequency.exponentialRampToValueAtTime(step.endFreq, endAt);
+      }
+
+      // Snappy 3 ms attack + clean exponential decay for crisp, unmistakable definition
+      g.gain.setValueAtTime(0.0001, startAt);
+      g.gain.linearRampToValueAtTime(step.gain, startAt + 0.003);
+      g.gain.exponentialRampToValueAtTime(0.0001, endAt);
+
+      osc.connect(g);
+      g.connect(bus);
+      osc.start(startAt);
+      osc.stop(endAt + 0.015);
+
+      if (step.harmonic && step.harmonic > 0) {
+        const overtone = ctx.createOscillator();
+        const og = ctx.createGain();
+        overtone.type = 'sine';
+        overtone.frequency.setValueAtTime(step.freq * 2, startAt);
+        if (step.endFreq && step.endFreq !== step.freq) {
+          overtone.frequency.exponentialRampToValueAtTime(step.endFreq * 2, endAt);
+        }
+        og.gain.setValueAtTime(0.0001, startAt);
+        og.gain.linearRampToValueAtTime(step.gain * step.harmonic, startAt + 0.0025);
+        og.gain.exponentialRampToValueAtTime(0.0001, startAt + step.dur * 0.72);
+        overtone.connect(og);
+        og.connect(bus);
+        overtone.start(startAt);
+        overtone.stop(endAt + 0.015);
+      }
+    }
+  } catch {
+    // Ignore autoplay-blocked audio context errors.
+  }
+}
+
+/** Plays a crisp crystalline WebAudio notification chime (message, whisper, or call). */
+export function playNotificationChime(kind: 'message' | 'whisper' | 'call' = 'message'): void {
+  if (kind === 'call') {
+    playCrispCueSteps([
+      { freq: 659.25, delay: 0, dur: 0.14, gain: 0.2, type: 'triangle', harmonic: 0.35 },
+      { freq: 880.0, delay: 0.11, dur: 0.14, gain: 0.22, type: 'triangle', harmonic: 0.35 },
+      { freq: 1174.66, delay: 0.22, dur: 0.26, gain: 0.2, type: 'sine', harmonic: 0.3 },
+    ]);
+    return;
+  }
+  if (kind === 'whisper') {
+    playCrispCueSteps([
+      { freq: 739.99, delay: 0, dur: 0.11, gain: 0.16, type: 'sine', harmonic: 0.3 },
+      { freq: 1108.73, delay: 0.085, dur: 0.19, gain: 0.17, type: 'sine', harmonic: 0.25 },
+    ]);
+    return;
+  }
+  // Crisp glass-bell two-note message chime
+  playCrispCueSteps([
+    { freq: 880.0, delay: 0, dur: 0.1, gain: 0.17, type: 'triangle', harmonic: 0.35 },
+    { freq: 1318.51, delay: 0.075, dur: 0.2, gain: 0.18, type: 'sine', harmonic: 0.28 },
+  ]);
 }
 
 /** Plays crisp, zero-latency Discord-style WebAudio cues for voice room lifecycle events. */
@@ -389,68 +457,49 @@ export function playVoiceSound(
     | 'ring_outgoing'
     | 'ring_incoming',
 ): void {
-  try {
-    const ctx = getVoiceSoundCtx();
-    if (!ctx) return;
-    const now = ctx.currentTime;
+  const specs: Record<typeof kind, CrispToneStep[]> = {
+    join: [
+      { freq: 587.33, delay: 0, dur: 0.1, gain: 0.2, type: 'triangle', harmonic: 0.35 },
+      { freq: 880.0, delay: 0.07, dur: 0.18, gain: 0.22, type: 'triangle', harmonic: 0.3 },
+    ],
+    leave: [
+      { freq: 659.25, delay: 0, dur: 0.1, gain: 0.2, type: 'triangle', harmonic: 0.25 },
+      { freq: 392.0, delay: 0.075, dur: 0.19, gain: 0.2, type: 'triangle', harmonic: 0.2 },
+    ],
+    peer_join: [
+      { freq: 783.99, delay: 0, dur: 0.085, gain: 0.16, type: 'triangle', harmonic: 0.32 },
+      { freq: 1174.66, delay: 0.065, dur: 0.14, gain: 0.18, type: 'sine', harmonic: 0.25 },
+    ],
+    peer_leave: [
+      { freq: 587.33, delay: 0, dur: 0.085, gain: 0.16, type: 'triangle', harmonic: 0.22 },
+      { freq: 440.0, delay: 0.065, dur: 0.15, gain: 0.16, type: 'sine', harmonic: 0.18 },
+    ],
+    mute: [
+      { freq: 480, endFreq: 270, delay: 0, dur: 0.068, gain: 0.19, type: 'triangle', harmonic: 0.15 },
+    ],
+    unmute: [
+      { freq: 360, endFreq: 680, delay: 0, dur: 0.072, gain: 0.19, type: 'triangle', harmonic: 0.22 },
+    ],
+    record_start: [
+      { freq: 880, endFreq: 1175, delay: 0, dur: 0.062, gain: 0.16, type: 'sine', harmonic: 0.25 },
+    ],
+    ring_outgoing: [
+      { freq: 523.25, delay: 0, dur: 0.24, gain: 0.14, type: 'triangle', harmonic: 0.22 },
+      { freq: 659.25, delay: 0.2, dur: 0.32, gain: 0.14, type: 'sine', harmonic: 0.2 },
+    ],
+    ring_incoming: [
+      { freq: 587.33, delay: 0, dur: 0.14, gain: 0.22, type: 'triangle', harmonic: 0.35 },
+      { freq: 739.99, delay: 0.12, dur: 0.14, gain: 0.22, type: 'triangle', harmonic: 0.35 },
+      { freq: 880.0, delay: 0.24, dur: 0.14, gain: 0.23, type: 'triangle', harmonic: 0.35 },
+      { freq: 1174.66, delay: 0.36, dur: 0.26, gain: 0.22, type: 'sine', harmonic: 0.3 },
+      { freq: 587.33, delay: 0.72, dur: 0.14, gain: 0.2, type: 'triangle', harmonic: 0.32 },
+      { freq: 739.99, delay: 0.84, dur: 0.14, gain: 0.2, type: 'triangle', harmonic: 0.32 },
+      { freq: 880.0, delay: 0.96, dur: 0.14, gain: 0.21, type: 'triangle', harmonic: 0.32 },
+      { freq: 1174.66, delay: 1.08, dur: 0.26, gain: 0.2, type: 'sine', harmonic: 0.28 },
+    ],
+  };
 
-    const specs: Record<
-      typeof kind,
-      Array<{ freq: number; delay: number; dur: number; gain: number; type?: OscillatorType }>
-    > = {
-      join: [
-        { freq: 440, delay: 0, dur: 0.11, gain: 0.09, type: 'triangle' },
-        { freq: 659.25, delay: 0.08, dur: 0.16, gain: 0.1, type: 'sine' },
-      ],
-      leave: [
-        { freq: 523.25, delay: 0, dur: 0.11, gain: 0.09, type: 'triangle' },
-        { freq: 329.63, delay: 0.085, dur: 0.18, gain: 0.09, type: 'sine' },
-      ],
-      peer_join: [
-        { freq: 587.33, delay: 0, dur: 0.09, gain: 0.075, type: 'sine' },
-        { freq: 880, delay: 0.075, dur: 0.13, gain: 0.08, type: 'sine' },
-      ],
-      peer_leave: [
-        { freq: 493.88, delay: 0, dur: 0.09, gain: 0.07, type: 'sine' },
-        { freq: 349.23, delay: 0.075, dur: 0.13, gain: 0.07, type: 'sine' },
-      ],
-      mute: [{ freq: 340, delay: 0, dur: 0.075, gain: 0.065, type: 'sine' }],
-      unmute: [{ freq: 540, delay: 0, dur: 0.075, gain: 0.065, type: 'sine' }],
-      record_start: [{ freq: 680, delay: 0, dur: 0.06, gain: 0.055, type: 'sine' }],
-      ring_outgoing: [
-        { freq: 440, delay: 0, dur: 0.28, gain: 0.065, type: 'sine' },
-        { freq: 554.37, delay: 0.22, dur: 0.34, gain: 0.065, type: 'sine' },
-      ],
-      ring_incoming: [
-        { freq: 587.33, delay: 0, dur: 0.16, gain: 0.095, type: 'triangle' },
-        { freq: 739.99, delay: 0.15, dur: 0.16, gain: 0.095, type: 'triangle' },
-        { freq: 880, delay: 0.3, dur: 0.24, gain: 0.1, type: 'sine' },
-        { freq: 587.33, delay: 0.65, dur: 0.16, gain: 0.085, type: 'triangle' },
-        { freq: 739.99, delay: 0.8, dur: 0.16, gain: 0.085, type: 'triangle' },
-        { freq: 880, delay: 0.95, dur: 0.26, gain: 0.09, type: 'sine' },
-      ],
-    };
-
-    for (const step of specs[kind]) {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = step.type ?? 'sine';
-      osc.frequency.setValueAtTime(step.freq, now + step.delay);
-
-      const startAt = now + step.delay;
-      const endAt = startAt + step.dur;
-      g.gain.setValueAtTime(0.0001, startAt);
-      g.gain.exponentialRampToValueAtTime(step.gain, startAt + 0.015);
-      g.gain.exponentialRampToValueAtTime(0.0001, endAt);
-
-      osc.connect(g);
-      g.connect(ctx.destination);
-      osc.start(startAt);
-      osc.stop(endAt + 0.02);
-    }
-  } catch {
-    // Ignore audio context restrictions.
-  }
+  playCrispCueSteps(specs[kind]);
 }
 
 export interface RuneAndroidBridge {

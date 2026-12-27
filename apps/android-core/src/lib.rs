@@ -372,7 +372,7 @@ pub fn start_embedded_android_daemon(
                 ipc_task.abort();
                 ui_task.abort();
                 let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(3),
                     async {
                         engine.lock().await.lock_profile().await;
                     },

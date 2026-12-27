@@ -168,6 +168,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        val boot = daemonBootstrap
+        if (isFinishing && boot != null) {
+            // Fire quick best-effort voice leave on explicit Activity finish (never on config change).
+            Thread {
+                postLocalDaemon(boot, "/v1/voice/leave-active", "{}")
+            }.start()
+        }
         pluginExecutor.shutdownNow()
         bioExecutor.shutdownNow()
         bootExecutor.shutdownNow()
