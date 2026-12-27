@@ -37,6 +37,8 @@ export interface MusicRoomState {
   hostPeerId: string;
   hostDisplayName: string;
   allowEveryoneControl: boolean;
+  /** Host's current music volume (0..100) for listeners with "Sync with host" enabled. */
+  hostVolume: number;
   playing: boolean;
   positionMs: number;
   updatedAtMs: number;
@@ -48,8 +50,11 @@ export type MusicControlCommand =
   | { action: 'toggle_play' }
   | { action: 'seek'; positionMs: number }
   | { action: 'next' }
+  | { action: 'previous' }
   | { action: 'stop' }
   | { action: 'remove_queue'; trackId: string }
+  | { action: 'reorder_queue'; fromIndex: number; toIndex: number }
+  | { action: 'play_queue_item'; trackId: string }
   | { action: 'enqueue_url'; url: string; requesterName?: string };
 
 export interface RemotePeerMedia {
@@ -226,6 +231,8 @@ interface PeerSlot {
   screenStream: MediaStream | null;
   analyser: AnalyserNode | null;
   analyserSource: MediaStreamAudioSourceNode | null;
+  musicAnalyser: AnalyserNode | null;
+  musicAnalyserSource: MediaStreamAudioSourceNode | null;
   speaking: boolean;
 }
 
@@ -785,6 +792,30 @@ export class VoiceRtcManager {
     );
   }
 
+  /** Returns normalized `0..1` frequency bars from an active remote host's `musicAudio` stream. */
+  public getRemoteMusicFrequencyBars(barCount: number): number[] {
+    for (const slot of this.peers.values()) {
+      if (slot.musicAnalyser && slot.musicAudioStream) {
+        const bins = new Uint8Array(slot.musicAnalyser.frequencyBinCount);
+        slot.musicAnalyser.getByteFrequencyData(bins);
+        const usable = Math.max(barCount, Math.floor(bins.length * 0.78));
+        const step = usable / barCount;
+        const out: number[] = [];
+        for (let i = 0; i < barCount; i += 1) {
+          const start = Math.floor(i * step);
+          const end = Math.max(start + 1, Math.floor((i + 1) * step));
+          let sum = 0;
+          for (let j = start; j < end && j < bins.length; j += 1) {
+            sum += bins[j];
+          }
+          out.push(Math.min(1, sum / ((end - start) * 235)));
+        }
+        return out;
+      }
+    }
+    return new Array<number>(barCount).fill(0);
+  }
+
   public setPeerVolume(peerId: string, volumePercent: number): void {
     this.peerVolumes[peerId] = volumePercent;
     const slot = this.peers.get(peerId);
@@ -1169,6 +1200,9 @@ export class VoiceRtcManager {
     }
 
     if (parsed.kind === 'music_state') {
+      if (parsed.state?.playing) {
+        this.unlockAudioPlayback();
+      }
       this.onMusicStateFn?.(slot.peerId, parsed.state);
       return;
     }
@@ -1609,6 +1643,25 @@ export class VoiceRtcManager {
         const freshMusic = new MediaStream([musicAudioTrack]);
         slot.musicAudioStream = freshMusic;
         slot.musicAudioEl.srcObject = freshMusic;
+
+        const ctx = this.ensureAudioContext();
+        if (ctx) {
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+          try {
+            slot.musicAnalyserSource?.disconnect();
+            const src = ctx.createMediaStreamSource(freshMusic);
+            const an = ctx.createAnalyser();
+            an.fftSize = 128;
+            an.smoothingTimeConstant = 0.78;
+            src.connect(an);
+            slot.musicAnalyserSource = src;
+            slot.musicAnalyser = an;
+          } catch {
+            // Playback via `<audio>` still works even if analyser fails.
+          }
+        }
       }
       slot.musicAudioEl.muted = this.deafened || this.musicMuted;
       slot.musicAudioEl.volume = Math.max(0, Math.min(1, this.musicVolume / 100));
@@ -1622,6 +1675,13 @@ export class VoiceRtcManager {
       if (slot.musicAudioEl.srcObject) {
         slot.musicAudioEl.srcObject = null;
       }
+      try {
+        slot.musicAnalyserSource?.disconnect();
+      } catch {
+        // Ignore.
+      }
+      slot.musicAnalyserSource = null;
+      slot.musicAnalyser = null;
     }
   }
 
@@ -1739,6 +1799,8 @@ export class VoiceRtcManager {
       screenStream: null,
       analyser: null,
       analyserSource: null,
+      musicAnalyser: null,
+      musicAnalyserSource: null,
       speaking: false,
     };
 
@@ -2130,6 +2192,11 @@ export class VoiceRtcManager {
     }
     try {
       slot.analyserSource?.disconnect();
+    } catch {
+      // Ignore cleanup error.
+    }
+    try {
+      slot.musicAnalyserSource?.disconnect();
     } catch {
       // Ignore cleanup error.
     }

@@ -1,12 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
+  AudioLines,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
+  GripVertical,
   HeadphoneOff,
   Headphones,
   LayoutGrid,
+  Link2,
   Loader2,
   Lock,
   Maximize2,
@@ -20,6 +27,7 @@ import {
   PhoneOff,
   Play,
   Plus,
+  SkipBack,
   SkipForward,
   SlidersHorizontal,
   Square,
@@ -31,7 +39,6 @@ import {
   VideoOff,
   Volume2,
   VolumeX,
-  X,
 } from 'lucide-react';
 import { PluginStatusWire } from '../api/daemonClient';
 import { useI18n } from '../i18n';
@@ -98,6 +105,7 @@ interface VoiceRoomStageProps {
   musicAllowEveryone: boolean;
   musicVolume: number;
   musicMuted: boolean;
+  musicSyncHostVolume: boolean;
   musicResolving: boolean;
   musicError: string | null;
   youtubePlugin: PluginStatusWire | null;
@@ -108,11 +116,16 @@ interface VoiceRoomStageProps {
   onMusicTogglePlay: () => void;
   onMusicSeek: (positionMs: number) => void;
   onMusicNext: () => void;
+  onMusicPrevious: () => void;
   onMusicStop: () => void;
   onMusicRemoveQueueItem: (trackId: string) => void;
+  onMusicReorderQueue: (fromIndex: number, toIndex: number) => void;
+  onMusicPlayQueueItem: (trackId: string) => void;
   onMusicToggleAllowEveryone: () => void;
   onSetMusicVolume: (volume: number) => void;
   onToggleMusicMute: () => void;
+  onToggleSyncHostVolume: () => void;
+  getMusicEqBars: (barCount: number) => number[];
   onWatchStream: (peerId: string) => void;
   onStopWatchingStream: (peerId: string) => void;
   onShowChat: () => void;
@@ -204,6 +217,70 @@ function formatTrackTime(totalSec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+/** Real-time audio-reactive equalizer driven by `AnalyserNode` (works for both host & listeners). */
+const LiveMusicEqualizer: React.FC<{
+  playing: boolean;
+  barCount: number;
+  variant: 'compact' | 'panel' | 'stage';
+  getBars: (count: number) => number[];
+}> = ({ playing, barCount, variant, getBars }) => {
+  const [levels, setLevels] = useState<number[]>(() => new Array<number>(barCount).fill(0.08));
+  const rafRef = useRef<number | null>(null);
+  const lastFrameRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!playing) {
+      setLevels(new Array<number>(barCount).fill(0.06));
+      return;
+    }
+    let active = true;
+    const tick = (ts: number) => {
+      if (!active) return;
+      if (ts - lastFrameRef.current >= 42) {
+        lastFrameRef.current = ts;
+        const raw = getBars(barCount);
+        const energy = raw.reduce((acc, v) => acc + v, 0);
+        if (energy > 0.02) {
+          setLevels(raw.map((v) => Math.max(0.08, Math.min(1, v))));
+        } else {
+          // Gentle organic motion when stream is silent/warming up
+          const t = ts * 0.0042;
+          setLevels(
+            Array.from({ length: barCount }, (_, i) => {
+              const wave =
+                0.24 +
+                0.22 * Math.sin(t + i * 0.55) +
+                0.14 * Math.cos(t * 1.4 - i * 0.35);
+              return Math.max(0.08, Math.min(0.68, wave));
+            }),
+          );
+        }
+      }
+      rafRef.current = window.requestAnimationFrame(tick);
+    };
+    rafRef.current = window.requestAnimationFrame(tick);
+    return () => {
+      active = false;
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [barCount, getBars, playing]);
+
+  return (
+    <div className={`music-eq music-eq-${variant}`} aria-hidden="true">
+      {levels.map((lvl, idx) => (
+        <span
+          key={idx}
+          className="music-eq-bar"
+          style={{ height: `${Math.round(lvl * 100)}%` }}
+        />
+      ))}
+    </div>
+  );
+};
+
 export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   roomLabel,
   isGuildVoiceChannel,
@@ -226,6 +303,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   musicAllowEveryone,
   musicVolume,
   musicMuted,
+  musicSyncHostVolume,
   musicResolving,
   musicError,
   youtubePlugin,
@@ -236,11 +314,16 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   onMusicTogglePlay,
   onMusicSeek,
   onMusicNext,
+  onMusicPrevious,
   onMusicStop,
   onMusicRemoveQueueItem,
+  onMusicReorderQueue,
+  onMusicPlayQueueItem,
   onMusicToggleAllowEveryone,
   onSetMusicVolume,
   onToggleMusicMute,
+  onToggleSyncHostVolume,
+  getMusicEqBars,
   onWatchStream,
   onStopWatchingStream,
   onShowChat,
@@ -263,8 +346,13 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const [hideLocalScreenPreview, setHideLocalScreenPreview] = useState(false);
   const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [showMusicPanel, setShowMusicPanel] = useState(false);
+  const [musicStageExpanded, setMusicStageExpanded] = useState(false);
   const [musicUrlInput, setMusicUrlInput] = useState('');
   const [musicDragOver, setMusicDragOver] = useState(false);
+  const [dragQueueIdx, setDragQueueIdx] = useState<number | null>(null);
+  const [dragOverQueueIdx, setDragOverQueueIdx] = useState<number | null>(null);
+  const [sheetDragY, setSheetDragY] = useState(0);
+  const sheetTouchStartYRef = useRef<number | null>(null);
   const [musicClockNow, setMusicClockNow] = useState(() => Date.now());
   const [ringNow, setRingNow] = useState(() => Date.now());
   const stageRootRef = useRef<HTMLElement | null>(null);
@@ -272,6 +360,12 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const inviteMenuRef = useRef<HTMLDivElement | null>(null);
   const musicPanelRef = useRef<HTMLDivElement | null>(null);
   const musicFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!musicState?.current) {
+      setMusicStageExpanded(false);
+    }
+  }, [musicState?.current]);
 
   useEffect(() => {
     if (!musicState?.current || !musicState.playing) return;
@@ -295,6 +389,13 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     return dur > 0 ? Math.min(dur, rawSec) : rawSec;
   }, [musicClockNow, musicState]);
 
+  const progressPct = useMemo(() => {
+    if (!currentTrack || currentTrack.durationSec <= 0) return 0;
+    return Math.max(0, Math.min(100, (livePositionSec / currentTrack.durationSec) * 100));
+  }, [currentTrack, livePositionSec]);
+
+  const effectiveVolPct = musicMuted ? 0 : musicVolume;
+
   const handleSubmitMusicUrl = (e?: React.FormEvent) => {
     e?.preventDefault();
     const trimmed = musicUrlInput.trim();
@@ -310,6 +411,312 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
       onAddLocalAudioFiles(picked);
     }
   };
+
+  const handleDockMusicClick = () => {
+    if (isMusicHost && currentTrack) {
+      // Host clicking Music in the dock stops audio sharing cleanly (like Camera/Screen Share)
+      setShowMusicPanel(false);
+      setMusicStageExpanded(false);
+      onMusicStop();
+      return;
+    }
+    // Starting a new session (or listener opening queue): toggle Music panel
+    setShowMusicPanel((v) => !v);
+  };
+
+  const renderQueueBlock = () => (
+    <div className="ytm-queue">
+      <div className="ytm-queue-head">
+        <span>
+          {locale === 'en' ? 'Up next' : 'Далее'}
+          {musicState && musicState.queue.length > 0 ? ` · ${musicState.queue.length}` : ''}
+        </span>
+      </div>
+
+      {!musicState || musicState.queue.length === 0 ? (
+        <div className="ytm-queue-empty">
+          {locale === 'en'
+            ? 'Queue is empty — paste a YouTube link or add an audio file.'
+            : 'Очередь пуста — вставьте ссылку YouTube или выберите аудиофайл.'}
+        </div>
+      ) : (
+        <div className="ytm-queue-list">
+          {musicState.queue.map((tr, idx) => (
+            <div
+              key={tr.id}
+              className={`ytm-queue-item ${
+                dragOverQueueIdx === idx && dragQueueIdx !== idx ? 'drop-target' : ''
+              } ${dragQueueIdx === idx ? 'dragging' : ''}`}
+              draggable={canControlMusic}
+              onDragStart={() => setDragQueueIdx(idx)}
+              onDragOver={(e) => {
+                if (!canControlMusic || dragQueueIdx === null) return;
+                e.preventDefault();
+                setDragOverQueueIdx(idx);
+              }}
+              onDragLeave={() => {
+                if (dragOverQueueIdx === idx) setDragOverQueueIdx(null);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (canControlMusic && dragQueueIdx !== null && dragQueueIdx !== idx) {
+                  onMusicReorderQueue(dragQueueIdx, idx);
+                }
+                setDragQueueIdx(null);
+                setDragOverQueueIdx(null);
+              }}
+              onDragEnd={() => {
+                setDragQueueIdx(null);
+                setDragOverQueueIdx(null);
+              }}
+            >
+              {canControlMusic && (
+                <span
+                  className="ytm-queue-grip"
+                  title={locale === 'en' ? 'Drag to reorder' : 'Перетащите для смены порядка'}
+                >
+                  <GripVertical size={13} />
+                </span>
+              )}
+
+              <button
+                type="button"
+                className="ytm-queue-main-btn"
+                disabled={!canControlMusic}
+                onClick={() => canControlMusic && onMusicPlayQueueItem(tr.id)}
+                title={canControlMusic ? (locale === 'en' ? 'Play now' : 'Включить сейчас') : tr.title}
+              >
+                <div className="ytm-queue-thumb">
+                  {tr.thumbnailUrl ? (
+                    <img src={tr.thumbnailUrl} alt="" />
+                  ) : (
+                    <Music size={13} color="var(--text-muted)" />
+                  )}
+                </div>
+                <div className="ytm-queue-meta">
+                  <span className="ytm-queue-title">{tr.title}</span>
+                  <span className="ytm-queue-sub">
+                    {tr.author}
+                    {tr.durationSec > 0 ? ` · ${formatTrackTime(tr.durationSec)}` : ''}
+                  </span>
+                </div>
+              </button>
+
+              {canControlMusic && (
+                <div className="ytm-queue-actions">
+                  {idx > 0 && (
+                    <button
+                      type="button"
+                      className="ytm-queue-icon-btn"
+                      onClick={() => onMusicReorderQueue(idx, idx - 1)}
+                      title={locale === 'en' ? 'Move up' : 'Выше'}
+                    >
+                      <ArrowUp size={12} />
+                    </button>
+                  )}
+                  {idx < musicState.queue.length - 1 && (
+                    <button
+                      type="button"
+                      className="ytm-queue-icon-btn"
+                      onClick={() => onMusicReorderQueue(idx, idx + 1)}
+                      title={locale === 'en' ? 'Move down' : 'Ниже'}
+                    >
+                      <ArrowDown size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ytm-queue-icon-btn danger"
+                    onClick={() => onMusicRemoveQueueItem(tr.id)}
+                    title={locale === 'en' ? 'Remove from queue' : 'Удалить из очереди'}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  const renderAddTrackControls = () => {
+    if (!canControlMusic && musicState) {
+      return (
+        <div className="ytm-readonly-note">
+          <Lock size={13} color="var(--gold-hover)" style={{ flexShrink: 0, marginTop: 1 }} />
+          <span>
+            {locale === 'en'
+              ? `Hosted by ${musicState.hostDisplayName}. Only the host can edit the queue right now.`
+              : `Ведущий: ${musicState.hostDisplayName}. Сейчас управлять очередью может только хост.`}
+          </span>
+        </div>
+      );
+    }
+
+    return (
+      <div className="ytm-add-section">
+        <form className="ytm-url-row" onSubmit={handleSubmitMusicUrl}>
+          <input
+            type="url"
+            className="field-input ytm-url-input"
+            value={musicUrlInput}
+            onChange={(e) => setMusicUrlInput(e.target.value)}
+            placeholder={
+              locale === 'en'
+                ? 'YouTube link…'
+                : 'Ссылка YouTube…'
+            }
+            disabled={musicResolving}
+          />
+          <button
+            type="submit"
+            className="btn-primary ytm-url-add-btn"
+            disabled={!musicUrlInput.trim() || musicResolving}
+            title={locale === 'en' ? 'Add to queue' : 'Добавить в очередь'}
+          >
+            {musicResolving ? <Loader2 size={14} className="spin" /> : <Plus size={15} />}
+          </button>
+        </form>
+
+        {isMusicHost && youtubePlugin && !youtubePlugin.installed && (
+          <div className="ytm-plugin-card">
+            <div className="ytm-plugin-copy">
+              <div className="ytm-plugin-title">
+                {locale === 'en'
+                  ? `YouTube plugin (${youtubePlugin.engine})`
+                  : `Плагин YouTube (${youtubePlugin.engine})`}
+              </div>
+              <div className="ytm-plugin-desc">
+                {youtubePlugin.platform === 'android'
+                  ? locale === 'en'
+                    ? 'Android uses NewPipeExtractor. Listeners need zero plugins.'
+                    : 'На Android используется NewPipeExtractor. Слушателям плагин не нужен.'
+                  : locale === 'en'
+                    ? 'Desktop uses yt-dlp (no Python). Listeners need zero plugins.'
+                    : 'На Desktop используется yt-dlp. Слушателям плагин не нужен.'}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn-primary ytm-plugin-btn"
+              disabled={pluginBusy}
+              onClick={onInstallYoutubePlugin}
+            >
+              {pluginBusy ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
+              <span>
+                {pluginBusy
+                  ? locale === 'en'
+                    ? 'Installing…'
+                    : 'Установка…'
+                  : locale === 'en'
+                    ? 'Install'
+                    : 'Установить'}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {isMusicHost && (
+          <div className="ytm-host-row">
+            <input
+              ref={musicFileInputRef}
+              type="file"
+              accept="audio/*,.mp3,.flac,.ogg,.opus,.wav,.m4a"
+              multiple
+              hidden
+              onChange={(e) => {
+                handleAudioFileList(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              className="btn-ghost ytm-file-btn"
+              onClick={() => musicFileInputRef.current?.click()}
+            >
+              <Upload size={13} color="var(--gold-hover)" />
+              <span>{locale === 'en' ? 'Local file' : 'Файл с устройства'}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`ytm-perm-btn ${musicAllowEveryone ? 'active' : ''}`}
+              onClick={onMusicToggleAllowEveryone}
+              title={
+                locale === 'en'
+                  ? 'Who can control playback & queue'
+                  : 'Кто может управлять очередью'
+              }
+            >
+              {musicAllowEveryone ? <Unlock size={12.5} /> : <Lock size={12.5} />}
+              <span>
+                {musicAllowEveryone
+                  ? locale === 'en'
+                    ? 'Everyone'
+                    : 'Все'
+                  : locale === 'en'
+                    ? 'Host only'
+                    : 'Только я'}
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderVolumeControls = (compact = false) => (
+    <div className={`ytm-vol-wrap ${compact ? 'compact' : ''}`}>
+      <button
+        type="button"
+        className={`ytm-icon-btn ${musicMuted || musicVolume === 0 ? 'muted' : ''}`}
+        onClick={onToggleMusicMute}
+        title={
+          musicMuted
+            ? locale === 'en'
+              ? 'Unmute music'
+              : 'Включить музыку'
+            : locale === 'en'
+              ? 'Mute music'
+              : 'Выключить музыку'
+        }
+      >
+        {musicMuted || musicVolume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
+      </button>
+      <input
+        type="range"
+        className="rune-slider ytm-vol-slider"
+        min={0}
+        max={100}
+        step={1}
+        value={effectiveVolPct}
+        style={{ '--slider-pct': `${effectiveVolPct}%` } as React.CSSProperties}
+        onChange={(e) => onSetMusicVolume(Number(e.target.value))}
+        aria-label={locale === 'en' ? 'Music volume' : 'Громкость музыки'}
+      />
+      {!isMusicHost && musicState && (
+        <button
+          type="button"
+          className={`ytm-sync-btn ${musicSyncHostVolume ? 'active' : ''}`}
+          onClick={onToggleSyncHostVolume}
+          title={
+            musicSyncHostVolume
+              ? locale === 'en'
+                ? 'Synced with host volume (click to customize)'
+                : 'Громкость синхронизирована с хостом'
+              : locale === 'en'
+                ? 'Sync volume with host'
+                : 'Синхронизировать громкость с хостом'
+          }
+        >
+          <Link2 size={12.5} />
+          {!compact && <span>{locale === 'en' ? 'Host' : 'С хостом'}</span>}
+        </button>
+      )}
+    </div>
+  );
 
   useEffect(() => {
     if (!outgoingCall) return;
@@ -621,9 +1028,345 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
         </div>
       </header>
 
+      {/* Main Stage Body: Optional Left Music Sidebar (Desktop) / Bottom Sheet (Mobile) + Center Stage */}
+      <div className="voice-stage-body">
+        {!outgoingCall && showMusicPanel && !musicStageExpanded && (
+          <>
+            <div
+              className="voice-music-sheet-backdrop"
+              onClick={() => setShowMusicPanel(false)}
+              aria-hidden="true"
+            />
+            <aside
+              ref={musicPanelRef}
+              className={`voice-music-drawer ${musicDragOver ? 'drag-over' : ''}`}
+              style={
+                sheetDragY > 0 ? { transform: `translateY(${sheetDragY}px)` } : undefined
+              }
+              onDragOver={(e) => {
+                if (!isMusicHost && musicState) return;
+                e.preventDefault();
+                setMusicDragOver(true);
+              }}
+              onDragLeave={() => setMusicDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setMusicDragOver(false);
+                if (!isMusicHost && musicState) return;
+                handleAudioFileList(e.dataTransfer.files);
+              }}
+            >
+              {/* Mobile Swipe-Down Handle */}
+              <div
+                className="voice-music-sheet-handle-zone"
+                onTouchStart={(e) => {
+                  sheetTouchStartYRef.current = e.touches[0]?.clientY ?? null;
+                }}
+                onTouchMove={(e) => {
+                  if (sheetTouchStartYRef.current === null) return;
+                  const dy = (e.touches[0]?.clientY ?? 0) - sheetTouchStartYRef.current;
+                  setSheetDragY(Math.max(0, dy));
+                }}
+                onTouchEnd={() => {
+                  if (sheetDragY > 64) {
+                    setShowMusicPanel(false);
+                  }
+                  setSheetDragY(0);
+                  sheetTouchStartYRef.current = null;
+                }}
+                onClick={() => setShowMusicPanel(false)}
+              >
+                <span className="voice-music-sheet-handle" />
+              </div>
+
+              <div className="ytm-drawer-head">
+                <div className="ytm-drawer-title-wrap">
+                  <AudioLines size={15} color="var(--gold-hover)" />
+                  <span className="ytm-drawer-title">
+                    {locale === 'en' ? 'Music' : 'Музыка'}
+                  </span>
+                </div>
+                <div className="ytm-drawer-head-actions">
+                  {currentTrack && (
+                    <button
+                      type="button"
+                      className="ytm-stage-btn"
+                      onClick={() => {
+                        setMusicStageExpanded(true);
+                        setShowMusicPanel(false);
+                      }}
+                      title={locale === 'en' ? 'Open full music stage' : 'Открыть на сцене'}
+                    >
+                      <Maximize2 size={12.5} />
+                      <span>{locale === 'en' ? 'Stage' : 'На сцену'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ytm-icon-btn"
+                    onClick={() => setShowMusicPanel(false)}
+                    aria-label={locale === 'en' ? 'Collapse player' : 'Свернуть панель'}
+                    title={locale === 'en' ? 'Collapse' : 'Свернуть'}
+                  >
+                    <ChevronDown size={16} />
+                  </button>
+                </div>
+              </div>
+
+              {currentTrack && (
+                <div className="ytm-hero">
+                  <div className="ytm-hero-top">
+                    <div className="ytm-hero-art">
+                      {currentTrack.thumbnailUrl ? (
+                        <img src={currentTrack.thumbnailUrl} alt="" />
+                      ) : (
+                        <Music size={22} color="var(--gold-hover)" />
+                      )}
+                    </div>
+                    <div className="ytm-hero-meta">
+                      <div className="ytm-hero-title">{currentTrack.title}</div>
+                      <div className="ytm-hero-sub">{currentTrack.author}</div>
+                    </div>
+                  </div>
+
+                  <LiveMusicEqualizer
+                    playing={Boolean(musicState?.playing)}
+                    barCount={24}
+                    variant="panel"
+                    getBars={getMusicEqBars}
+                  />
+
+                  <div className="ytm-seek-block">
+                    <input
+                      type="range"
+                      className="rune-slider ytm-seek-slider"
+                      min={0}
+                      max={Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1)}
+                      step={1}
+                      value={Math.min(
+                        Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1),
+                        Math.floor(livePositionSec),
+                      )}
+                      style={{ '--slider-pct': `${progressPct}%` } as React.CSSProperties}
+                      disabled={!canControlMusic || currentTrack.durationSec <= 0}
+                      onChange={(e) => onMusicSeek(Number(e.target.value) * 1000)}
+                      aria-label={locale === 'en' ? 'Seek track' : 'Перемотка трека'}
+                    />
+                    <div className="ytm-seek-times">
+                      <span>{formatTrackTime(livePositionSec)}</span>
+                      <span>
+                        {currentTrack.durationSec > 0
+                          ? formatTrackTime(currentTrack.durationSec)
+                          : 'LIVE'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {canControlMusic && (
+                    <div className="ytm-transport">
+                      <button
+                        type="button"
+                        className="ytm-icon-btn"
+                        onClick={onMusicPrevious}
+                        title={locale === 'en' ? 'Previous' : 'Назад'}
+                      >
+                        <SkipBack size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ytm-play-circle"
+                        onClick={onMusicTogglePlay}
+                        title={
+                          musicState?.playing
+                            ? locale === 'en'
+                              ? 'Pause'
+                              : 'Пауза'
+                            : locale === 'en'
+                              ? 'Play'
+                              : 'Воспроизвести'
+                        }
+                      >
+                        {musicState?.playing ? <Pause size={17} /> : <Play size={17} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="ytm-icon-btn"
+                        disabled={(musicState?.queue.length ?? 0) === 0}
+                        onClick={onMusicNext}
+                        title={locale === 'en' ? 'Next' : 'Далее'}
+                      >
+                        <SkipForward size={16} />
+                      </button>
+                    </div>
+                  )}
+
+                  {renderVolumeControls(false)}
+                </div>
+              )}
+
+              {renderAddTrackControls()}
+
+              {musicError && (
+                <div className="voice-music-error">
+                  <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+                  <span>{musicError}</span>
+                </div>
+              )}
+
+              {renderQueueBlock()}
+            </aside>
+          </>
+        )}
+
       {/* Main Center Stage */}
       <div className="voice-full-canvas">
-        {outgoingCall ? (
+        {!outgoingCall && musicStageExpanded && currentTrack ? (
+          <>
+            {/* Variant C: Full-Stage Music Visualizer Scene (like focused stream!) */}
+            <div className="voice-music-stage-shell">
+              <div className="voice-focus-head">
+                <div className="voice-feed-switcher">
+                  <span className="ytm-stage-heading">
+                    <AudioLines size={14} color="var(--gold-hover)" />
+                    <span>{locale === 'en' ? 'Music Room' : 'Музыкальная сцена'}</span>
+                  </span>
+                </div>
+                <div className="voice-focus-actions">
+                  <button
+                    type="button"
+                    className="voice-focus-action-btn"
+                    onClick={() => setMusicStageExpanded(false)}
+                  >
+                    <LayoutGrid size={13} />
+                    <span>{locale === 'en' ? 'Participants' : 'К участникам'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="voice-music-stage-grid">
+                <div className="voice-music-stage-player">
+                  <div className="ytm-stage-art">
+                    {currentTrack.thumbnailUrl ? (
+                      <img src={currentTrack.thumbnailUrl} alt="" />
+                    ) : (
+                      <Music size={42} color="var(--gold-hover)" strokeWidth={1.5} />
+                    )}
+                  </div>
+                  <div className="ytm-stage-track-meta">
+                    <div className="ytm-stage-title">{currentTrack.title}</div>
+                    <div className="ytm-stage-sub">
+                      {currentTrack.author} · {musicState?.hostDisplayName}
+                    </div>
+                  </div>
+
+                  <LiveMusicEqualizer
+                    playing={Boolean(musicState?.playing)}
+                    barCount={40}
+                    variant="stage"
+                    getBars={getMusicEqBars}
+                  />
+
+                  <div className="ytm-seek-block" style={{ width: '100%', maxWidth: 440 }}>
+                    <input
+                      type="range"
+                      className="rune-slider ytm-seek-slider"
+                      min={0}
+                      max={Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1)}
+                      step={1}
+                      value={Math.min(
+                        Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1),
+                        Math.floor(livePositionSec),
+                      )}
+                      style={{ '--slider-pct': `${progressPct}%` } as React.CSSProperties}
+                      disabled={!canControlMusic || currentTrack.durationSec <= 0}
+                      onChange={(e) => onMusicSeek(Number(e.target.value) * 1000)}
+                      aria-label={locale === 'en' ? 'Seek track' : 'Перемотка трека'}
+                    />
+                    <div className="ytm-seek-times">
+                      <span>{formatTrackTime(livePositionSec)}</span>
+                      <span>
+                        {currentTrack.durationSec > 0
+                          ? formatTrackTime(currentTrack.durationSec)
+                          : 'LIVE'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {canControlMusic && (
+                    <div className="ytm-transport large">
+                      <button
+                        type="button"
+                        className="ytm-icon-btn"
+                        onClick={onMusicPrevious}
+                        title={locale === 'en' ? 'Previous' : 'Назад'}
+                      >
+                        <SkipBack size={18} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ytm-play-circle large"
+                        onClick={onMusicTogglePlay}
+                      >
+                        {musicState?.playing ? <Pause size={20} /> : <Play size={20} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="ytm-icon-btn"
+                        disabled={(musicState?.queue.length ?? 0) === 0}
+                        onClick={onMusicNext}
+                        title={locale === 'en' ? 'Next' : 'Далее'}
+                      >
+                        <SkipForward size={18} />
+                      </button>
+                    </div>
+                  )}
+
+                  <div style={{ width: '100%', maxWidth: 320 }}>
+                    {renderVolumeControls(false)}
+                  </div>
+                </div>
+
+                <div className="voice-music-stage-sidebar">
+                  {renderAddTrackControls()}
+                  {musicError && (
+                    <div className="voice-music-error">
+                      <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+                      <span>{musicError}</span>
+                    </div>
+                  )}
+                  {renderQueueBlock()}
+                </div>
+              </div>
+            </div>
+
+            {/* Compact participant filmstrip beneath Music Stage */}
+            <div className="voice-full-cards-grid compact-strip">
+              {participants.map((p) => (
+                <div
+                  key={p.id}
+                  className={`voice-full-card compact ${p.speaking && !p.muted ? 'speaking' : ''}`}
+                >
+                  <div
+                    className={`voice-full-card-avatar ${p.speaking && !p.muted ? 'speaking' : ''}`}
+                  >
+                    <AvatarMark
+                      name={p.displayName}
+                      crystalSeed={p.crystalSeed}
+                      avatarUrl={p.avatarUrl}
+                      size={42}
+                      ringColor={p.speaking && !p.muted ? 'var(--gold-hover)' : undefined}
+                    />
+                  </div>
+                  <div className="voice-full-card-footer">
+                    <span className="voice-full-name-pill">
+                      <span>{p.displayName}</span>
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        ) : outgoingCall ? (
           <div className="voice-ringing-stage">
             <div className="voice-ringing-avatar-wrap">
               <span className="voice-ringing-pulse" aria-hidden="true" />
@@ -1099,6 +1842,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                         max={200}
                         step={5}
                         value={vol}
+                        style={{ '--slider-pct': `${Math.min(100, vol / 2)}%` } as React.CSSProperties}
                         onChange={(e) => onSetPeerVolume(p.id, Number(e.target.value))}
                         className="rune-slider"
                       />
@@ -1136,279 +1880,80 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
           </div>
         )}
       </div>
+      </div>
 
-      {/* Audio Share Popover Panel (Host queue + YouTube link + Local files + 1-click plugin install) */}
-      {!outgoingCall && showMusicPanel && (
-        <div
-          className={`voice-music-panel ${musicDragOver ? 'drag-over' : ''}`}
-          ref={musicPanelRef}
-          onDragOver={(e) => {
-            if (!isMusicHost && musicState) return;
-            e.preventDefault();
-            setMusicDragOver(true);
-          }}
-          onDragLeave={() => setMusicDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setMusicDragOver(false);
-            if (!isMusicHost && musicState) return;
-            handleAudioFileList(e.dataTransfer.files);
-          }}
-        >
-          <div className="voice-music-panel-head">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-              <Music size={15} color="var(--gold-hover)" />
-              <span className="voice-music-panel-title">
-                {locale === 'en' ? 'Audio Share' : 'Совместная музыка'}
-              </span>
-              <span className="voice-music-badge">E2EE Stereo</span>
-            </div>
+      {/* YouTube Music–style Collapsed Mini-Player Bar above dock */}
+      {!outgoingCall && currentTrack && !musicStageExpanded && (
+        <div className="ytm-minibar">
+          {/* Razor-thin 2px full-width progress bar along the top edge (YouTube Music style) */}
+          <div className="ytm-minibar-progress-track">
+            <div className="ytm-minibar-progress-fill" style={{ width: `${progressPct}%` }} />
+            {canControlMusic && currentTrack.durationSec > 0 && (
+              <input
+                type="range"
+                className="ytm-minibar-progress-input"
+                min={0}
+                max={currentTrack.durationSec}
+                step={1}
+                value={Math.min(currentTrack.durationSec, Math.floor(livePositionSec))}
+                onChange={(e) => onMusicSeek(Number(e.target.value) * 1000)}
+                aria-label={locale === 'en' ? 'Seek track' : 'Перемотка трека'}
+              />
+            )}
+          </div>
+
+          <div className="ytm-minibar-inner">
             <button
               type="button"
-              className="icon-btn"
-              style={{ width: 26, height: 26 }}
-              onClick={() => setShowMusicPanel(false)}
-              aria-label={locale === 'en' ? 'Close' : 'Закрыть'}
+              className="ytm-minibar-info"
+              onClick={() => setShowMusicPanel((v) => !v)}
+              title={
+                showMusicPanel
+                  ? locale === 'en'
+                    ? 'Collapse music panel'
+                    : 'Свернуть панель'
+                  : locale === 'en'
+                    ? 'Expand music player & queue'
+                    : 'Развернуть плеер и очередь'
+              }
             >
-              <X size={14} />
-            </button>
-          </div>
-
-          {!canControlMusic && musicState ? (
-            <div className="voice-music-readonly-note">
-              <Lock size={13.5} color="var(--gold-hover)" />
-              <span>
-                {locale === 'en'
-                  ? `Hosted by ${musicState.hostDisplayName}. Only the host can control playback right now.`
-                  : `Музыку включил(а) ${musicState.hostDisplayName}. Сейчас управлять очередью может только хост — ваша громкость настраивается ниже.`}
-              </span>
-            </div>
-          ) : (
-            <>
-              <form className="voice-music-url-row" onSubmit={handleSubmitMusicUrl}>
-                <input
-                  type="url"
-                  className="field-input voice-music-url-input"
-                  value={musicUrlInput}
-                  onChange={(e) => setMusicUrlInput(e.target.value)}
-                  placeholder={
-                    locale === 'en'
-                      ? 'Paste YouTube link (youtube.com / youtu.be)…'
-                      : 'Вставьте ссылку YouTube (youtube.com / youtu.be)…'
-                  }
-                  disabled={musicResolving}
-                />
-                <button
-                  type="submit"
-                  className="btn-primary voice-music-add-btn"
-                  disabled={!musicUrlInput.trim() || musicResolving}
-                >
-                  {musicResolving ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : (
-                    <Plus size={14} />
-                  )}
-                  <span>{locale === 'en' ? 'Add' : 'В очередь'}</span>
-                </button>
-              </form>
-
-              {/* Inline 1-click platform YouTube plugin installer (only needed by the host!) */}
-              {isMusicHost && youtubePlugin && !youtubePlugin.installed && (
-                <div className="voice-music-plugin-prompt">
-                  <div className="voice-music-plugin-prompt-copy">
-                    <div className="voice-music-plugin-prompt-title">
-                      {locale === 'en'
-                        ? `YouTube plugin (${youtubePlugin.engine}) not installed`
-                        : `Плагин YouTube (${youtubePlugin.engine}) не установлен`}
-                    </div>
-                    <div className="voice-music-plugin-prompt-desc">
-                      {youtubePlugin.platform === 'android'
-                        ? locale === 'en'
-                          ? 'Android uses native NewPipeExtractor (Desktop uses yt-dlp). Listeners in the call need zero plugins.'
-                          : 'На Android используется NewPipeExtractor (на Desktop — yt-dlp). Слушателям в звонке плагины не нужны.'
-                        : locale === 'en'
-                          ? 'Desktop uses standalone yt-dlp (no Python, SHA-256 verified). Listeners in the call need zero plugins.'
-                          : 'На Desktop используется yt-dlp (без Python, проверка SHA-256). Слушателям в звонке плагины не нужны.'}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-primary voice-music-plugin-install-btn"
-                    disabled={pluginBusy}
-                    onClick={onInstallYoutubePlugin}
-                  >
-                    {pluginBusy ? (
-                      <Loader2 size={13.5} className="spin" />
-                    ) : (
-                      <Plus size={13.5} />
-                    )}
-                    <span>
-                      {pluginBusy
-                        ? locale === 'en'
-                          ? 'Installing…'
-                          : 'Установка…'
-                        : locale === 'en'
-                          ? 'Install in 1 click'
-                          : 'Установить в 1 клик'}
-                    </span>
-                  </button>
-                </div>
-              )}
-
-              {/* Local audio files (zero plugins, works immediately on every OS) */}
-              {isMusicHost && (
-                <div className="voice-music-actions-row">
-                  <input
-                    ref={musicFileInputRef}
-                    type="file"
-                    accept="audio/*,.mp3,.flac,.ogg,.opus,.wav,.m4a"
-                    multiple
-                    hidden
-                    onChange={(e) => {
-                      handleAudioFileList(e.target.files);
-                      e.target.value = '';
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="btn-ghost voice-music-file-btn"
-                    onClick={() => musicFileInputRef.current?.click()}
-                  >
-                    <Upload size={13.5} color="var(--gold-hover)" />
-                    <span>
-                      {locale === 'en'
-                        ? 'Pick local audio file (MP3, FLAC, OGG, WAV, M4A)'
-                        : 'Выбрать аудиофайл с устройства (MP3, FLAC, OGG, WAV)'}
-                    </span>
-                  </button>
-                </div>
-              )}
-
-              {/* Host permission switch */}
-              {isMusicHost && (
-                <div className="voice-music-perm-row">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-secondary)' }}>
-                    {musicAllowEveryone ? (
-                      <Unlock size={13} color="var(--gold-hover)" />
-                    ) : (
-                      <Lock size={13} color="var(--text-muted)" />
-                    )}
-                    <span>{locale === 'en' ? 'Playback control' : 'Управление плеером'}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className={`voice-music-perm-toggle ${musicAllowEveryone ? 'open' : ''}`}
-                    onClick={onMusicToggleAllowEveryone}
-                  >
-                    {musicAllowEveryone
-                      ? locale === 'en'
-                        ? 'Everyone in call'
-                        : 'Все участники'
-                      : locale === 'en'
-                        ? 'Host only'
-                        : 'Только я'}
-                  </button>
-                </div>
-              )}
-            </>
-          )}
-
-          {musicError && (
-            <div className="voice-music-error">
-              <AlertTriangle size={13} />
-              <span>{musicError}</span>
-            </div>
-          )}
-
-          {/* Track Queue */}
-          {musicState && (musicState.current || musicState.queue.length > 0) && (
-            <div className="voice-music-queue">
-              <div className="voice-music-queue-head">
-                <span>
-                  {locale === 'en'
-                    ? `Queue (${musicState.queue.length})`
-                    : `Очередь (${musicState.queue.length})`}
-                </span>
-                {isMusicHost && (
-                  <button
-                    type="button"
-                    className="voice-music-stop-link"
-                    onClick={onMusicStop}
-                  >
-                    <Square size={11} />
-                    <span>{locale === 'en' ? 'Stop all' : 'Остановить'}</span>
-                  </button>
+              <div className="ytm-minibar-art">
+                {currentTrack.thumbnailUrl ? (
+                  <img src={currentTrack.thumbnailUrl} alt="" />
+                ) : (
+                  <Music size={14} color="var(--gold-hover)" />
                 )}
               </div>
-              {musicState.queue.length === 0 ? (
-                <div className="voice-music-queue-empty">
-                  {locale === 'en'
-                    ? 'Queue is empty — add a YouTube link or local audio file.'
-                    : 'Очередь пуста — добавьте ссылку YouTube или аудиофайл.'}
+              <LiveMusicEqualizer
+                playing={Boolean(musicState?.playing)}
+                barCount={4}
+                variant="compact"
+                getBars={getMusicEqBars}
+              />
+              <div className="ytm-minibar-text">
+                <div className="ytm-minibar-title">{currentTrack.title}</div>
+                <div className="ytm-minibar-sub">
+                  {currentTrack.author} · {formatTrackTime(livePositionSec)}
+                  {currentTrack.durationSec > 0
+                    ? ` / ${formatTrackTime(currentTrack.durationSec)}`
+                    : ''}
                 </div>
-              ) : (
-                <div className="voice-music-queue-list">
-                  {musicState.queue.map((tr, idx) => (
-                    <div key={tr.id} className="voice-music-queue-item">
-                      <span className="voice-music-queue-idx">{idx + 1}</span>
-                      <div className="voice-music-queue-meta">
-                        <span className="voice-music-queue-title">{tr.title}</span>
-                        <span className="voice-music-queue-sub">
-                          {tr.author}
-                          {tr.durationSec > 0 ? ` · ${formatTrackTime(tr.durationSec)}` : ''}
-                          {' · '}
-                          {tr.source === 'youtube' ? 'YouTube' : locale === 'en' ? 'File' : 'Файл'}
-                        </span>
-                      </div>
-                      {canControlMusic && (
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          style={{ width: 24, height: 24 }}
-                          onClick={() => onMusicRemoveQueueItem(tr.id)}
-                          title={locale === 'en' ? 'Remove from queue' : 'Убрать из очереди'}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Compact "Now Playing" Bar visible to ALL room participants (with personal volume & mute!) */}
-      {!outgoingCall && currentTrack && (
-        <div className="voice-music-nowbar">
-          <div
-            className="voice-music-nowbar-info"
-            onClick={() => setShowMusicPanel((v) => !v)}
-            role="button"
-            tabIndex={0}
-          >
-            <span className={`voice-music-nowbar-icon ${musicState?.playing ? 'playing' : ''}`}>
-              <Music size={14} />
-            </span>
-            <div className="voice-music-nowbar-text">
-              <div className="voice-music-nowbar-title">{currentTrack.title}</div>
-              <div className="voice-music-nowbar-sub">
-                {currentTrack.author} ·{' '}
-                {locale === 'en'
-                  ? `by ${musicState?.hostDisplayName}`
-                  : `включил(а) ${musicState?.hostDisplayName}`}
               </div>
-            </div>
-          </div>
+            </button>
 
-          <div className="voice-music-nowbar-transport">
             {canControlMusic && (
-              <div className="voice-music-nowbar-btns">
+              <div className="ytm-minibar-controls">
                 <button
                   type="button"
-                  className="voice-music-mini-btn"
+                  className="ytm-icon-btn desktop-only-btn"
+                  onClick={onMusicPrevious}
+                  title={locale === 'en' ? 'Previous' : 'Назад'}
+                >
+                  <SkipBack size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="ytm-play-circle small"
                   onClick={onMusicTogglePlay}
                   title={
                     musicState?.playing
@@ -1425,76 +1970,35 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                 {(musicState?.queue.length ?? 0) > 0 && (
                   <button
                     type="button"
-                    className="voice-music-mini-btn"
+                    className="ytm-icon-btn"
                     onClick={onMusicNext}
-                    title={locale === 'en' ? 'Next track' : 'Следующий трек'}
+                    title={locale === 'en' ? 'Next' : 'Далее'}
                   >
-                    <SkipForward size={13.5} />
-                  </button>
-                )}
-                {isMusicHost && (
-                  <button
-                    type="button"
-                    className="voice-music-mini-btn danger"
-                    onClick={onMusicStop}
-                    title={locale === 'en' ? 'Stop music' : 'Остановить музыку'}
-                  >
-                    <Square size={11.5} />
+                    <SkipForward size={14} />
                   </button>
                 )}
               </div>
             )}
 
-            <div className="voice-music-progress-wrap">
-              <span className="voice-music-time">{formatTrackTime(livePositionSec)}</span>
-              <input
-                type="range"
-                className="rune-slider voice-music-seek-slider"
-                min={0}
-                max={Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1)}
-                step={1}
-                value={Math.min(
-                  Math.max(1, currentTrack.durationSec || Math.ceil(livePositionSec) || 1),
-                  Math.floor(livePositionSec),
-                )}
-                disabled={!canControlMusic || currentTrack.durationSec <= 0}
-                onChange={(e) => onMusicSeek(Number(e.target.value) * 1000)}
-                aria-label={locale === 'en' ? 'Seek track' : 'Перемотка трека'}
-              />
-              <span className="voice-music-time">
-                {currentTrack.durationSec > 0 ? formatTrackTime(currentTrack.durationSec) : 'LIVE'}
-              </span>
+            <div className="ytm-minibar-right">
+              {renderVolumeControls(true)}
+              <button
+                type="button"
+                className="ytm-icon-btn"
+                onClick={() => setShowMusicPanel((v) => !v)}
+                aria-label={
+                  showMusicPanel
+                    ? locale === 'en'
+                      ? 'Collapse music panel'
+                      : 'Свернуть панель музыки'
+                    : locale === 'en'
+                      ? 'Expand music panel'
+                      : 'Развернуть панель музыки'
+                }
+              >
+                {showMusicPanel ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+              </button>
             </div>
-          </div>
-
-          {/* Personal Music Volume & Mute — ALWAYS available to every listener independently */}
-          <div className="voice-music-nowbar-vol">
-            <button
-              type="button"
-              className={`voice-music-mini-btn ${musicMuted || musicVolume === 0 ? 'muted' : ''}`}
-              onClick={onToggleMusicMute}
-              title={
-                musicMuted
-                  ? locale === 'en'
-                    ? 'Unmute music for me'
-                    : 'Включить музыку у себя'
-                  : locale === 'en'
-                    ? 'Mute music for me'
-                    : 'Выключить музыку у себя'
-              }
-            >
-              {musicMuted || musicVolume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
-            </button>
-            <input
-              type="range"
-              className="rune-slider voice-music-vol-slider"
-              min={0}
-              max={100}
-              step={2}
-              value={musicMuted ? 0 : musicVolume}
-              onChange={(e) => onSetMusicVolume(Number(e.target.value))}
-              aria-label={locale === 'en' ? 'Personal music volume' : 'Личная громкость музыки'}
-            />
           </div>
         </div>
       )}
@@ -1626,9 +2130,25 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
               <button
                 type="button"
                 className={`voice-dock-btn ${showMusicPanel || Boolean(currentTrack) ? 'active-gold' : ''}`}
-                onClick={() => setShowMusicPanel((v) => !v)}
-                title={locale === 'en' ? 'Audio Share (Music)' : 'Совместная музыка'}
-                aria-label={locale === 'en' ? 'Audio Share (Music)' : 'Совместная музыка'}
+                onClick={handleDockMusicClick}
+                title={
+                  isMusicHost && currentTrack
+                    ? locale === 'en'
+                      ? 'Stop audio sharing'
+                      : 'Остановить трансляцию музыки'
+                    : locale === 'en'
+                      ? 'Audio Share (Music)'
+                      : 'Совместная музыка'
+                }
+                aria-label={
+                  isMusicHost && currentTrack
+                    ? locale === 'en'
+                      ? 'Stop audio sharing'
+                      : 'Остановить трансляцию музыки'
+                    : locale === 'en'
+                      ? 'Audio Share (Music)'
+                      : 'Совместная музыка'
+                }
               >
                 <Music size={17} />
               </button>

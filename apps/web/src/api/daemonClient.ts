@@ -1228,8 +1228,18 @@ export class RuneDaemonClient {
     if (proxyPath.startsWith('http://') || proxyPath.startsWith('https://')) {
       return proxyPath;
     }
-    const base = normalizeBaseUrl(this.config.baseUrl);
     const cleanPath = proxyPath.startsWith('/') ? proxyPath : `/${proxyPath}`;
+    // Inside native Desktop & Android shells, `/v1/audio-share/proxy/{id}` is mounted
+    // SAME-ORIGIN on the WebView UI server so WebKit/WKWebView never silences
+    // `MediaElementAudioSourceNode` -> WebRTC!
+    if (
+      typeof window !== 'undefined' &&
+      getDesktopBootstrap() &&
+      window.location.origin.startsWith('http://127.0.0.1:')
+    ) {
+      return `${window.location.origin}${cleanPath}`;
+    }
+    const base = normalizeBaseUrl(this.config.baseUrl);
     return `${base}${cleanPath}`;
   }
 

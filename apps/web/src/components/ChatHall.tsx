@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDownRight,
   ArrowLeft,
   ArrowUp,
@@ -34,6 +35,7 @@ import {
   Play,
   Plus,
   Radio,
+  RotateCcw,
   Search,
   Server,
   Trash2,
@@ -149,6 +151,7 @@ interface ChatHallProps {
   musicAllowEveryone: boolean;
   musicVolume: number;
   musicMuted: boolean;
+  musicSyncHostVolume: boolean;
   musicResolving: boolean;
   musicError: string | null;
   youtubePlugin: PluginStatusWire | null;
@@ -159,11 +162,16 @@ interface ChatHallProps {
   onMusicTogglePlay: () => void;
   onMusicSeek: (positionMs: number) => void;
   onMusicNext: () => void;
+  onMusicPrevious: () => void;
   onMusicStop: () => void;
   onMusicRemoveQueueItem: (trackId: string) => void;
+  onMusicReorderQueue: (fromIndex: number, toIndex: number) => void;
+  onMusicPlayQueueItem: (trackId: string) => void;
   onMusicToggleAllowEveryone: () => void;
   onSetMusicVolume: (volume: number) => void;
   onToggleMusicMute: () => void;
+  onToggleSyncHostVolume: () => void;
+  getMusicEqBars: (barCount: number) => number[];
   recentCallBanner: RecentCallBannerInfo | null;
   activeVoiceChannelName: string;
   onSetVoiceViewMode: (next: 'room' | 'chat') => void;
@@ -236,6 +244,8 @@ interface ChatHallProps {
   ) => Promise<string | null>;
   onEditMessage: (msgId: string, newBody: string) => void;
   onDeleteMessage: (msgId: string) => void;
+  onRetryMessage?: (msgId: string) => void;
+  onDismissFailedMessage?: (msgId: string) => void;
   onToggleMembers: () => void;
   onMobileBack?: () => void;
   onNotify: (msg: string) => void;
@@ -900,6 +910,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   musicAllowEveryone,
   musicVolume,
   musicMuted,
+  musicSyncHostVolume,
   musicResolving,
   musicError,
   youtubePlugin,
@@ -910,11 +921,16 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onMusicTogglePlay,
   onMusicSeek,
   onMusicNext,
+  onMusicPrevious,
   onMusicStop,
   onMusicRemoveQueueItem,
+  onMusicReorderQueue,
+  onMusicPlayQueueItem,
   onMusicToggleAllowEveryone,
   onSetMusicVolume,
   onToggleMusicMute,
+  onToggleSyncHostVolume,
+  getMusicEqBars,
   recentCallBanner,
   activeVoiceChannelName,
   onSetVoiceViewMode,
@@ -959,6 +975,8 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onResolveAttachmentUrl,
   onEditMessage,
   onDeleteMessage,
+  onRetryMessage,
+  onDismissFailedMessage,
   onToggleMembers,
   onMobileBack,
   onNotify,
@@ -1590,6 +1608,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           musicAllowEveryone={musicAllowEveryone}
           musicVolume={musicVolume}
           musicMuted={musicMuted}
+          musicSyncHostVolume={musicSyncHostVolume}
           musicResolving={musicResolving}
           musicError={musicError}
           youtubePlugin={youtubePlugin}
@@ -1600,11 +1619,16 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           onMusicTogglePlay={onMusicTogglePlay}
           onMusicSeek={onMusicSeek}
           onMusicNext={onMusicNext}
+          onMusicPrevious={onMusicPrevious}
           onMusicStop={onMusicStop}
           onMusicRemoveQueueItem={onMusicRemoveQueueItem}
+          onMusicReorderQueue={onMusicReorderQueue}
+          onMusicPlayQueueItem={onMusicPlayQueueItem}
           onMusicToggleAllowEveryone={onMusicToggleAllowEveryone}
           onSetMusicVolume={onSetMusicVolume}
           onToggleMusicMute={onToggleMusicMute}
+          onToggleSyncHostVolume={onToggleSyncHostVolume}
+          getMusicEqBars={getMusicEqBars}
           invitableContacts={voiceInvitableContacts}
           onShowChat={() => onSetVoiceViewMode('chat')}
           onToggleMic={onToggleMic}
@@ -2496,7 +2520,23 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                           </span>
                         )}
                         {msg.edited && <span className="msg-time">{t('edited')}</span>}
-                        {isOwn && msg.receiptStatus && (
+                        {isOwn && msg.deliveryState === 'sending' && (
+                          <span
+                            className="msg-receipt sending"
+                            title={locale === 'en' ? 'Sending…' : 'Отправляется…'}
+                          >
+                            <Clock size={11.5} />
+                          </span>
+                        )}
+                        {isOwn && msg.deliveryState === 'failed' && (
+                          <span
+                            className="msg-receipt failed"
+                            title={msg.deliveryError || (locale === 'en' ? 'Failed to send' : 'Не отправлено')}
+                          >
+                            <AlertCircle size={12.5} />
+                          </span>
+                        )}
+                        {isOwn && !msg.deliveryState && msg.receiptStatus && (
                           <span
                             className={`msg-receipt ${msg.receiptStatus === 'read' ? 'read' : ''}`}
                             title={
@@ -2574,6 +2614,38 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                           senderId={msg.senderId}
                           onResolveUrl={onResolveAttachmentUrl}
                         />
+                      )}
+
+                      {msg.deliveryState === 'failed' && (
+                        <div className="msg-failed-bar">
+                          <AlertCircle size={12.5} />
+                          <span
+                            className="msg-failed-text"
+                            title={msg.deliveryError}
+                          >
+                            {locale === 'en' ? 'Failed to send' : 'Не отправлено'}
+                          </span>
+                          {onRetryMessage && (
+                            <button
+                              type="button"
+                              className="msg-failed-retry-btn"
+                              onClick={() => onRetryMessage(msg.id)}
+                            >
+                              <RotateCcw size={11.5} />
+                              <span>{locale === 'en' ? 'Retry' : 'Повторить'}</span>
+                            </button>
+                          )}
+                          {onDismissFailedMessage && (
+                            <button
+                              type="button"
+                              className="msg-failed-dismiss-btn"
+                              onClick={() => onDismissFailedMessage(msg.id)}
+                              title={locale === 'en' ? 'Delete' : 'Удалить'}
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
                       )}
 
                       {msg.linkPreview && !isBlurredRoom && (

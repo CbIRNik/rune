@@ -235,6 +235,18 @@ pub fn build_ipc_router(state: IpcState) -> Router {
         .with_state(state)
 }
 
+/// Builds a standalone loopback audio proxy router to be merged directly onto the embedded
+/// WebView UI origin (`apps/desktop` and `apps/android-core`) so `<audio>` elements stream
+/// 100% same-origin (preventing macOS WKWebView cross-origin `MediaElementAudioSourceNode` silence).
+pub fn build_audio_proxy_router(state: IpcState) -> Router {
+    Router::new()
+        .route(
+            "/v1/audio-share/proxy/{track_id}",
+            get(audio_share_proxy_handler).options(cors_preflight),
+        )
+        .with_state(state)
+}
+
 /// Starts the IPC TCP listener strictly on loopback `127.0.0.1:<port>` (NEVER `0.0.0.0`!).
 pub async fn bind_loopback_tcp(port: u16) -> Result<(tokio::net::TcpListener, SocketAddr), DaemonError> {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;

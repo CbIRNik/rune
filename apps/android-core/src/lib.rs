@@ -22,8 +22,8 @@ use rune_core::lock::KdfParams;
 use rune_daemon::{
     engine::DaemonEngine,
     ipc::{
-        IpcConfig, IpcState, attach_cors_headers, bind_loopback_tcp, build_ipc_router,
-        cors_preflight_handler, generate_and_save_ipc_token,
+        IpcConfig, IpcState, attach_cors_headers, bind_loopback_tcp, build_audio_proxy_router,
+        build_ipc_router, cors_preflight_handler, generate_and_save_ipc_token,
     },
     storage::DaemonStorage,
 };
@@ -345,11 +345,13 @@ pub fn start_embedded_android_daemon(
                 let ipc_cfg = IpcConfig::default_for_port(ipc_addr.port(), vec![ui_origin.clone()]);
                 let ipc_state = IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg);
                 let ipc_router = build_ipc_router(ipc_state.clone())
-                    .merge(build_android_biometric_router(ipc_state));
+                    .merge(build_android_biometric_router(ipc_state.clone()));
 
-                let ui_router = Router::new()
-                    .fallback(get(serve_static_asset))
-                    .with_state(Arc::new(canon_web));
+                let ui_router = build_audio_proxy_router(ipc_state).merge(
+                    Router::new()
+                        .fallback(get(serve_static_asset))
+                        .with_state(Arc::new(canon_web)),
+                );
 
                 let ipc_task = tokio::spawn(async move {
                     let _ = axum::serve(ipc_listener, ipc_router).await;

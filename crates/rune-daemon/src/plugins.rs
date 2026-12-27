@@ -711,6 +711,14 @@ impl PluginManager {
         safe_url: &str,
     ) -> Result<ExtractedYoutubeAudio, DaemonError> {
         let mut cmd = self.build_isolated_command(binary_path);
+        // On macOS WKWebView (WebKit/CoreAudio), M4A/AAC routes cleanly through
+        // `MediaElementAudioSourceNode` -> WebRTC, whereas WebM/Opus can bypass Web Audio
+        // and stream silence to remote listeners.
+        #[cfg(target_os = "macos")]
+        let format_selector = "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=webm]/bestaudio/best";
+        #[cfg(not(target_os = "macos"))]
+        let format_selector = "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best";
+
         cmd.args([
             "--no-playlist",
             "--no-warnings",
@@ -718,7 +726,7 @@ impl PluginManager {
             "--ignore-config",
             "--dump-single-json",
             "-f",
-            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+            format_selector,
             "--",
             safe_url,
         ]);

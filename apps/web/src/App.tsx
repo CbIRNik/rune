@@ -467,6 +467,26 @@ export const App: React.FC = () => {
   );
   const autoCheckedUpdatesRef = useRef(false);
   const markedReadMsgIdsRef = useRef<Set<string>>(new Set());
+  const pendingSendPayloadsRef = useRef<
+    Map<
+      string,
+      {
+        scopeKey: string;
+        bodyText: string;
+        payloadBody: string;
+        mode: ActiveChatMode;
+        privacyLevel: PrivacyLevel;
+        guildId?: string;
+        channelId?: string;
+        dmId?: string;
+        peerRuneId?: string;
+        groupId?: string;
+        voiceNote?: VoiceNote;
+        attachment?: MessageAttachment;
+        ttlSecs?: number | null;
+      }
+    >
+  >(new Map());
   const [showGuildManage, setShowGuildManage] = useState(false);
 
   // Rune Plugin System v1 & Host/Listener Audio Stream Sharing
@@ -478,7 +498,18 @@ export const App: React.FC = () => {
     musicStateRef.current = musicState;
   }, [musicState]);
   const [musicVolume, setMusicVolume] = useState<number>(80);
+  const musicVolumeRef = useRef<number>(80);
+  useEffect(() => {
+    musicVolumeRef.current = musicVolume;
+  }, [musicVolume]);
   const [musicMuted, setMusicMuted] = useState<boolean>(false);
+  const [musicSyncHostVolume, setMusicSyncHostVolume] = useState<boolean>(true);
+  const musicSyncHostVolumeRef = useRef<boolean>(true);
+  useEffect(() => {
+    musicSyncHostVolumeRef.current = musicSyncHostVolume;
+  }, [musicSyncHostVolume]);
+  const hostMusicVolBroadcastTimerRef = useRef<number | null>(null);
+  const hostTrackHistoryRef = useRef<MusicTrackMeta[]>([]);
   const [musicAllowEveryonePref, setMusicAllowEveryonePref] = useState<boolean>(false);
   const musicAllowEveryonePrefRef = useRef<boolean>(false);
   useEffect(() => {
@@ -2634,6 +2665,24 @@ export const App: React.FC = () => {
           setMessagesByScope((prev) => {
             const list = prev[uiKey] ?? [];
             if (list.some((m) => m.id === msg.id)) return prev;
+            if (isMe) {
+              // Replace matching optimistic `sending` message in place so WS echo never duplicates!
+              const optIdx = list.findIndex(
+                (m) =>
+                  m.deliveryState === 'sending' &&
+                  m.senderId === 'me' &&
+                  m.body === msg.body &&
+                  Boolean(m.voiceNote) === Boolean(msg.voiceNote) &&
+                  Boolean(m.attachment) === Boolean(msg.attachment),
+              );
+              if (optIdx >= 0) {
+                const replacedId = list[optIdx].id;
+                pendingSendPayloadsRef.current.delete(replacedId);
+                const nextList = [...list];
+                nextList[optIdx] = msg;
+                return { ...prev, [uiKey]: nextList };
+              }
+            }
             isBrandNew = true;
             return { ...prev, [uiKey]: [...list, msg] };
           });
@@ -3506,6 +3555,11 @@ export const App: React.FC = () => {
       }
     }
     hostTrackUrlsRef.current.clear();
+    hostTrackHistoryRef.current = [];
+    if (hostMusicVolBroadcastTimerRef.current !== null) {
+      window.clearTimeout(hostMusicVolBroadcastTimerRef.current);
+      hostMusicVolBroadcastTimerRef.current = null;
+    }
     voiceRtcRef.current?.setMusicStream(null);
     if (wasHost) {
       voiceRtcRef.current?.broadcastMusicState(null);
@@ -3569,6 +3623,9 @@ export const App: React.FC = () => {
       onEnded: () => {
         const cur = musicStateRef.current;
         if (!cur || cur.hostPeerId !== currentUserRef.current.runeId) return;
+        if (cur.current) {
+          hostTrackHistoryRef.current = [...hostTrackHistoryRef.current.slice(-14), cur.current];
+        }
         if (cur.queue.length > 0) {
           const [nextTrack, ...rest] = cur.queue;
           void startHostTrackRef.current(nextTrack, rest, cur.allowEveryoneControl);
@@ -3615,6 +3672,7 @@ export const App: React.FC = () => {
           hostPeerId: currentUserRef.current.runeId,
           hostDisplayName: currentUserRef.current.displayName,
           allowEveryoneControl: allowEveryone,
+          hostVolume: musicVolumeRef.current,
           playing: true,
           positionMs: 0,
           updatedAtMs: Date.now(),
@@ -3799,11 +3857,40 @@ export const App: React.FC = () => {
         return;
       }
       if (cmd.action === 'next') {
+        if (cur.current) {
+          hostTrackHistoryRef.current = [...hostTrackHistoryRef.current.slice(-14), cur.current];
+        }
         if (cur.queue.length > 0) {
           const [nextTrack, ...rest] = cur.queue;
           void startHostTrack(nextTrack, rest, cur.allowEveryoneControl);
         } else {
           stopMusicSession();
+        }
+        return;
+      }
+      if (cmd.action === 'previous') {
+        if (player && player.getPositionMs() > 3500) {
+          player.seek(0);
+          publishHostMusicState({
+            ...cur,
+            seq: ++musicSeqRef.current,
+            positionMs: 0,
+            updatedAtMs: Date.now(),
+          });
+          return;
+        }
+        const prevTrack = hostTrackHistoryRef.current.pop();
+        if (prevTrack && hostTrackUrlsRef.current.has(prevTrack.id)) {
+          const nextQueue = cur.current ? [cur.current, ...cur.queue] : cur.queue;
+          void startHostTrack(prevTrack, nextQueue, cur.allowEveryoneControl);
+        } else if (player) {
+          player.seek(0);
+          publishHostMusicState({
+            ...cur,
+            seq: ++musicSeqRef.current,
+            positionMs: 0,
+            updatedAtMs: Date.now(),
+          });
         }
         return;
       }
@@ -3827,6 +3914,39 @@ export const App: React.FC = () => {
           updatedAtMs: Date.now(),
           queue: cur.queue.filter((t) => t.id !== cmd.trackId),
         });
+        return;
+      }
+      if (cmd.action === 'reorder_queue') {
+        const { fromIndex, toIndex } = cmd;
+        if (
+          fromIndex < 0 ||
+          toIndex < 0 ||
+          fromIndex >= cur.queue.length ||
+          toIndex >= cur.queue.length ||
+          fromIndex === toIndex
+        ) {
+          return;
+        }
+        const nextQueue = [...cur.queue];
+        const [moved] = nextQueue.splice(fromIndex, 1);
+        nextQueue.splice(toIndex, 0, moved);
+        publishHostMusicState({
+          ...cur,
+          seq: ++musicSeqRef.current,
+          updatedAtMs: Date.now(),
+          queue: nextQueue,
+        });
+        return;
+      }
+      if (cmd.action === 'play_queue_item') {
+        const idx = cur.queue.findIndex((t) => t.id === cmd.trackId);
+        if (idx < 0) return;
+        const chosen = cur.queue[idx];
+        if (cur.current) {
+          hostTrackHistoryRef.current = [...hostTrackHistoryRef.current.slice(-14), cur.current];
+        }
+        const remaining = [...cur.queue.slice(0, idx), ...cur.queue.slice(idx + 1)];
+        void startHostTrack(chosen, remaining, cur.allowEveryoneControl);
         return;
       }
       if (cmd.action === 'enqueue_url') {
@@ -3868,6 +3988,63 @@ export const App: React.FC = () => {
     });
   }, [publishHostMusicState]);
 
+  const handleSetMusicVolume = useCallback(
+    (vol: number) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(vol)));
+      setMusicVolume(clamped);
+      musicVolumeRef.current = clamped;
+      if (clamped > 0 && musicMuted) setMusicMuted(false);
+
+      const cur = musicStateRef.current;
+      const selfId = currentUserRef.current.runeId;
+      if (cur && cur.hostPeerId !== selfId) {
+        // Listener manually adjusted volume -> switch off host-volume sync!
+        setMusicSyncHostVolume(false);
+        return;
+      }
+      if (cur && cur.hostPeerId === selfId) {
+        // Host changed volume -> broadcast `hostVolume` smoothly (throttled ~120ms)
+        if (hostMusicVolBroadcastTimerRef.current !== null) {
+          window.clearTimeout(hostMusicVolBroadcastTimerRef.current);
+        }
+        hostMusicVolBroadcastTimerRef.current = window.setTimeout(() => {
+          hostMusicVolBroadcastTimerRef.current = null;
+          const latest = musicStateRef.current;
+          if (!latest || latest.hostPeerId !== selfId) return;
+          publishHostMusicState({
+            ...latest,
+            seq: ++musicSeqRef.current,
+            hostVolume: musicVolumeRef.current,
+            updatedAtMs: Date.now(),
+          });
+        }, 120);
+      }
+    },
+    [musicMuted, publishHostMusicState],
+  );
+
+  const handleToggleSyncHostVolume = useCallback(() => {
+    setMusicSyncHostVolume((prev) => {
+      const next = !prev;
+      if (next && musicStateRef.current) {
+        const hv = musicStateRef.current.hostVolume ?? 80;
+        setMusicVolume(hv);
+        musicVolumeRef.current = hv;
+        if (hv > 0) setMusicMuted(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const getMusicEqBars = useCallback((barCount: number): number[] => {
+    const cur = musicStateRef.current;
+    if (!cur || !cur.playing) return new Array<number>(barCount).fill(0);
+    if (cur.hostPeerId === currentUserRef.current.runeId) {
+      return musicPlayerRef.current?.getFrequencyBars(barCount) ?? new Array<number>(barCount).fill(0);
+    }
+    return voiceRtcRef.current?.getRemoteMusicFrequencyBars(barCount) ?? new Array<number>(barCount).fill(0);
+  }, []);
+
   useEffect(() => {
     onMusicStateHandlerRef.current = (senderId, incoming) => {
       const cur = musicStateRef.current;
@@ -3884,8 +4061,18 @@ export const App: React.FC = () => {
         // Ignore remote music_state takeover while we are actively hosting locally.
         return;
       }
+      if (
+        musicSyncHostVolumeRef.current &&
+        typeof incoming.hostVolume === 'number' &&
+        Number.isFinite(incoming.hostVolume)
+      ) {
+        const hv = Math.max(0, Math.min(100, Math.round(incoming.hostVolume)));
+        setMusicVolume(hv);
+        musicVolumeRef.current = hv;
+      }
       setMusicState({
         ...incoming,
+        hostVolume: typeof incoming.hostVolume === 'number' ? incoming.hostVolume : 80,
         updatedAtMs: Date.now(),
       });
     };
@@ -4587,6 +4774,190 @@ export const App: React.FC = () => {
     return getPrimaryNodeEndpoint();
   };
 
+  const dispatchOptimisticSend = useCallback(
+    async (
+      tempId: string,
+      meta: {
+        scopeKey: string;
+        bodyText: string;
+        payloadBody: string;
+        mode: ActiveChatMode;
+        privacyLevel: PrivacyLevel;
+        guildId?: string;
+        channelId?: string;
+        dmId?: string;
+        peerRuneId?: string;
+        groupId?: string;
+        voiceNote?: VoiceNote;
+        attachment?: MessageAttachment;
+        ttlSecs?: number | null;
+      },
+    ) => {
+      const markFailed = (reason: string) => {
+        setMessagesByScope((prev) => {
+          const list = prev[meta.scopeKey];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [meta.scopeKey]: list.map((m) =>
+              m.id === tempId
+                ? { ...m, deliveryState: 'failed', deliveryError: reason }
+                : m,
+            ),
+          };
+        });
+      };
+
+      const markConfirmed = (realMsgId?: string) => {
+        pendingSendPayloadsRef.current.delete(tempId);
+        setMessagesByScope((prev) => {
+          const list = prev[meta.scopeKey];
+          if (!list) return prev;
+          if (realMsgId && list.some((m) => m.id === realMsgId && m.id !== tempId)) {
+            return {
+              ...prev,
+              [meta.scopeKey]: list.filter((m) => m.id !== tempId),
+            };
+          }
+          return {
+            ...prev,
+            [meta.scopeKey]: list.map((m) =>
+              m.id === tempId
+                ? {
+                    ...m,
+                    id: realMsgId || m.id,
+                    deliveryState: undefined,
+                    deliveryError: undefined,
+                    receiptStatus: m.receiptStatus ?? 'sent',
+                  }
+                : m,
+            ),
+          };
+        });
+      };
+
+      try {
+        let evs: DaemonEvent[] = [];
+        if (meta.mode === 'guild' && meta.guildId && meta.channelId) {
+          evs = await daemonClient.sendCommand(
+            {
+              type: 'send_guild_message',
+              guild_id: meta.guildId,
+              channel_id: meta.channelId,
+              body: meta.payloadBody,
+              reply_to: null,
+              mentions: [],
+              voice_meta: meta.voiceNote
+                ? { duration_ms: meta.voiceNote.durationSec * 1000, waveform: meta.voiceNote.bars }
+                : null,
+              link_preview: null,
+              ttl_secs: meta.ttlSecs ?? null,
+            },
+            { silent: true },
+          );
+        } else if (meta.mode === 'dm' && meta.dmId && meta.peerRuneId) {
+          let resolvedChatId: string | null = isUuid(meta.dmId) ? meta.dmId : null;
+          if (!resolvedChatId) {
+            const pending = pendingDmCreateRef.current.get(meta.dmId);
+            if (pending) {
+              resolvedChatId = await pending;
+            }
+          }
+          evs = await daemonClient.sendCommand(
+            {
+              type: 'send_direct_message',
+              peer: meta.peerRuneId,
+              chat_id: resolvedChatId,
+              privacy_level: toWirePrivacy(meta.privacyLevel),
+              body: meta.payloadBody,
+              reply_to: null,
+              large_file_strategy: meta.attachment?.deliveryMode === 'p2p' ? 'P2POnly' : null,
+              voice_meta: meta.voiceNote
+                ? { duration_ms: meta.voiceNote.durationSec * 1000, waveform: meta.voiceNote.bars }
+                : null,
+              link_preview: null,
+              ttl_secs: meta.ttlSecs ?? null,
+            },
+            { silent: true },
+          );
+          if (!evs.some((e) => e.type === 'error')) {
+            if (meta.privacyLevel === 'shadow' || meta.privacyLevel === 'secret') {
+              void daemonClient
+                .sendCommand({ type: 'drain_p2p_outbox', peer: meta.peerRuneId }, { silent: true })
+                .catch(() => {});
+            }
+          }
+        } else if (meta.mode === 'group' && meta.groupId) {
+          evs = await daemonClient.sendCommand(
+            {
+              type: 'send_group_message',
+              group_id: meta.groupId,
+              body: meta.payloadBody,
+              ttl_secs: meta.ttlSecs ?? null,
+            },
+            { silent: true },
+          );
+        }
+
+        const err = evs.find((e) => e.type === 'error');
+        if (err && err.type === 'error') {
+          markFailed(err.message || (locale === 'en' ? 'Send failed' : 'Не удалось отправить'));
+          return;
+        }
+        const recv = evs.find((e) => e.type === 'message_received');
+        markConfirmed(recv && recv.type === 'message_received' ? recv.msg_id : undefined);
+      } catch (e) {
+        const msg =
+          e instanceof Error
+            ? e.message
+            : locale === 'en'
+              ? 'Network error'
+              : 'Ошибка сети';
+        markFailed(msg);
+      }
+    },
+    [locale],
+  );
+
+  const handleRetryFailedMessage = useCallback(
+    (tempId: string) => {
+      const meta = pendingSendPayloadsRef.current.get(tempId);
+      if (!meta) return;
+      setMessagesByScope((prev) => {
+        const list = prev[meta.scopeKey];
+        if (!list) return prev;
+        return {
+          ...prev,
+          [meta.scopeKey]: list.map((m) =>
+            m.id === tempId
+              ? { ...m, deliveryState: 'sending', deliveryError: undefined }
+              : m,
+          ),
+        };
+      });
+      void dispatchOptimisticSend(tempId, meta);
+    },
+    [dispatchOptimisticSend],
+  );
+
+  const handleDismissFailedMessage = useCallback((tempId: string) => {
+    const meta = pendingSendPayloadsRef.current.get(tempId);
+    pendingSendPayloadsRef.current.delete(tempId);
+    setMessagesByScope((prev) => {
+      if (meta && prev[meta.scopeKey]) {
+        return {
+          ...prev,
+          [meta.scopeKey]: prev[meta.scopeKey].filter((m) => m.id !== tempId),
+        };
+      }
+      const next: Record<string, ChatMessage[]> = {};
+      for (const [k, arr] of Object.entries(prev)) {
+        next[k] = arr.filter((m) => m.id !== tempId);
+      }
+      return next;
+    });
+  }, []);
+
   const handleSendMessage = (
     body: string,
     privacyLevel: PrivacyLevel,
@@ -4617,82 +4988,81 @@ export const App: React.FC = () => {
         attachment,
         forumPost,
       });
-      if (mode === 'guild' && activeGuild && activeChannel && isHex64(activeGuild.id) && isUuid(activeChannel.id)) {
-        void daemonClient.sendCommand({
-          type: 'send_guild_message',
-          guild_id: activeGuild.id,
-          channel_id: activeChannel.id,
-          body: payloadBody,
-          reply_to: null,
-          mentions: [],
-          voice_meta: voiceNote
-            ? { duration_ms: voiceNote.durationSec * 1000, waveform: voiceNote.bars }
-            : null,
-          link_preview: null,
-          ttl_secs: ttlSecs ?? null,
-        });
-        return;
-      }
-      if (mode === 'dm' && activeDm && activeDm.peerRuneId && isHex64(activeDm.peerRuneId)) {
-        const targetDmId = activeDm.id;
-        const targetPeerRuneId = activeDm.peerRuneId;
-        setDmChats((prev) =>
-          prev.map((c) =>
-            c.id === targetDmId
-              ? { ...c, lastMessagePreview: previewText, lastActivity: now }
-              : c,
-          ),
-        );
-        void (async () => {
-          let resolvedChatId: string | null = isUuid(targetDmId) ? targetDmId : null;
-          if (!resolvedChatId) {
-            const pending = pendingDmCreateRef.current.get(targetDmId);
-            if (pending) {
-              resolvedChatId = await pending;
-            }
-          }
-          const evs = await daemonClient.sendCommand({
-            type: 'send_direct_message',
-            peer: targetPeerRuneId,
-            chat_id: resolvedChatId,
-            privacy_level: toWirePrivacy(effectivePrivacy),
-            body: payloadBody,
-            reply_to: null,
-            large_file_strategy: attachment?.deliveryMode === 'p2p' ? 'P2POnly' : null,
-            voice_meta: voiceNote
-              ? { duration_ms: voiceNote.durationSec * 1000, waveform: voiceNote.bars }
-              : null,
-            link_preview: null,
-            ttl_secs: ttlSecs ?? null,
-          });
-          const err = evs.find((e) => e.type === 'error');
-          if (err && err.type === 'error') return;
-          if (effectivePrivacy === 'shadow' || effectivePrivacy === 'secret') {
-            void daemonClient
-              .sendCommand({ type: 'drain_p2p_outbox', peer: targetPeerRuneId }, { silent: true })
-              .catch(() => {});
-          }
-        })();
-        return;
-      }
-      if (mode === 'group' && activeGroup && isHex64(activeGroup.id)) {
-        setGroups((prev) =>
-          prev.map((g) =>
-            g.id === activeGroup.id
-              ? {
-                  ...g,
-                  lastMessagePreview: `${currentUser.displayName}: ${previewText}`,
-                  lastActivity: now,
-                }
-              : g,
-          ),
-        );
-        void daemonClient.sendCommand({
-          type: 'send_group_message',
-          group_id: activeGroup.id,
-          body: payloadBody,
-          ttl_secs: ttlSecs ?? null,
-        });
+
+      const isValidGuild =
+        mode === 'guild' &&
+        activeGuild &&
+        activeChannel &&
+        isHex64(activeGuild.id) &&
+        isUuid(activeChannel.id);
+      const isValidDm =
+        mode === 'dm' && activeDm && activeDm.peerRuneId && isHex64(activeDm.peerRuneId);
+      const isValidGroup = mode === 'group' && activeGroup && isHex64(activeGroup.id);
+
+      if (isValidGuild || isValidDm || isValidGroup) {
+        const tempId = `pending-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+        const optimisticMsg: ChatMessage = {
+          id: tempId,
+          scopeId: currentScopeId,
+          senderId: 'me',
+          senderName: currentUser.displayName,
+          senderAvatarUrl: currentUser.avatarUrl,
+          body,
+          createdAt: now,
+          privacyLevel: effectivePrivacy,
+          deliveryState: 'sending',
+          expiresAtMs,
+          replyTo,
+          attachment,
+          voiceNote,
+          forumPost,
+        };
+        // Instant 0ms Telegram/Discord optimistic append!
+        setMessagesByScope((prev) => ({
+          ...prev,
+          [currentScopeId]: [...(prev[currentScopeId] ?? []), optimisticMsg],
+        }));
+        setFreshMessageId(tempId);
+
+        if (isValidDm && activeDm) {
+          setDmChats((prev) =>
+            prev.map((c) =>
+              c.id === activeDm.id
+                ? { ...c, lastMessagePreview: previewText, lastActivity: now }
+                : c,
+            ),
+          );
+        } else if (isValidGroup && activeGroup) {
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === activeGroup.id
+                ? {
+                    ...g,
+                    lastMessagePreview: `${currentUser.displayName}: ${previewText}`,
+                    lastActivity: now,
+                  }
+                : g,
+            ),
+          );
+        }
+
+        const meta = {
+          scopeKey: currentScopeId,
+          bodyText: body,
+          payloadBody,
+          mode,
+          privacyLevel: effectivePrivacy,
+          guildId: isValidGuild ? activeGuild!.id : undefined,
+          channelId: isValidGuild ? activeChannel!.id : undefined,
+          dmId: isValidDm ? activeDm!.id : undefined,
+          peerRuneId: isValidDm ? activeDm!.peerRuneId : undefined,
+          groupId: isValidGroup ? activeGroup!.id : undefined,
+          voiceNote,
+          attachment,
+          ttlSecs: ttlSecs ?? null,
+        };
+        pendingSendPayloadsRef.current.set(tempId, meta);
+        void dispatchOptimisticSend(tempId, meta);
         return;
       }
     }
@@ -7133,6 +7503,7 @@ export const App: React.FC = () => {
         musicAllowEveryone={musicState ? musicState.allowEveryoneControl : musicAllowEveryonePref}
         musicVolume={musicVolume}
         musicMuted={musicMuted}
+        musicSyncHostVolume={musicSyncHostVolume}
         musicResolving={musicResolving}
         musicError={musicError}
         youtubePlugin={youtubePlugin}
@@ -7145,16 +7516,22 @@ export const App: React.FC = () => {
         onMusicTogglePlay={() => sendOrExecMusicCmd({ action: 'toggle_play' })}
         onMusicSeek={(posMs) => sendOrExecMusicCmd({ action: 'seek', positionMs: posMs })}
         onMusicNext={() => sendOrExecMusicCmd({ action: 'next' })}
+        onMusicPrevious={() => sendOrExecMusicCmd({ action: 'previous' })}
         onMusicStop={stopMusicSession}
         onMusicRemoveQueueItem={(trackId) =>
           sendOrExecMusicCmd({ action: 'remove_queue', trackId })
         }
+        onMusicReorderQueue={(fromIndex, toIndex) =>
+          sendOrExecMusicCmd({ action: 'reorder_queue', fromIndex, toIndex })
+        }
+        onMusicPlayQueueItem={(trackId) =>
+          sendOrExecMusicCmd({ action: 'play_queue_item', trackId })
+        }
         onMusicToggleAllowEveryone={handleToggleAllowEveryoneMusic}
-        onSetMusicVolume={(vol) => {
-          setMusicVolume(vol);
-          if (vol > 0 && musicMuted) setMusicMuted(false);
-        }}
+        onSetMusicVolume={handleSetMusicVolume}
         onToggleMusicMute={() => setMusicMuted((m) => !m)}
+        onToggleSyncHostVolume={handleToggleSyncHostVolume}
+        getMusicEqBars={getMusicEqBars}
         recentCallBanner={recentCallBanner}
         activeVoiceChannelName={activeVoiceChannelName}
         onSetVoiceViewMode={setVoiceViewMode}
@@ -7314,6 +7691,8 @@ export const App: React.FC = () => {
         onResolveAttachmentUrl={handleResolveAttachmentUrl}
         onEditMessage={handleEditMessage}
         onDeleteMessage={handleDeleteMessage}
+        onRetryMessage={handleRetryFailedMessage}
+        onDismissFailedMessage={handleDismissFailedMessage}
         onToggleMembers={() =>
           setShowMembers((v) => {
             const next = !v;

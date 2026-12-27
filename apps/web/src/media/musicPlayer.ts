@@ -1,15 +1,16 @@
 /**
  * Host-side stereo Audio Share engine for Rune voice rooms.
  *
- * Plays either a local audio File (`URL.createObjectURL`) or a proxied YouTube loopback
- * stream (`/v1/audio-share/proxy/{id}?s=<token>`) through a hidden `<audio crossOrigin="anonymous">`
- * routed via Web Audio API into TWO completely independent paths:
+ * Plays either a local audio File (`URL.createObjectURL`) or a same-origin proxied YouTube
+ * stream (`/v1/audio-share/proxy/{id}?s=<token>`) through a hidden `<audio>` routed via Web Audio
+ * API into TWO independent paths plus a real-time `AnalyserNode` for the live equalizer:
  *
- *   1. `localGainNode -> audioCtx.destination`: host's own local monitoring with personal
- *      `musicVolume` / `musicMuted` / `deafened` (muting locally NEVER silences the room!).
- *   2. `MediaStreamAudioDestinationNode` (100% pure stereo, zero voice DSP): attached to
- *      `VoiceRtcManager.setMusicStream()` so every listener in the room receives clean
- *      E2EE Opus stereo audio with zero plugins required.
+ *   1. `localGainNode -> audioCtx.destination`: host's personal monitoring volume/mute.
+ *   2. `MediaStreamAudioDestinationNode` (100% stereo, zero voice DSP): attached to
+ *      `VoiceRtcManager.setMusicStream()` for E2EE WebRTC broadcast to all listeners.
+ *   3. `AnalyserNode`: real-time frequency bars + silence watchdog (if WKWebView ever bypasses
+ *      `MediaElementAudioSourceNode` on an HTTP stream, transparently buffers into a same-origin
+ *      `blob:` URL so remote listeners ALWAYS receive stereo audio!).
  */
 
 const HOST_AUDIO_SINK_ID = 'rune-music-host-sink';
@@ -45,10 +46,13 @@ export class RuneMusicPlayer {
   private audioEl: HTMLAudioElement | null = null;
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
+  private analyser: AnalyserNode | null = null;
   private localGain: GainNode | null = null;
   private rtcDestination: MediaStreamAudioDestinationNode | null = null;
   private fallbackStream: MediaStream | null = null;
   private activeObjectUrl: string | null = null;
+  private silenceWatchdogTimer: number | null = null;
+  private loadEpoch = 0;
   private volumePercent = 80;
   private muted = false;
   private deafened = false;
@@ -67,8 +71,6 @@ export class RuneMusicPlayer {
     audio.preload = 'auto';
     audio.setAttribute('playsinline', '');
     (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
-    // Keep element at full gain — local monitoring volume is controlled by `localGain`,
-    // while `rtcDestination` always gets 100% full-scale stereo audio!
     audio.volume = 1;
     audio.muted = false;
 
@@ -126,23 +128,28 @@ export class RuneMusicPlayer {
     try {
       const ctx = new AudioCtx({ sampleRate: 48000 });
       const source = ctx.createMediaElementSource(audio);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.78;
+
       const gain = ctx.createGain();
       gain.gain.value = this.effectiveLocalGain();
 
       const dest = ctx.createMediaStreamDestination();
       dest.channelCount = 2;
 
+      source.connect(analyser);
       source.connect(gain);
       gain.connect(ctx.destination);
       source.connect(dest);
 
       this.audioCtx = ctx;
       this.sourceNode = source;
+      this.analyser = analyser;
       this.localGain = gain;
       this.rtcDestination = dest;
       this.applyOutputDeviceToCtx();
     } catch {
-      // Fallback: try captureStream if AudioContext graph is restricted.
       const cap = audio as HTMLAudioElement & {
         captureStream?: () => MediaStream;
         mozCaptureStream?: () => MediaStream;
@@ -187,7 +194,6 @@ export class RuneMusicPlayer {
         this.localGain.gain.value = targetGain;
       }
     } else if (this.audioEl) {
-      // Only touch element volume if Web Audio graph is unavailable.
       this.audioEl.volume = targetGain;
       this.audioEl.muted = muted || deafened;
     }
@@ -198,11 +204,109 @@ export class RuneMusicPlayer {
     return this.rtcDestination?.stream ?? this.fallbackStream;
   }
 
+  /** Returns normalized `0..1` real-time frequency bars from the host's live audio graph. */
+  public getFrequencyBars(barCount: number): number[] {
+    if (!this.analyser || !this.isPlaying()) {
+      return new Array<number>(barCount).fill(0);
+    }
+    const bins = new Uint8Array(this.analyser.frequencyBinCount);
+    this.analyser.getByteFrequencyData(bins);
+    // Focus on musical frequency range (first ~75% of FFT bins)
+    const usable = Math.max(barCount, Math.floor(bins.length * 0.78));
+    const step = usable / barCount;
+    const out: number[] = [];
+    for (let i = 0; i < barCount; i += 1) {
+      const start = Math.floor(i * step);
+      const end = Math.max(start + 1, Math.floor((i + 1) * step));
+      let sum = 0;
+      for (let j = start; j < end && j < bins.length; j += 1) {
+        sum += bins[j];
+      }
+      out.push(Math.min(1, sum / ((end - start) * 235)));
+    }
+    return out;
+  }
+
+  private clearSilenceWatchdog(): void {
+    if (this.silenceWatchdogTimer !== null) {
+      window.clearTimeout(this.silenceWatchdogTimer);
+      this.silenceWatchdogTimer = null;
+    }
+  }
+
+  private hasNonZeroWebAudioEnergy(): boolean {
+    if (!this.analyser) return true;
+    const td = new Uint8Array(this.analyser.fftSize);
+    this.analyser.getByteTimeDomainData(td);
+    for (let i = 0; i < td.length; i += 1) {
+      if (Math.abs(td[i] - 128) > 1) return true;
+    }
+    return false;
+  }
+
+  private scheduleWebAudioSilenceFallback(httpUrl: string, epoch: number): void {
+    this.clearSilenceWatchdog();
+    if (!this.analyser || httpUrl.startsWith('blob:')) return;
+
+    let checks = 0;
+    const probe = () => {
+      if (this.disposed || this.loadEpoch !== epoch || !this.audioEl) return;
+      if (this.audioEl.paused || this.audioEl.ended || this.audioEl.currentTime < 0.45) {
+        if (checks < 8) {
+          checks += 1;
+          this.silenceWatchdogTimer = window.setTimeout(probe, 400);
+        }
+        return;
+      }
+      if (this.hasNonZeroWebAudioEnergy()) {
+        // Real PCM samples are flowing into WebAudio & WebRTC!
+        return;
+      }
+      checks += 1;
+      if (checks < 4) {
+        this.silenceWatchdogTimer = window.setTimeout(probe, 350);
+        return;
+      }
+      // WebKit bypassed MediaElementAudioSourceNode on this HTTP stream -> buffer to same-origin Blob!
+      void (async () => {
+        try {
+          const resp = await fetch(httpUrl);
+          if (!resp.ok || this.disposed || this.loadEpoch !== epoch || !this.audioEl) return;
+          const blob = await resp.blob();
+          if (this.disposed || this.loadEpoch !== epoch || !this.audioEl) return;
+          const resumeAt = this.audioEl.currentTime || 0;
+          const wasPaused = this.audioEl.paused;
+          const blobUrl = URL.createObjectURL(blob);
+          this.revokeActiveObjectUrl();
+          this.activeObjectUrl = blobUrl;
+          this.audioEl.src = blobUrl;
+          this.audioEl.load();
+          if (resumeAt > 0.2) {
+            try {
+              this.audioEl.currentTime = resumeAt;
+            } catch {
+              // Ignore seek race.
+            }
+          }
+          if (!wasPaused) {
+            await this.audioEl.play().catch(() => {});
+          }
+        } catch {
+          // Keep current playback intact if blob fetch fails.
+        }
+      })();
+    };
+
+    this.silenceWatchdogTimer = window.setTimeout(probe, 1100);
+  }
+
   public async loadAndPlay(
     url: string,
     opts?: { isObjectUrl?: boolean; startPositionSec?: number },
   ): Promise<MediaStream | null> {
     const audio = this.ensureAudioGraph();
+    this.clearSilenceWatchdog();
+    const epoch = ++this.loadEpoch;
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       await this.audioCtx.resume().catch(() => {});
     }
@@ -217,10 +321,13 @@ export class RuneMusicPlayer {
       try {
         audio.currentTime = opts.startPositionSec;
       } catch {
-        // Ignore seek-before-metadata; metadata handler still works.
+        // Ignore seek-before-metadata.
       }
     }
     await audio.play();
+    if (!opts?.isObjectUrl) {
+      this.scheduleWebAudioSilenceFallback(url, epoch);
+    }
     return this.getOutboundStream();
   }
 
@@ -265,6 +372,8 @@ export class RuneMusicPlayer {
   }
 
   public stop(): void {
+    this.clearSilenceWatchdog();
+    this.loadEpoch += 1;
     if (this.audioEl) {
       this.audioEl.pause();
       this.audioEl.removeAttribute('src');
@@ -290,12 +399,17 @@ export class RuneMusicPlayer {
     try {
       this.sourceNode?.disconnect();
     } catch {
-      // Ignore.
+      // Ignore cleanup error.
+    }
+    try {
+      this.analyser?.disconnect();
+    } catch {
+      // Ignore cleanup error.
     }
     try {
       this.localGain?.disconnect();
     } catch {
-      // Ignore.
+      // Ignore cleanup error.
     }
     if (this.audioCtx) {
       void this.audioCtx.close().catch(() => {});
@@ -306,6 +420,7 @@ export class RuneMusicPlayer {
       this.audioEl = null;
     }
     this.sourceNode = null;
+    this.analyser = null;
     this.localGain = null;
     this.rtcDestination = null;
     this.fallbackStream = null;

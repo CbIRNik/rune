@@ -500,6 +500,8 @@ export interface ChatMessage {
   isSystem?: boolean;
   privacyLevel: PrivacyLevel;
   receiptStatus?: ReceiptStatus;
+  deliveryState?: 'sending' | 'failed';
+  deliveryError?: string;
   expiresAtMs?: number;
   ttlLabel?: string;
   whisperTo?: WhisperRecipientRef[];

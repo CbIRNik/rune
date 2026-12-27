@@ -29,7 +29,8 @@ use rune_core::lock::KdfParams;
 use rune_daemon::{
     engine::DaemonEngine,
     ipc::{
-        IpcConfig, IpcState, bind_loopback_tcp, build_ipc_router, generate_and_save_ipc_token,
+        IpcConfig, IpcState, bind_loopback_tcp, build_audio_proxy_router, build_ipc_router,
+        generate_and_save_ipc_token,
     },
     storage::DaemonStorage,
 };
@@ -373,22 +374,14 @@ async fn start_services(
 
     let mut tasks = Vec::new();
 
-    // 1. Start loopback static asset server serving production `apps/web/dist`.
-    let web_state = Arc::new(web_root);
-    let static_router = Router::new()
-        .route("/", get(serve_static_asset))
-        .fallback(get(serve_static_asset))
-        .with_state(web_state);
+    // 1. Bind loopback static asset listener first so we know `ui_origin` for strict IPC allowlist.
     let ui_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("failed to bind local UI server: {e}"))?;
     let ui_addr = ui_listener.local_addr().map_err(|e| e.to_string())?;
     let ui_origin = format!("http://{ui_addr}");
-    tasks.push(tokio::spawn(async move {
-        let _ = axum::serve(ui_listener, static_router).await;
-    }));
 
-    // 3. Start embedded `rune-daemon` strictly on loopback with fresh 32-byte `0600` Bearer token
+    // 2. Start embedded `rune-daemon` strictly on loopback with fresh 32-byte `0600` Bearer token
     //    and strict Origin allowlist granting access ONLY to our embedded UI origin.
     let db_path = daemon_dir.join("daemon.db");
     let token_path = daemon_dir.join("ipc.token");
@@ -422,6 +415,19 @@ async fn start_services(
     ipc_cfg.allowed_origins.push(ui_origin.to_ascii_lowercase());
 
     let ipc_state = IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg);
+    // Mount `/v1/audio-share/proxy/{track_id}` SAME-ORIGIN on the UI server so WebKit/WKWebView
+    // routes proxied YouTube streams through `MediaElementAudioSourceNode` -> WebRTC cleanly!
+    let web_state = Arc::new(web_root);
+    let static_router = build_audio_proxy_router(ipc_state.clone()).merge(
+        Router::new()
+            .route("/", get(serve_static_asset))
+            .fallback(get(serve_static_asset))
+            .with_state(web_state),
+    );
+    tasks.push(tokio::spawn(async move {
+        let _ = axum::serve(ui_listener, static_router).await;
+    }));
+
     let ipc_router = build_ipc_router(ipc_state.clone())
         .merge(biometric::build_biometric_router(ipc_state));
     tasks.push(tokio::spawn(async move {

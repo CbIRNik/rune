@@ -10,6 +10,7 @@ import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
@@ -29,21 +30,20 @@ data class ResolvedNewPipeAudio(
 )
 
 /**
- * Native Android Rune plugin (`youtube-newpipe`) powered by NewPipeExtractor.
+ * Native Android Rune plugin (`youtube-newpipe`) powered by NewPipeExtractor v0.27.2.
  *
- * Unlike Desktop (which installs standalone `yt-dlp`), Android uses `NewPipeExtractor`
- * directly inside the app JVM with 1-click activation in Settings -> Plugins or inline in the
- * voice room audio player. Listeners in the call do NOT need any plugin installed.
+ * Uses NewPipeExtractor's VisionOS InnerTube client and official Firefox fallback User-Agent,
+ * avoiding WEB-client PoToken/bot walls while keeping zero dependencies on listeners.
  */
 object YoutubeNewPipePlugin {
     const val PLUGIN_ID = "youtube-newpipe"
-    private const val ENGINE_VERSION = "0.26.5"
+    private const val ENGINE_VERSION = "0.27.2"
     private const val PREFS_NAME = "rune_plugins"
     private const val KEY_INSTALLED = "youtube_newpipe_installed"
     private const val KEY_INSTALLED_AT = "youtube_newpipe_installed_at"
     private const val KEY_UPDATED_AT = "youtube_newpipe_updated_at"
     private const val DEFAULT_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
 
     private val allowedYoutubeHosts = setOf(
         "youtube.com",
@@ -56,6 +56,9 @@ object YoutubeNewPipePlugin {
 
     @Volatile
     private var initialized = false
+
+    @Volatile
+    private var lastPlayerUserAgent: String = DEFAULT_USER_AGENT
 
     @Synchronized
     private fun ensureExtractorInit() {
@@ -148,13 +151,39 @@ object YoutubeNewPipePlugin {
             )
         }
         ensureExtractorInit()
+        lastPlayerUserAgent = DEFAULT_USER_AGENT
 
-        val info = StreamInfo.getInfo(ServiceList.YouTube, safeUrl)
-        val bestStream = pickBestAudioStream(info.audioStreams)
-            ?: throw IllegalStateException("Не удалось найти доступный аудиопоток для этого видео YouTube")
+        val info = try {
+            StreamInfo.getInfo(ServiceList.YouTube, safeUrl)
+        } catch (_: SignInConfirmNotBotException) {
+            throw IllegalStateException(
+                "YouTube временно ограничил анонимный доступ с этого IP/VPN. Переключите VPN-сервер или сеть и попробуйте снова.",
+            )
+        } catch (e: Throwable) {
+            val msg = e.message ?: ""
+            if (msg.contains("bot", ignoreCase = true) || msg.contains("LOGIN_REQUIRED", ignoreCase = true)) {
+                throw IllegalStateException(
+                    "YouTube временно ограничил анонимный доступ с этого IP/VPN. Переключите VPN-сервер или сеть и попробуйте снова.",
+                )
+            }
+            throw e
+        }
 
-        val streamUrl = bestStream.content
-        val mime = bestStream.format?.getMimeType()?.takeIf { it.isNotBlank() } ?: "audio/webm"
+        val bestAudio = pickBestAudioStream(info.audioStreams)
+        val streamUrl: String
+        val mime: String
+        if (bestAudio != null) {
+            streamUrl = bestAudio.content
+            mime = bestAudio.format?.getMimeType()?.takeIf { it.isNotBlank() } ?: "audio/mp4"
+        } else {
+            val muxed = info.videoStreams.firstOrNull {
+                it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP &&
+                    (it.content.startsWith("http://") || it.content.startsWith("https://"))
+            } ?: throw IllegalStateException("Не удалось найти доступный аудиопоток для этого видео YouTube")
+            streamUrl = muxed.content
+            mime = muxed.format?.getMimeType()?.takeIf { it.isNotBlank() } ?: "video/mp4"
+        }
+
         val thumb = info.thumbnails.lastOrNull()?.url?.takeIf { it.startsWith("http") }
         val durationSec = if (info.duration > 0L) info.duration else 0L
 
@@ -166,7 +195,7 @@ object YoutubeNewPipePlugin {
             durationSec = durationSec,
             thumbnailUrl = thumb,
             mimeType = mime,
-            headers = mapOf("User-Agent" to DEFAULT_USER_AGENT),
+            headers = mapOf("User-Agent" to lastPlayerUserAgent),
         )
     }
 
@@ -181,8 +210,8 @@ object YoutubeNewPipePlugin {
         return pool.maxByOrNull { stream ->
             val suffix = stream.format?.getSuffix()?.lowercase() ?: ""
             val formatBonus = when (suffix) {
-                "webm", "opus" -> 500
-                "m4a" -> 350
+                "m4a", "mp4" -> 500
+                "webm", "opus" -> 420
                 else -> 0
             }
             formatBonus + stream.averageBitrate.coerceAtLeast(0)
@@ -194,16 +223,26 @@ object YoutubeNewPipePlugin {
             val method = request.httpMethod()
             val url = request.url()
             val body = request.dataToSend()
+            val reqHeaders = request.headers()
+
+            val hasCustomUa = reqHeaders.keys.any { it.equals("User-Agent", ignoreCase = true) }
+            if (url.contains("/youtubei/v1/player")) {
+                reqHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                    ?.value?.firstOrNull()?.takeIf { it.isNotBlank() }
+                    ?.let { lastPlayerUserAgent = it }
+            }
 
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = 15_000
                 readTimeout = 20_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
-                for ((key, values) in request.headers()) {
-                    if (values.isNotEmpty()) {
-                        setRequestProperty(key, values.joinToString(", "))
+                if (!hasCustomUa) {
+                    setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
+                }
+                for ((key, values) in reqHeaders) {
+                    for (v in values) {
+                        addRequestProperty(key, v)
                     }
                 }
                 if (body != null) {
