@@ -12,20 +12,25 @@ use std::{
 };
 
 use axum::{
-    Router,
-    extract::State,
-    http::{HeaderValue, StatusCode, Uri, header},
+    Json, Router,
+    extract::{Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use rune_core::lock::KdfParams;
 use rune_daemon::{
     engine::DaemonEngine,
-    ipc::{IpcConfig, IpcState, bind_loopback_tcp, build_ipc_router, generate_and_save_ipc_token},
+    ipc::{
+        IpcConfig, IpcState, attach_cors_headers, bind_loopback_tcp, build_ipc_router,
+        cors_preflight_handler, generate_and_save_ipc_token,
+    },
     storage::DaemonStorage,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +129,124 @@ async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> R
     }
 }
 
+#[derive(Deserialize)]
+struct VerifyPasswordReq {
+    profile_id: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct SetBiometricFlagReq {
+    profile_id: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct BiometricFlagQuery {
+    profile_id: Option<String>,
+}
+
+async fn android_verify_password_handler(
+    State(state): State<IpcState>,
+    headers: HeaderMap,
+    Json(req): Json<VerifyPasswordReq>,
+) -> Response {
+    let origin = match state.verify_http_security(&headers) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    let password = Zeroizing::new(req.password);
+    let Ok(pid) = Uuid::parse_str(&req.profile_id) else {
+        return attach_cors_headers(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "Invalid profile_id" })),
+            )
+                .into_response(),
+            origin,
+        );
+    };
+    let valid = {
+        let eng = state.engine().lock().await;
+        eng.verify_profile_password(pid, &password)
+            .await
+            .unwrap_or(false)
+    };
+    attach_cors_headers(
+        Json(serde_json::json!({
+            "ok": valid,
+            "error": if valid { serde_json::Value::Null } else { serde_json::json!("Неверный локальный пароль устройства") }
+        }))
+        .into_response(),
+        origin,
+    )
+}
+
+async fn android_set_biometric_flag_handler(
+    State(state): State<IpcState>,
+    headers: HeaderMap,
+    Json(req): Json<SetBiometricFlagReq>,
+) -> Response {
+    let origin = match state.verify_http_security(&headers) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    if let Ok(pid) = Uuid::parse_str(&req.profile_id) {
+        let _ = state
+            .engine()
+            .lock()
+            .await
+            .set_biometric_enabled(pid, req.enabled)
+            .await;
+    }
+    attach_cors_headers(Json(serde_json::json!({ "ok": true })).into_response(), origin)
+}
+
+async fn android_get_biometric_flag_handler(
+    State(state): State<IpcState>,
+    headers: HeaderMap,
+    Query(q): Query<BiometricFlagQuery>,
+) -> Response {
+    let origin = match state.verify_http_security(&headers) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    let enrolled = if let Some(raw) = q.profile_id.as_deref()
+        && let Ok(pid) = Uuid::parse_str(raw)
+    {
+        state
+            .engine()
+            .lock()
+            .await
+            .is_biometric_enabled(pid)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    attach_cors_headers(
+        Json(serde_json::json!({ "enrolled": enrolled })).into_response(),
+        origin,
+    )
+}
+
+fn build_android_biometric_router(state: IpcState) -> Router {
+    Router::new()
+        .route(
+            "/v1/biometric/verify-password",
+            post(android_verify_password_handler).options(cors_preflight_handler),
+        )
+        .route(
+            "/v1/biometric/set-flag",
+            post(android_set_biometric_flag_handler).options(cors_preflight_handler),
+        )
+        .route(
+            "/v1/biometric/flag",
+            get(android_get_biometric_flag_handler).options(cors_preflight_handler),
+        )
+        .with_state(state)
+}
+
 /// Starts (or idempotently returns) the embedded Android loopback `rune-daemon` + web host.
 pub fn start_embedded_android_daemon(
     data_dir: PathBuf,
@@ -220,8 +343,9 @@ pub fn start_embedded_android_daemon(
                 let ipc_base = format!("http://127.0.0.1:{}", ipc_addr.port());
 
                 let ipc_cfg = IpcConfig::default_for_port(ipc_addr.port(), vec![ui_origin.clone()]);
-                let ipc_router =
-                    build_ipc_router(IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg));
+                let ipc_state = IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg);
+                let ipc_router = build_ipc_router(ipc_state.clone())
+                    .merge(build_android_biometric_router(ipc_state));
 
                 let ui_router = Router::new()
                     .fallback(get(serve_static_asset))

@@ -38,7 +38,6 @@ import {
   Server,
   Trash2,
   Upload,
-  User,
   UserPlus,
   Users,
   Volume2,
@@ -905,7 +904,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   onForceEnableAntiSpyBlur,
   onBurnSuperSecret,
   onDowngradeChatPrivacy,
-  onDeleteActiveDmChat,
   onOpenSearch,
   onOpenAddServer,
   onOpenNewChat,
@@ -1869,29 +1867,15 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         </div>
 
         <div className="chat-topbar-right">
-          {mode === 'dm' && dmChat && (
-            <>
-              {onInspectPeerProfile && (
-                <button
-                  type="button"
-                  className="icon-btn mobile-hide-topbar-action"
-                  onClick={onInspectPeerProfile}
-                  title={locale === 'en' ? 'Friend profile' : 'Профиль друга'}
-                >
-                  <User size={14.5} />
-                </button>
-              )}
-              {onAddPeerToGroup && (
-                <button
-                  type="button"
-                  className="icon-btn mobile-hide-topbar-action"
-                  onClick={onAddPeerToGroup}
-                  title={locale === 'en' ? 'Add friend to group' : 'Добавить в группу'}
-                >
-                  <UserPlus size={14.5} />
-                </button>
-              )}
-            </>
+          {mode === 'dm' && dmChat && onAddPeerToGroup && (
+            <button
+              type="button"
+              className="icon-btn mobile-hide-topbar-action"
+              onClick={onAddPeerToGroup}
+              title={locale === 'en' ? 'Add friend to group' : 'Добавить в группу'}
+            >
+              <UserPlus size={14.5} />
+            </button>
           )}
 
           {(activeVoiceRoomId || outgoingCall) && (
@@ -1907,27 +1891,14 @@ export const ChatHall: React.FC<ChatHallProps> = ({
             </button>
           )}
 
-          {(mode === 'dm' || mode === 'group') && (
+          {(mode === 'dm' || mode === 'group') && !activeVoiceRoomId && !isInActiveCall && !outgoingCall && (
             <button
               type="button"
-              className={`icon-btn ${isInActiveCall || outgoingCall ? 'active' : ''}`}
+              className="icon-btn"
               onClick={onToggleCall}
-              title={
-                isInActiveCall || outgoingCall
-                  ? locale === 'en'
-                    ? 'End call'
-                    : 'Завершить звонок'
-                  : locale === 'en'
-                    ? 'Start voice call'
-                    : 'Позвонить'
-              }
-              style={
-                isInActiveCall || outgoingCall
-                  ? { color: 'var(--status-online)', borderColor: 'rgba(63, 175, 108, 0.45)' }
-                  : undefined
-              }
+              title={locale === 'en' ? 'Start voice call' : 'Позвонить'}
             >
-              {isInActiveCall || outgoingCall ? <PhoneOff size={14.5} /> : <Phone size={14.5} />}
+              <Phone size={14.5} />
             </button>
           )}
 
@@ -1939,17 +1910,6 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           >
             <Search size={14.5} />
           </button>
-
-          {mode === 'dm' && dmChat && onDeleteActiveDmChat && (
-            <button
-              type="button"
-              className="icon-btn mobile-hide-topbar-action"
-              onClick={onDeleteActiveDmChat}
-              title={locale === 'en' ? 'Delete chat' : 'Удалить чат'}
-            >
-              <Trash2 size={14} />
-            </button>
-          )}
 
           {privacyModesEnabled &&
             (chatFloor === 'secret' || chatFloor === 'super_secret') &&

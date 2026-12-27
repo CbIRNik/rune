@@ -25,6 +25,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricPrompt
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -34,7 +35,11 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -42,11 +47,13 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var rootContainer: FrameLayout
     private var webView: WebView? = null
+    private var daemonBootstrap: DaemonBootstrap? = null
     private var allowedUiOrigin: String = ""
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private val notifIdGen = AtomicInteger(2000)
     private val bootExecutor = Executors.newSingleThreadExecutor()
+    private val bioExecutor = Executors.newSingleThreadExecutor()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -160,6 +167,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        bioExecutor.shutdownNow()
+        bootExecutor.shutdownNow()
         webView?.let { wv ->
             rootContainer.removeView(wv)
             wv.destroy()
@@ -194,6 +203,7 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun initWebView(bootstrap: DaemonBootstrap) {
+        daemonBootstrap = bootstrap
         allowedUiOrigin = bootstrap.uiUrl
         val initScript = "window.__RUNE_DESKTOP_IPC__ = ${bootstrap.toWebBootstrapJson()};"
 
@@ -418,6 +428,258 @@ class MainActivity : AppCompatActivity() {
             if (url.startsWith("https://") || url.startsWith("http://")) {
                 runOnUiThread { openExternalBrowser(url) }
             }
+        }
+
+        @JavascriptInterface
+        fun biometricStatus(profileId: String): String {
+            val supported = BiometricVault.isSupported(this@MainActivity)
+            val enrolled = supported && BiometricVault.hasStoredSecret(this@MainActivity, profileId)
+            return JSONObject()
+                .put("supported", supported)
+                .put("enrolled", enrolled)
+                .put("label", "Touch ID / Биометрия")
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun enrollBiometric(callbackId: String, profileId: String, password: String) {
+            bioExecutor.execute {
+                val boot = daemonBootstrap
+                if (boot == null) {
+                    resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", "Daemon not ready"))
+                    return@execute
+                }
+                if (!BiometricVault.isSupported(this@MainActivity)) {
+                    resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", "Биометрия не настроена на этом устройстве"))
+                    return@execute
+                }
+                val verifyResp = postLocalDaemon(
+                    boot,
+                    "/v1/biometric/verify-password",
+                    JSONObject().put("profile_id", profileId).put("password", password).toString(),
+                )
+                if (verifyResp == null || !verifyResp.optBoolean("ok", false)) {
+                    val errMsg = verifyResp?.optString("error")?.takeIf { it.isNotBlank() }
+                        ?: "Неверный локальный пароль устройства"
+                    resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", errMsg))
+                    return@execute
+                }
+                runOnUiThread {
+                    showBiometricPrompt(
+                        title = "Включить вход по биометрии",
+                        subtitle = "Подтвердите отпечатком пальца или лицом для профиля Rune",
+                        onSuccess = {
+                            bioExecutor.execute {
+                                try {
+                                    BiometricVault.encryptAndStore(this@MainActivity, profileId, password)
+                                    postLocalDaemon(
+                                        boot,
+                                        "/v1/biometric/set-flag",
+                                        JSONObject().put("profile_id", profileId).put("enabled", true).toString(),
+                                    )
+                                    resolveBioCallback(callbackId, JSONObject().put("ok", true))
+                                } catch (e: Throwable) {
+                                    BiometricVault.deleteSecret(this@MainActivity, profileId)
+                                    resolveBioCallback(
+                                        callbackId,
+                                        JSONObject().put("ok", false).put("error", e.message ?: "Keystore error"),
+                                    )
+                                }
+                            }
+                        },
+                        onError = { msg ->
+                            resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", msg))
+                        },
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun disableBiometric(callbackId: String, profileId: String) {
+            bioExecutor.execute {
+                BiometricVault.deleteSecret(this@MainActivity, profileId)
+                daemonBootstrap?.let { boot ->
+                    postLocalDaemon(
+                        boot,
+                        "/v1/biometric/set-flag",
+                        JSONObject().put("profile_id", profileId).put("enabled", false).toString(),
+                    )
+                }
+                resolveBioCallback(callbackId, JSONObject().put("ok", true))
+            }
+        }
+
+        @JavascriptInterface
+        fun unlockBiometric(callbackId: String, profileId: String) {
+            val boot = daemonBootstrap
+            if (boot == null) {
+                resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", "Daemon not ready"))
+                return
+            }
+            if (!BiometricVault.hasStoredSecret(this@MainActivity, profileId)) {
+                resolveBioCallback(
+                    callbackId,
+                    JSONObject().put("ok", false).put("error", "Биометрия не настроена для этого профиля"),
+                )
+                return
+            }
+            runOnUiThread {
+                showBiometricPrompt(
+                    title = "Вход в Rune",
+                    subtitle = "Подтвердите биометрию для разблокировки профиля",
+                    onSuccess = {
+                        bioExecutor.execute {
+                            val secret = try {
+                                BiometricVault.decryptSecret(this@MainActivity, profileId)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (secret.isNullOrEmpty()) {
+                                BiometricVault.deleteSecret(this@MainActivity, profileId)
+                                postLocalDaemon(
+                                    boot,
+                                    "/v1/biometric/set-flag",
+                                    JSONObject().put("profile_id", profileId).put("enabled", false).toString(),
+                                )
+                                resolveBioCallback(
+                                    callbackId,
+                                    JSONObject().put("ok", false).put("error", "Ключ биометрии сброшен — войдите по паролю"),
+                                )
+                                return@execute
+                            }
+                            val cmdBody = JSONObject()
+                                .put("type", "unlock_profile")
+                                .put("profile_id", profileId)
+                                .put("password", secret)
+                                .toString()
+                            val events = postLocalDaemonArray(boot, "/v1/command", cmdBody)
+                            if (events == null) {
+                                resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", "Нет ответа от локального демона"))
+                                return@execute
+                            }
+                            var unlockedPid: String? = null
+                            var unlockedRuneId: String? = null
+                            var errorMsg: String? = null
+                            for (i in 0 until events.length()) {
+                                val ev = events.optJSONObject(i) ?: continue
+                                when (ev.optString("type")) {
+                                    "profile_unlocked" -> {
+                                        unlockedPid = ev.optString("profile_id")
+                                        unlockedRuneId = ev.optString("rune_id")
+                                    }
+                                    "error" -> errorMsg = ev.optString("message")
+                                }
+                            }
+                            if (unlockedPid != null) {
+                                resolveBioCallback(
+                                    callbackId,
+                                    JSONObject()
+                                        .put("ok", true)
+                                        .put("profile_id", unlockedPid)
+                                        .put("rune_id", unlockedRuneId ?: ""),
+                                )
+                            } else {
+                                BiometricVault.deleteSecret(this@MainActivity, profileId)
+                                postLocalDaemon(
+                                    boot,
+                                    "/v1/biometric/set-flag",
+                                    JSONObject().put("profile_id", profileId).put("enabled", false).toString(),
+                                )
+                                resolveBioCallback(
+                                    callbackId,
+                                    JSONObject()
+                                        .put("ok", false)
+                                        .put("error", errorMsg ?: "Пароль изменился — войдите по паролю и включите биометрию заново"),
+                                )
+                            }
+                        }
+                    },
+                    onError = { msg ->
+                        resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", msg))
+                    },
+                )
+            }
+        }
+    }
+
+    private fun showBiometricPrompt(
+        title: String,
+        subtitle: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    onError(errString.toString().ifBlank { "Отменено пользователем" })
+                }
+            },
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setNegativeButtonText("Отмена")
+            .setAllowedAuthenticators(BiometricVault.AUTHENTICATORS)
+            .build()
+        prompt.authenticate(info)
+    }
+
+    private fun resolveBioCallback(callbackId: String, payload: JSONObject) {
+        val quotedId = JSONObject.quote(callbackId)
+        val quotedJson = JSONObject.quote(payload.toString())
+        runOnUiThread {
+            webView?.evaluateJavascript(
+                "window.__runeAndroidBioCallback && window.__runeAndroidBioCallback($quotedId, $quotedJson);",
+                null,
+            )
+        }
+    }
+
+    private fun postLocalDaemon(boot: DaemonBootstrap, path: String, jsonBody: String): JSONObject? {
+        return try {
+            val conn = (URL("${boot.baseUrl}$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 10000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer ${boot.token}")
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Origin", boot.uiUrl)
+            }
+            conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: return null
+            JSONObject(text)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun postLocalDaemonArray(boot: DaemonBootstrap, path: String, jsonBody: String): JSONArray? {
+        return try {
+            val conn = (URL("${boot.baseUrl}$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 15000
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer ${boot.token}")
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Origin", boot.uiUrl)
+            }
+            conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: return null
+            JSONArray(text)
+        } catch (_: Throwable) {
+            null
         }
     }
 }

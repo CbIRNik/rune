@@ -381,6 +381,8 @@ export interface Contact {
   runeId?: string;
   pinned?: boolean;
   blocked?: boolean;
+  /** Whether this peer has multi-tier privacy modes enabled on their profile card. */
+  privacyModesEnabled?: boolean;
   devices: PairedDevice[];
 }
 
@@ -392,6 +394,8 @@ export interface DirectChat {
   peerAvatarUrl?: string;
   peerStatus: PresenceStatus;
   peerRuneId?: string;
+  /** Mirrors the peer's `privacyModesEnabled` capability for selective per-peer privacy UX. */
+  peerPrivacyModesEnabled?: boolean;
   chatType: PrivacyLevel;
   title?: string;
   localAlias?: string;

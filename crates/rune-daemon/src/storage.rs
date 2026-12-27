@@ -686,6 +686,26 @@ impl DaemonStorage {
         }
     }
 
+    pub async fn has_message(
+        &self,
+        profile_id: Uuid,
+        msg_id: &MessageId,
+    ) -> Result<bool, DaemonError> {
+        let row = sqlx::query(
+            r#"
+            SELECT 1 FROM messages WHERE profile_id = ?1 AND msg_id = ?2
+            UNION ALL
+            SELECT 1 FROM secret_messages WHERE profile_id = ?1 AND msg_id = ?2
+            LIMIT 1
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(msg_id.0.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
     pub async fn get_message(
         &self,
         profile_id: Uuid,

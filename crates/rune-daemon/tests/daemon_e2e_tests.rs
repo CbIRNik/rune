@@ -484,7 +484,8 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
     assert_eq!(after_unlock.len(), 1);
     assert_eq!(after_unlock[0].body, "Секрет пока экран заблокирован");
 
-    // 6c-ter. Stranger (Charlie) P2P Shadow DM to Bob is silently rejected (friends-only by Rune!).
+    // 6c-ter. Blocked/unfriended stranger (Charlie) cannot force-add via FriendHello or send Shadow DM!
+    bob.block_user(charlie_acc.rune_id).await.unwrap();
     charlie
         .add_friend_from_rune(&bob_rune, Some(bob_p2p.clone()))
         .await
@@ -496,6 +497,24 @@ async fn end_to_end_node_plus_daemons_mls_files_4tier_dm_vault_and_tombstone() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     let bob_spam_check = bob.process_incoming_p2p_events(dm_chan).await.unwrap();
     assert!(bob_spam_check.is_empty());
+    assert!(
+        !bob.profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .friends
+            .contains_key(&charlie_acc.rune_id),
+        "Blocked user's FriendHello must be silently rejected"
+    );
+    // Even after unblocking (while still not a friend), raw unsolicited Shadow DM is dropped.
+    bob.unblock_user(&charlie_acc.rune_id).await.unwrap();
+    charlie
+        .send_direct_message(&bob_acc.rune_id, dm_chan, PrivacyLevel::Shadow, "Unsolicited stranger DM")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bob_spam_check2 = bob.process_incoming_p2p_events(dm_chan).await.unwrap();
+    assert!(bob_spam_check2.is_empty());
 
     // 6d. Offline Forward-Encrypted Outbox (`Shadow` & `Secret`) + drain EVEN WHILE Secret layer is LOCKED!
     let dead_addr = charlie.p2p_addr().unwrap();
@@ -1511,4 +1530,213 @@ async fn v11_groups_ttl_search_forward_receipts_blocking_profiles_knocks_explore
     bob.lock_profile().await;
     charlie.lock_profile().await;
     node_b_task.abort();
+}
+
+#[tokio::test]
+async fn mutual_friend_handshake_multi_node_replication_dedup_and_crdt_vault_merge() {
+    let node_a_dir = TempDir::new().unwrap();
+    let node_b_dir = TempDir::new().unwrap();
+    let node_c_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+
+    let (node_a, _st_a, node_a_task) = spawn_node(&node_a_dir, 512 * 1024).await;
+    let (node_b, _st_b, node_b_task) = spawn_node(&node_b_dir, 512 * 1024).await;
+    let (node_c, _st_c, node_c_task) = spawn_node(&node_c_dir, 512 * 1024).await;
+
+    let mut alice = new_daemon(&daemons_dir, "alice").await;
+    let mut bob = new_daemon(&daemons_dir, "bob").await;
+    let mut charlie = new_daemon(&daemons_dir, "charlie").await;
+    let mut dave = new_daemon(&daemons_dir, "dave").await;
+
+    let alice_acc = alice
+        .create_account("Alice", "alice-pass", false, SeedWordCount::Words12, "Alice Mac")
+        .await
+        .unwrap();
+    let bob_acc = bob
+        .create_account("Bob", "bob-pass", false, SeedWordCount::Words12, "Bob Phone")
+        .await
+        .unwrap();
+    let charlie_acc = charlie
+        .create_account("Charlie", "charlie-pass", false, SeedWordCount::Words12, "Charlie")
+        .await
+        .unwrap();
+    let dave_acc = dave
+        .create_account("Dave", "dave-pass", false, SeedWordCount::Words12, "Dave")
+        .await
+        .unwrap();
+
+    // Configure known nodes: Alice knows [A, B, C], Bob knows [A, B, C].
+    for n in [&node_a, &node_b, &node_c] {
+        alice.add_known_node(n.clone()).await.unwrap();
+        bob.add_known_node(n.clone()).await.unwrap();
+    }
+
+    // 1. Alice publishes her profile card with privacy-modes capability marker in bio.
+    let alice_bio = "Building Rune\u{2063}\u{2060}\u{2062}\u{2063}";
+    alice
+        .update_profile(
+            "Alice".into(),
+            alice_bio.into(),
+            vec![node_a.clone(), node_b.clone(), node_c.clone()],
+        )
+        .await
+        .unwrap();
+
+    // Bob generates Contact Rune advertising Node A first, then Node B and Node C.
+    let bob_rune = bob
+        .generate_contact_rune(vec![node_a.clone(), node_b.clone(), node_c.clone()])
+        .unwrap();
+
+    // Simulate Node A (Bob's primary hint!) going offline BEFORE Alice even adds Bob.
+    node_a_task.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Mutual Friend Handshake: ONLY Alice adds Bob (Bob never adds Alice manually).
+    let dm_chan = ChannelId(uuid::Uuid::nil());
+    let added = alice.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    assert_eq!(added, bob_acc.rune_id);
+
+    // Bob polls Node B (since Node A is dead) -> MUST auto-add Alice + receive Alice's profile card!
+    let _ = bob.sync_mailbox(&node_b, 0, dm_chan).await.unwrap();
+    assert!(
+        bob.profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .friends
+            .contains_key(&alice_acc.rune_id),
+        "Bob must automatically have Alice in friends after receiving FriendHello"
+    );
+    let bob_pid = bob.profiles().active_session().unwrap().profile_id;
+    let alice_card_on_bob = bob
+        .profiles()
+        .storage()
+        .load_user_profile(bob_pid, &alice_acc.rune_id)
+        .await
+        .unwrap()
+        .expect("Bob must have Alice's signed UserProfileCard");
+    assert_eq!(alice_card_on_bob.display_name, "Alice");
+    assert_eq!(alice_card_on_bob.bio, alice_bio);
+
+    // 3. Multi-Node Mailbox Replication & Idempotent Deduplication:
+    // Alice creates a Common DM & sends a message while Node A is offline -> replicates to Node B & Node C.
+    let dm_chat = alice
+        .create_dm_chat(&bob_acc.rune_id, PrivacyLevel::Common, Some("Main".into()))
+        .await
+        .unwrap();
+    alice
+        .send_direct_message_full(
+            &bob_acc.rune_id,
+            Some(dm_chat.chat_id),
+            dm_chan,
+            PrivacyLevel::Common,
+            "Multi-node replicated message",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Bob syncs BOTH Node B and Node C -> message MUST arrive and NEVER duplicate!
+    let (from_b, _) = bob.sync_mailbox(&node_b, 0, dm_chan).await.unwrap();
+    let (from_c, _) = bob.sync_mailbox(&node_c, 0, dm_chan).await.unwrap();
+    let total_decoded = from_b.len() + from_c.len();
+    assert_eq!(
+        total_decoded, 1,
+        "replicated message across Node B and Node C must be deduplicated cleanly (got {total_decoded})"
+    );
+    let bob_scope = DaemonEngine::dm_scope_id(&alice_acc.rune_id, Some(dm_chat.chat_id));
+    let bob_msgs = bob
+        .profiles()
+        .storage()
+        .list_messages(bob_pid, &bob_scope, &dm_chan)
+        .await
+        .unwrap();
+    assert_eq!(bob_msgs.len(), 1);
+    assert_eq!(from_b[0].body, "Multi-node replicated message");
+
+    // Alice polls Node B & Node C for Bob's reciprocal FriendHello without error or loop.
+    let _ = alice.sync_mailbox(&node_b, 0, dm_chan).await.unwrap();
+    let _ = alice.sync_mailbox(&node_c, 0, dm_chan).await.unwrap();
+
+    // 4. Multi-Node CRDT Vault Merge at Equal Version (no lost updates across devices!):
+    let vault_cfg = VaultConfig {
+        mode: VaultSyncMode::AutoAndManual,
+        manual_nodes: vec![node_b.clone(), node_c.clone()],
+        auto_replica_count: 2,
+    };
+    {
+        let s = alice.profiles_mut().active_session_mut().unwrap();
+        s.social_graph.vault_config = vault_cfg.clone();
+    }
+    alice.sync_vault_according_to_config().await.unwrap();
+
+    // Recover Alice's 2nd device from her seed phrase using Node B.
+    let mut alice_dev2 = new_daemon(&daemons_dir, "alice_dev2").await;
+    alice_dev2
+        .recover_from_seed(
+            &alice_acc.mnemonic,
+            "Alice",
+            "dev2-pass",
+            false,
+            "Alice Android",
+            Some(&node_b),
+        )
+        .await
+        .unwrap();
+    {
+        let s = alice_dev2.profiles_mut().active_session_mut().unwrap();
+        s.social_graph.vault_config = vault_cfg;
+    }
+    alice_dev2.sync_vault_according_to_config().await.unwrap();
+
+    // Both devices start at the exact same SocialGraph version.
+    let charlie_rune = charlie.generate_contact_rune(vec![node_b.clone()]).unwrap();
+    let dave_rune = dave.generate_contact_rune(vec![node_c.clone()]).unwrap();
+
+    // Device 1 adds Charlie and pushes Vault (v -> v+1).
+    alice.add_friend_from_rune(&charlie_rune, None).await.unwrap();
+    alice.sync_vault_according_to_config().await.unwrap();
+
+    // Device 2 concurrently adds Dave WITHOUT pulling first (also bumps local v -> v+1!).
+    alice_dev2.add_friend_from_rune(&dave_rune, None).await.unwrap();
+    // CRDT merge MUST detect equal-version divergent content, merge Charlie + Dave into v+2, and push!
+    alice_dev2.sync_vault_according_to_config().await.unwrap();
+
+    let dev2_friends = &alice_dev2
+        .profiles()
+        .active_session()
+        .unwrap()
+        .social_graph
+        .friends;
+    assert!(
+        dev2_friends.contains_key(&charlie_acc.rune_id)
+            && dev2_friends.contains_key(&dave_acc.rune_id),
+        "Device 2 must contain BOTH Charlie and Dave after equal-version CRDT vault merge"
+    );
+
+    // Device 1 now syncs and receives the merged v+2 vault containing Dave as well!
+    alice.sync_vault_according_to_config().await.unwrap();
+    let dev1_friends = &alice
+        .profiles()
+        .active_session()
+        .unwrap()
+        .social_graph
+        .friends;
+    assert!(
+        dev1_friends.contains_key(&charlie_acc.rune_id)
+            && dev1_friends.contains_key(&dave_acc.rune_id),
+        "Device 1 must also contain BOTH Charlie and Dave after pulling merged vault"
+    );
+
+    alice.lock_profile().await;
+    alice_dev2.lock_profile().await;
+    bob.lock_profile().await;
+    charlie.lock_profile().await;
+    dave.lock_profile().await;
+    node_b_task.abort();
+    node_c_task.abort();
 }

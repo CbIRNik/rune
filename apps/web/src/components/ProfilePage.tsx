@@ -215,9 +215,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.14';
-  const [fileStrategy, setFileStrategy] = useState<'ask' | 'p2p' | 'auto'>('ask');
-  const [strictPrivate, setStrictPrivate] = useState(false);
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.15';
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -1187,28 +1185,26 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 </button>
               </div>
 
-              {(advancedMode || privacyModesEnabled) && (
-                <div className="setting-row">
-                  <div style={{ paddingRight: 12 }}>
-                    <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                      {locale === 'en' ? 'Chat Privacy Modes' : 'Режимы приватности'}
-                    </div>
-                    <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
-                      {locale === 'en'
-                        ? 'When off, every friend has a single flat Common E2EE chat and the UI stays simple like Discord.'
-                        : 'Если выключить — у каждого друга 1 общий зашифрованный чат без списка веток и выбора уровней приватности.'}
-                    </div>
+              <div className="setting-row">
+                <div style={{ paddingRight: 12 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                    {locale === 'en' ? 'Chat Privacy Modes' : 'Режимы приватности'}
                   </div>
-                  <button
-                    type="button"
-                    className={privacyModesEnabled ? 'btn-primary' : 'btn-ghost'}
-                    style={{ height: 30, fontSize: 12, flexShrink: 0 }}
-                    onClick={onTogglePrivacyModes}
-                  >
-                    {privacyModesEnabled ? t('on') : t('off')}
-                  </button>
+                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
+                    {locale === 'en'
+                      ? 'Off by default (1 Common E2EE chat per friend, like Discord). When on, Shadow/Secret/Ephemeral chats activate selectively only with friends who also enabled privacy modes.'
+                      : 'По умолчанию выключены (1 общий E2EE-чат на друга, как в Discord). Когда включены — действуют выборочно только с теми собеседниками, у кого режимы приватности тоже включены.'}
+                  </div>
                 </div>
-              )}
+                <button
+                  type="button"
+                  className={privacyModesEnabled ? 'btn-primary' : 'btn-ghost'}
+                  style={{ height: 30, fontSize: 12, flexShrink: 0 }}
+                  onClick={onTogglePrivacyModes}
+                >
+                  {privacyModesEnabled ? t('on') : t('off')}
+                </button>
+              </div>
 
               {privacyModesEnabled && (
                 <>
@@ -1503,8 +1499,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </div>
                   <p className="security-block-desc" style={{ marginTop: 6 }}>
                     {locale === 'en'
-                      ? `Unlock this profile on this Mac using ${biometricStatus.label}. Your device password is stored strictly in macOS Keychain and never leaves native code.`
-                      : `Разблокировка этого профиля через ${biometricStatus.label}. Локальный пароль устройства хранится в системной связке ключей macOS Keychain и не передаётся в интерфейс.`}
+                      ? `Unlock this profile using ${biometricStatus.label}. Your device password is stored strictly in hardware-backed system storage (Keychain / Android Keystore) and never enters JS.`
+                      : `Разблокировка этого профиля через ${biometricStatus.label}. Пароль устройства хранится в защищённом системном хранилище (Keychain / Android Keystore) и не передаётся в интерфейс.`}
                   </p>
                   {biometricStatus.enrolled ? (
                     <button
@@ -1822,51 +1818,6 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   <span>{t('exportProfileBtn')}</span>
                 </button>
               </div>
-
-              <div className="setting-row">
-                <div>
-                  <div style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
-                    {t('heavyFilesTitle')}
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {t('heavyFilesDesc')}
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {(
-                    [
-                      ['ask', t('heavyAsk')],
-                      ['p2p', t('heavyDirect')],
-                      ['auto', t('heavyAutoNode')],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      type="button"
-                      key={key}
-                      className={fileStrategy === key ? 'btn-primary' : 'btn-ghost'}
-                      style={{ height: 28, padding: '0 10px', fontSize: 12 }}
-                      onClick={() => {
-                        setFileStrategy(key);
-                        onNotify(`${t('toastFilesSetting')} ${label}`);
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="setting-row">
-                <div>
-                  <div style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
-                    {t('autoRelayTitle')}
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {t('autoRelayDesc')}
-                  </div>
-                </div>
-                <span style={{ fontSize: 12, color: 'var(--gold-hover)' }}>{t('active')}</span>
-              </div>
             </div>
           )}
 
@@ -2143,8 +2094,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </div>
                   <p className="security-block-desc" style={{ marginTop: 6 }}>
                     {locale === 'en'
-                      ? `Unlock this profile on this Mac using ${biometricStatus.label}. Your device password is stored strictly in macOS Keychain and never leaves native code.`
-                      : `Разблокировка этого профиля через ${biometricStatus.label}. Локальный пароль устройства хранится в системной связке ключей macOS Keychain и не передаётся в интерфейс.`}
+                      ? `Unlock this profile using ${biometricStatus.label}. Your device password is stored strictly in hardware-backed system storage (Keychain / Android Keystore) and never enters JS.`
+                      : `Разблокировка этого профиля через ${biometricStatus.label}. Пароль устройства хранится в защищённом системном хранилище (Keychain / Android Keystore) и не передаётся в интерфейс.`}
                   </p>
                   {biometricStatus.enrolled ? (
                     <button
@@ -2479,28 +2430,6 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                   </span>
                 </div>
               )}
-
-              <div className="setting-row">
-                <div>
-                  <div style={{ fontSize: 13.5, color: 'var(--text-strong)' }}>
-                    {t('strictPrivateTitle')}
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {t('strictPrivateDesc')}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className={strictPrivate ? 'btn-primary' : 'btn-ghost'}
-                  style={{ height: 28, padding: '0 11px', fontSize: 12 }}
-                  onClick={() => {
-                    setStrictPrivate((v) => !v);
-                    onNotify(!strictPrivate ? t('toastStrictOn') : t('toastStrictOff'));
-                  }}
-                >
-                  {strictPrivate ? t('on') : t('off')}
-                </button>
-              </div>
 
               <div style={{ marginTop: 14 }}>
                 <div

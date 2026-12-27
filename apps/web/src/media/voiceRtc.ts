@@ -24,6 +24,7 @@ import {
 export interface RemotePeerMedia {
   peerId: string;
   audioStream: MediaStream | null;
+  screenAudioStream: MediaStream | null;
   cameraStream: MediaStream | null;
   screenStream: MediaStream | null;
   /** Convenience fallback (`screenStream ?? cameraStream`). */
@@ -45,6 +46,7 @@ export interface CallSignalingNodeHint {
 }
 
 export interface IncomingCallInvite {
+  callId?: string;
   senderId: string;
   senderName: string;
   roomId: string;
@@ -57,10 +59,17 @@ export interface IncomingCallInvite {
 }
 
 export interface CallResponseSignal {
+  callId?: string;
   senderId: string;
   senderName: string;
   roomId: string;
   senderNodes?: CallSignalingNodeHint[];
+}
+
+export interface CallPeerLifecycleSignal {
+  callId?: string;
+  senderId: string;
+  roomId: string;
 }
 
 export interface VoiceRtcSnapshot {
@@ -71,14 +80,20 @@ export interface VoiceRtcSnapshot {
 }
 
 interface RemoteTrackMeta {
+  seq: number;
+  micMid: string | null;
+  micTrackId: string | null;
   cameraMid: string | null;
   screenMid: string | null;
+  screenAudioMid: string | null;
   cameraStreamId: string | null;
   cameraTrackId: string | null;
   screenStreamId: string | null;
   screenTrackId: string | null;
+  screenAudioTrackId: string | null;
   hasCamera: boolean;
   hasScreen: boolean;
+  hasScreenAudio: boolean;
 }
 
 type SignalEnvelope =
@@ -86,21 +101,29 @@ type SignalEnvelope =
   | { kind: 'answer'; sdp: RTCSessionDescriptionInit; seq?: number }
   | { kind: 'ice'; candidate: RTCIceCandidateInit }
   | { kind: 'request_offer'; iceRestart?: boolean }
-  | { kind: 'stream_announce'; active: boolean }
-  | { kind: 'stream_watch'; watching: boolean }
+  | { kind: 'stream_announce'; active: boolean; seq?: number }
+  | { kind: 'stream_watch'; watching: boolean; seq?: number }
   | {
       kind: 'track_meta';
+      seq?: number;
+      micMid?: string | null;
+      micTrackId?: string | null;
       cameraMid?: string | null;
       screenMid?: string | null;
+      screenAudioMid?: string | null;
       cameraStreamId: string | null;
       cameraTrackId: string | null;
       screenStreamId: string | null;
       screenTrackId: string | null;
+      screenAudioTrackId?: string | null;
       hasCamera?: boolean;
       hasScreen?: boolean;
+      hasScreenAudio?: boolean;
     }
   | {
       kind: 'call_invite';
+      callId?: string;
+      seq?: number;
       roomLabel: string;
       senderName: string;
       callType?: 'dm' | 'group' | 'guild';
@@ -108,9 +131,17 @@ type SignalEnvelope =
       channelId?: string;
       senderNodes?: CallSignalingNodeHint[];
     }
-  | { kind: 'call_accept'; senderName: string; senderNodes?: CallSignalingNodeHint[] }
-  | { kind: 'call_decline'; senderName: string }
-  | { kind: 'call_cancel'; senderName: string };
+  | {
+      kind: 'call_accept';
+      callId?: string;
+      seq?: number;
+      senderName: string;
+      senderNodes?: CallSignalingNodeHint[];
+    }
+  | { kind: 'call_decline'; callId?: string; seq?: number; senderName: string }
+  | { kind: 'call_cancel'; callId?: string; seq?: number; senderName: string }
+  | { kind: 'call_leave'; callId?: string; seq?: number }
+  | { kind: 'call_end'; callId?: string; seq?: number };
 
 interface PeerSlot {
   peerId: string;
@@ -132,10 +163,17 @@ interface PeerSlot {
   cameraSender: RTCRtpSender | null;
   screenSenders: RTCRtpSender[];
   screenVideoSender: RTCRtpSender | null;
+  screenAudioSender: RTCRtpSender | null;
   watchingMyScreen: boolean;
   remoteScreenAnnounced: boolean;
   audioEl: HTMLAudioElement;
+  screenAudioEl: HTMLAudioElement;
   audioStream: MediaStream | null;
+  screenAudioStream: MediaStream | null;
+  remoteAudioTracks: Map<
+    string,
+    { track: MediaStreamTrack; streamId: string | null; mid: string | null }
+  >;
   remoteVideoTracks: Map<
     string,
     { track: MediaStreamTrack; streamId: string | null; mid: string | null }
@@ -214,6 +252,9 @@ export class VoiceRtcManager {
   private muted = false;
   private deafened = false;
   private mediaSettings: MediaDeviceSettings = { ...DEFAULT_MEDIA_DEVICE_SETTINGS };
+  private screenTargetBitrateKbps = 2500;
+  private screenTargetFps = 30;
+  private screenContentHint: 'motion' | 'text' = 'motion';
   private peerVolumes: Record<string, number> = {};
   private watchedRemoteStreams = new Set<string>();
   private peers = new Map<string, PeerSlot>();
@@ -227,6 +268,8 @@ export class VoiceRtcManager {
   private onAcceptFn?: (sig: CallResponseSignal) => void;
   private onDeclineFn?: (sig: CallResponseSignal) => void;
   private onCancelFn?: (sig: CallResponseSignal) => void;
+  private onPeerLeftFn?: (sig: CallPeerLifecycleSignal) => void;
+  private onCallEndFn?: (sig: CallPeerLifecycleSignal) => void;
 
   constructor(opts: {
     sendSignal: (roomId: string, targetPeerId: string, signalJson: string) => void;
@@ -235,6 +278,8 @@ export class VoiceRtcManager {
     onCallAccept?: (sig: CallResponseSignal) => void;
     onCallDecline?: (sig: CallResponseSignal) => void;
     onCallCancel?: (sig: CallResponseSignal) => void;
+    onPeerLeft?: (sig: CallPeerLifecycleSignal) => void;
+    onCallEnd?: (sig: CallPeerLifecycleSignal) => void;
   }) {
     this.sendSignalFn = opts.sendSignal;
     this.onUpdateFn = opts.onUpdate;
@@ -242,6 +287,8 @@ export class VoiceRtcManager {
     this.onAcceptFn = opts.onCallAccept;
     this.onDeclineFn = opts.onCallDecline;
     this.onCancelFn = opts.onCallCancel;
+    this.onPeerLeftFn = opts.onPeerLeft;
+    this.onCallEndFn = opts.onCallEnd;
   }
 
   public getActiveRoomId(): string | null {
@@ -255,6 +302,7 @@ export class VoiceRtcManager {
     if (prev.audioOutputId !== next.audioOutputId) {
       for (const slot of this.peers.values()) {
         applySinkId(slot.audioEl, next.audioOutputId);
+        applySinkId(slot.screenAudioEl, next.audioOutputId);
       }
     }
 
@@ -473,6 +521,40 @@ export class VoiceRtcManager {
     return { micOk: true, micError: null };
   }
 
+  public setScreenStreamQuality(opts: {
+    bitrateKbps: number;
+    fps: number;
+    contentHint: 'motion' | 'text';
+  }): void {
+    this.screenTargetBitrateKbps = Math.max(400, Math.min(8000, opts.bitrateKbps));
+    this.screenTargetFps = Math.max(10, Math.min(60, opts.fps));
+    this.screenContentHint = opts.contentHint;
+    for (const slot of this.peers.values()) {
+      if (slot.screenVideoSender) {
+        this.applyScreenEncoderParams(slot.screenVideoSender);
+      }
+    }
+  }
+
+  private applyScreenEncoderParams(sender: RTCRtpSender): void {
+    if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
+      return;
+    }
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = this.screenTargetBitrateKbps * 1000;
+      params.encodings[0].maxFramerate = this.screenTargetFps;
+      (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
+        this.screenContentHint === 'text' ? 'maintain-resolution' : 'maintain-framerate';
+      void sender.setParameters(params).catch(() => {});
+    } catch {
+      // Ignore unsupported encoder parameter hints.
+    }
+  }
+
   /** Called on user interactions in the voice room to unblock any paused WebKit audio elements. */
   public unlockAudioPlayback(): void {
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
@@ -481,6 +563,12 @@ export class VoiceRtcManager {
     for (const slot of this.peers.values()) {
       if (slot.audioEl.srcObject && slot.audioEl.paused) {
         void slot.audioEl.play().catch(() => {});
+      }
+      const shouldHearScreen =
+        this.watchedRemoteStreams.has(slot.peerId) && !this.deafened;
+      slot.screenAudioEl.muted = !shouldHearScreen;
+      if (shouldHearScreen && slot.screenAudioEl.srcObject && slot.screenAudioEl.paused) {
+        void slot.screenAudioEl.play().catch(() => {});
       }
     }
   }
@@ -525,6 +613,7 @@ export class VoiceRtcManager {
     this.applyLocalMuteState();
     for (const slot of this.peers.values()) {
       slot.audioEl.muted = deafened;
+      slot.screenAudioEl.muted = deafened || !this.watchedRemoteStreams.has(slot.peerId);
     }
     this.unlockAudioPlayback();
   }
@@ -533,7 +622,9 @@ export class VoiceRtcManager {
     this.peerVolumes[peerId] = volumePercent;
     const slot = this.peers.get(peerId);
     if (slot) {
-      slot.audioEl.volume = Math.max(0, Math.min(1, volumePercent / 100));
+      const vol = Math.max(0, Math.min(1, volumePercent / 100));
+      slot.audioEl.volume = vol;
+      slot.screenAudioEl.volume = vol;
     }
   }
 
@@ -541,6 +632,8 @@ export class VoiceRtcManager {
     this.cameraStream = stream;
     for (const slot of this.peers.values()) {
       this.syncCameraTrackForSlot(slot, true);
+      // Immediately publish updated track_meta so peers clear camera video/badge without delay!
+      this.sendLocalTrackMeta(slot);
     }
   }
 
@@ -557,14 +650,20 @@ export class VoiceRtcManager {
         this.sendSignalFn(
           this.roomId,
           slot.peerId,
-          JSON.stringify({ kind: 'stream_announce', active } satisfies SignalEnvelope),
+          JSON.stringify({
+            kind: 'stream_announce',
+            active,
+            seq: ++this.signalSeq,
+          } satisfies SignalEnvelope),
         );
       }
       if (!active) {
         slot.watchingMyScreen = false;
         this.syncScreenTracksForSlot(slot, true);
+        this.sendLocalTrackMeta(slot);
       } else if (slot.watchingMyScreen) {
         this.syncScreenTracksForSlot(slot, true);
+        this.sendLocalTrackMeta(slot);
       }
     }
     this.emitSnapshot();
@@ -581,13 +680,24 @@ export class VoiceRtcManager {
       const slot = this.ensurePeerSlot(peerId);
       if (!watching) {
         slot.screenStream = null;
+        slot.screenAudioEl.muted = true;
+      } else {
+        slot.screenAudioEl.muted = this.deafened;
+        if (slot.screenAudioEl.srcObject) {
+          void slot.screenAudioEl.play().catch(() => {});
+        }
       }
       this.sendSignalFn(
         this.roomId,
         peerId,
-        JSON.stringify({ kind: 'stream_watch', watching } satisfies SignalEnvelope),
+        JSON.stringify({
+          kind: 'stream_watch',
+          watching,
+          seq: ++this.signalSeq,
+        } satisfies SignalEnvelope),
       );
       this.reclassifyRemoteVideoStreams(slot);
+      this.reclassifyRemoteAudioStreams(slot);
       this.emitSnapshot();
     }
   }
@@ -629,6 +739,7 @@ export class VoiceRtcManager {
   public sendCallInvite(
     targetPeerId: string,
     payload: {
+      callId?: string;
       roomId: string;
       roomLabel: string;
       senderName: string;
@@ -640,6 +751,8 @@ export class VoiceRtcManager {
   ): void {
     const env: SignalEnvelope = {
       kind: 'call_invite',
+      callId: payload.callId,
+      seq: ++this.signalSeq,
       roomLabel: payload.roomLabel,
       senderName: payload.senderName,
       callType: payload.callType,
@@ -655,19 +768,70 @@ export class VoiceRtcManager {
     roomId: string,
     senderName: string,
     senderNodes?: CallSignalingNodeHint[],
+    callId?: string,
   ): void {
-    const env: SignalEnvelope = { kind: 'call_accept', senderName, senderNodes };
+    const env: SignalEnvelope = {
+      kind: 'call_accept',
+      callId,
+      seq: ++this.signalSeq,
+      senderName,
+      senderNodes,
+    };
     this.sendSignalFn(roomId, targetPeerId, JSON.stringify(env));
   }
 
-  public sendCallDecline(targetPeerId: string, roomId: string, senderName: string): void {
-    const env: SignalEnvelope = { kind: 'call_decline', senderName };
+  public sendCallDecline(
+    targetPeerId: string,
+    roomId: string,
+    senderName: string,
+    callId?: string,
+  ): void {
+    const env: SignalEnvelope = {
+      kind: 'call_decline',
+      callId,
+      seq: ++this.signalSeq,
+      senderName,
+    };
     this.sendSignalFn(roomId, targetPeerId, JSON.stringify(env));
   }
 
-  public sendCallCancel(targetPeerId: string, roomId: string, senderName: string): void {
-    const env: SignalEnvelope = { kind: 'call_cancel', senderName };
+  public sendCallCancel(
+    targetPeerId: string,
+    roomId: string,
+    senderName: string,
+    callId?: string,
+  ): void {
+    const env: SignalEnvelope = {
+      kind: 'call_cancel',
+      callId,
+      seq: ++this.signalSeq,
+      senderName,
+    };
     this.sendSignalFn(roomId, targetPeerId, JSON.stringify(env));
+  }
+
+  public sendCallLeave(targetPeerIds: string[], roomId: string, callId?: string): void {
+    const unique = Array.from(new Set(targetPeerIds.filter((id) => id && id !== this.selfId)));
+    const payload = JSON.stringify({
+      kind: 'call_leave',
+      callId,
+      seq: ++this.signalSeq,
+    } satisfies SignalEnvelope);
+    for (const targetPeerId of unique) {
+      this.sendSignalFn(roomId, targetPeerId, payload);
+    }
+  }
+
+  public sendCallEnd(targetPeerIds: string[], roomId: string, callId?: string): void {
+    const unique = Array.from(new Set(targetPeerIds.filter((id) => id && id !== this.selfId)));
+    const payload = JSON.stringify({
+      kind: 'call_end',
+      callId,
+      seq: ++this.signalSeq,
+    } satisfies SignalEnvelope);
+    for (const targetPeerId of unique) {
+      this.sendSignalFn(roomId, targetPeerId, payload);
+    }
   }
 
   private rememberSignalKey(key: string): boolean {
@@ -697,8 +861,14 @@ export class VoiceRtcManager {
     const dedupKey = `${packet.sender}|${packet.room_id}|${packet.signal_json}`;
     if (
       parsed.kind !== 'call_invite' &&
+      parsed.kind !== 'call_accept' &&
+      parsed.kind !== 'call_decline' &&
+      parsed.kind !== 'call_cancel' &&
+      parsed.kind !== 'call_leave' &&
+      parsed.kind !== 'call_end' &&
       parsed.kind !== 'stream_watch' &&
       parsed.kind !== 'stream_announce' &&
+      parsed.kind !== 'track_meta' &&
       parsed.kind !== 'request_offer' &&
       !this.rememberSignalKey(dedupKey)
     ) {
@@ -707,6 +877,7 @@ export class VoiceRtcManager {
 
     if (parsed.kind === 'call_invite') {
       this.onInviteFn({
+        callId: parsed.callId,
         senderId: packet.sender,
         senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
         roomId: packet.room_id,
@@ -722,6 +893,7 @@ export class VoiceRtcManager {
 
     if (parsed.kind === 'call_accept') {
       this.onAcceptFn?.({
+        callId: parsed.callId,
         senderId: packet.sender,
         senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
         roomId: packet.room_id,
@@ -732,6 +904,7 @@ export class VoiceRtcManager {
 
     if (parsed.kind === 'call_decline') {
       this.onDeclineFn?.({
+        callId: parsed.callId,
         senderId: packet.sender,
         senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
         roomId: packet.room_id,
@@ -741,10 +914,32 @@ export class VoiceRtcManager {
 
     if (parsed.kind === 'call_cancel') {
       this.onCancelFn?.({
+        callId: parsed.callId,
         senderId: packet.sender,
         senderName: parsed.senderName || `${packet.sender.slice(0, 8)}…`,
         roomId: packet.room_id,
       });
+      return Promise.resolve();
+    }
+
+    if (parsed.kind === 'call_leave' || parsed.kind === 'call_end') {
+      const existing = this.peers.get(packet.sender);
+      if (existing && (!this.roomId || packet.room_id === this.roomId)) {
+        this.disposeSlot(existing);
+        this.peers.delete(packet.sender);
+        this.watchedRemoteStreams.delete(packet.sender);
+        this.emitSnapshot();
+      }
+      const sig: CallPeerLifecycleSignal = {
+        callId: parsed.callId,
+        senderId: packet.sender,
+        roomId: packet.room_id,
+      };
+      if (parsed.kind === 'call_end') {
+        this.onCallEndFn?.(sig);
+      } else {
+        this.onPeerLeftFn?.(sig);
+      }
       return Promise.resolve();
     }
 
@@ -773,8 +968,21 @@ export class VoiceRtcManager {
       if (!parsed.active) {
         this.watchedRemoteStreams.delete(slot.peerId);
         slot.screenStream = null;
+        slot.screenAudioStream = null;
+        slot.screenAudioEl.muted = true;
+        slot.screenAudioEl.srcObject = null;
+        if (slot.remoteMeta) {
+          slot.remoteMeta.hasScreen = false;
+          slot.remoteMeta.hasScreenAudio = false;
+          slot.remoteMeta.screenMid = null;
+          slot.remoteMeta.screenTrackId = null;
+          slot.remoteMeta.screenStreamId = null;
+          slot.remoteMeta.screenAudioMid = null;
+          slot.remoteMeta.screenAudioTrackId = null;
+        }
       }
       this.reclassifyRemoteVideoStreams(slot);
+      this.reclassifyRemoteAudioStreams(slot);
       this.emitSnapshot();
       return;
     }
@@ -786,6 +994,7 @@ export class VoiceRtcManager {
       } else if (!parsed.watching) {
         this.syncScreenTracksForSlot(slot, true);
       }
+      this.sendLocalTrackMeta(slot);
       this.emitSnapshot();
       return;
     }
@@ -799,20 +1008,69 @@ export class VoiceRtcManager {
     }
 
     if (parsed.kind === 'track_meta') {
+      const incomingSeq = parsed.seq ?? 0;
+      if (slot.remoteMeta && incomingSeq > 0 && incomingSeq < slot.remoteMeta.seq) {
+        return;
+      }
+      const hasCam =
+        parsed.hasCamera ?? Boolean(parsed.cameraTrackId || parsed.cameraStreamId || parsed.cameraMid);
+      const hasScr =
+        parsed.hasScreen ?? Boolean(parsed.screenTrackId || parsed.screenStreamId || parsed.screenMid);
+      const hasScrAudio =
+        parsed.hasScreenAudio ?? Boolean(parsed.screenAudioTrackId || parsed.screenAudioMid);
+
+      // If peer explicitly turned camera OFF, immediately prune old camera tracks from cache!
+      if (!hasCam && slot.remoteMeta) {
+        const oldCamMid = slot.remoteMeta.cameraMid;
+        const oldCamTid = slot.remoteMeta.cameraTrackId;
+        const oldCamSid = slot.remoteMeta.cameraStreamId;
+        for (const [tid, entry] of Array.from(slot.remoteVideoTracks.entries())) {
+          const isOldCam =
+            (oldCamMid && entry.mid === oldCamMid) ||
+            (oldCamTid && tid === oldCamTid) ||
+            (oldCamSid && entry.streamId === oldCamSid);
+          if (isOldCam) {
+            slot.remoteVideoTracks.delete(tid);
+          }
+        }
+      }
+      // If peer explicitly stopped screen share, prune old screen tracks from cache!
+      if (!hasScr && slot.remoteMeta) {
+        const oldScrMid = slot.remoteMeta.screenMid;
+        const oldScrTid = slot.remoteMeta.screenTrackId;
+        const oldScrSid = slot.remoteMeta.screenStreamId;
+        for (const [tid, entry] of Array.from(slot.remoteVideoTracks.entries())) {
+          const isOldScr =
+            (oldScrMid && entry.mid === oldScrMid) ||
+            (oldScrTid && tid === oldScrTid) ||
+            (oldScrSid && entry.streamId === oldScrSid);
+          if (isOldScr) {
+            slot.remoteVideoTracks.delete(tid);
+          }
+        }
+      }
+
       slot.remoteMeta = {
-        cameraMid: parsed.cameraMid ?? null,
-        screenMid: parsed.screenMid ?? null,
-        cameraStreamId: parsed.cameraStreamId,
-        cameraTrackId: parsed.cameraTrackId,
-        screenStreamId: parsed.screenStreamId,
-        screenTrackId: parsed.screenTrackId,
-        hasCamera: parsed.hasCamera ?? Boolean(parsed.cameraTrackId || parsed.cameraStreamId || parsed.cameraMid),
-        hasScreen: parsed.hasScreen ?? Boolean(parsed.screenTrackId || parsed.screenStreamId || parsed.screenMid),
+        seq: incomingSeq,
+        micMid: parsed.micMid ?? slot.remoteMeta?.micMid ?? null,
+        micTrackId: parsed.micTrackId ?? slot.remoteMeta?.micTrackId ?? null,
+        cameraMid: hasCam ? (parsed.cameraMid ?? null) : null,
+        screenMid: hasScr ? (parsed.screenMid ?? null) : null,
+        screenAudioMid: hasScrAudio ? (parsed.screenAudioMid ?? null) : null,
+        cameraStreamId: hasCam ? parsed.cameraStreamId : null,
+        cameraTrackId: hasCam ? parsed.cameraTrackId : null,
+        screenStreamId: hasScr ? parsed.screenStreamId : null,
+        screenTrackId: hasScr ? parsed.screenTrackId : null,
+        screenAudioTrackId: hasScrAudio ? (parsed.screenAudioTrackId ?? null) : null,
+        hasCamera: hasCam,
+        hasScreen: hasScr,
+        hasScreenAudio: hasScrAudio,
       };
       if (slot.remoteMeta.hasScreen) {
         slot.remoteScreenAnnounced = true;
       }
       this.reclassifyRemoteVideoStreams(slot);
+      this.reclassifyRemoteAudioStreams(slot);
       this.emitSnapshot();
       return;
     }
@@ -849,6 +1107,7 @@ export class VoiceRtcManager {
           }
         }
         this.reclassifyRemoteVideoStreams(slot);
+        this.reclassifyRemoteAudioStreams(slot);
         this.emitSnapshot();
         this.flushPendingNegotiation(slot);
       } catch {
@@ -892,28 +1151,57 @@ export class VoiceRtcManager {
 
   private sendLocalTrackMeta(slot: PeerSlot): void {
     if (!this.roomId) return;
+    const micTrack =
+      this.micStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null;
     const camTrack =
       this.cameraStream?.getVideoTracks().find((t) => t.readyState === 'live') ?? null;
     const sendingScreen = slot.watchingMyScreen && Boolean(this.screenStream);
     const scrTrack = sendingScreen
       ? (this.screenStream?.getVideoTracks().find((t) => t.readyState === 'live') ?? null)
       : null;
+    const scrAudioTrack = sendingScreen
+      ? (this.screenStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null)
+      : null;
 
-    const cameraMid = this.findTransceiverMid(slot.pc, slot.cameraSender);
-    const screenMid = this.findTransceiverMid(slot.pc, slot.screenVideoSender);
+    const micMid = this.findTransceiverMid(slot.pc, slot.micSender);
+    const cameraMid = camTrack ? this.findTransceiverMid(slot.pc, slot.cameraSender) : null;
+    const screenMid = scrTrack ? this.findTransceiverMid(slot.pc, slot.screenVideoSender) : null;
+    const screenAudioMid = scrAudioTrack
+      ? this.findTransceiverMid(slot.pc, slot.screenAudioSender)
+      : null;
 
     const env: SignalEnvelope = {
       kind: 'track_meta',
+      seq: ++this.signalSeq,
+      micMid,
+      micTrackId: micTrack ? micTrack.id : null,
       cameraMid,
       screenMid,
+      screenAudioMid,
       cameraStreamId: camTrack ? (this.cameraStream?.id ?? null) : null,
       cameraTrackId: camTrack ? camTrack.id : null,
       screenStreamId: scrTrack ? (this.screenStream?.id ?? null) : null,
       screenTrackId: scrTrack ? scrTrack.id : null,
+      screenAudioTrackId: scrAudioTrack ? scrAudioTrack.id : null,
       hasCamera: Boolean(camTrack),
       hasScreen: Boolean(scrTrack),
+      hasScreenAudio: Boolean(scrAudioTrack),
     };
     this.sendSignalFn(this.roomId, slot.peerId, JSON.stringify(env));
+  }
+
+  private isTransceiverReceiving(pc: RTCPeerConnection, trackId: string, mid: string | null): boolean {
+    const trs = pc.getTransceivers();
+    for (const tr of trs) {
+      if (tr.receiver.track?.id === trackId || (mid && tr.mid === mid)) {
+        const cur = tr.currentDirection;
+        if (cur === 'inactive' || cur === 'sendonly' || cur === 'stopped') {
+          return false;
+        }
+        return true;
+      }
+    }
+    return true;
   }
 
   private reclassifyRemoteVideoStreams(slot: PeerSlot): void {
@@ -922,9 +1210,12 @@ export class VoiceRtcManager {
     const meta = slot.remoteMeta;
     const isWatchingScreen = this.watchedRemoteStreams.has(slot.peerId);
 
-    // Clean out ended tracks
+    // Prune ended OR inactive (sender-removed) video tracks so turned-off cameras NEVER linger!
     for (const [tid, entry] of Array.from(slot.remoteVideoTracks.entries())) {
-      if (entry.track.readyState === 'ended') {
+      if (
+        entry.track.readyState === 'ended' ||
+        !this.isTransceiverReceiving(slot.pc, tid, entry.mid)
+      ) {
         slot.remoteVideoTracks.delete(tid);
       }
     }
@@ -942,48 +1233,159 @@ export class VoiceRtcManager {
       return new MediaStream([track]);
     };
 
+    const cameraAllowed = !meta || meta.hasCamera;
+    const screenAllowed = isWatchingScreen && (!meta || meta.hasScreen);
+
     if (meta) {
       for (const { track, streamId, mid } of entries) {
         const matchesScreen =
-          (meta.screenMid && mid && mid === meta.screenMid) ||
-          (meta.screenStreamId && streamId && streamId === meta.screenStreamId) ||
-          (meta.screenTrackId && track.id === meta.screenTrackId);
+          meta.hasScreen &&
+          ((meta.screenMid && mid && mid === meta.screenMid) ||
+            (meta.screenStreamId && streamId && streamId === meta.screenStreamId) ||
+            (meta.screenTrackId && track.id === meta.screenTrackId));
         const matchesCam =
-          (meta.cameraMid && mid && mid === meta.cameraMid) ||
-          (meta.cameraStreamId && streamId && streamId === meta.cameraStreamId) ||
-          (meta.cameraTrackId && track.id === meta.cameraTrackId);
+          meta.hasCamera &&
+          ((meta.cameraMid && mid && mid === meta.cameraMid) ||
+            (meta.cameraStreamId && streamId && streamId === meta.cameraStreamId) ||
+            (meta.cameraTrackId && track.id === meta.cameraTrackId));
 
         if (matchesScreen && !nextScreen) {
           usedTrackIds.add(track.id);
-          if (isWatchingScreen) {
+          if (screenAllowed) {
             nextScreen = reuseOrCreate(slot.screenStream, track);
           }
         } else if (matchesCam && !nextCam) {
           usedTrackIds.add(track.id);
-          nextCam = reuseOrCreate(slot.cameraStream, track);
+          if (cameraAllowed) {
+            nextCam = reuseOrCreate(slot.cameraStream, track);
+          }
         }
       }
     }
 
-    // Safety fallback: NEVER silently drop a live incoming video track when WebKit/Android
-    // rewrites track.id or leaves ev.streams empty!
+    // Fallback ONLY for explicitly active kinds (never resurrect camera when meta.hasCamera === false!).
     for (const { track } of entries) {
       if (usedTrackIds.has(track.id)) continue;
       if (track.readyState !== 'live') continue;
-      if (isWatchingScreen && (meta?.hasScreen || slot.remoteScreenAnnounced) && !nextScreen) {
+      if (screenAllowed && (meta?.hasScreen || slot.remoteScreenAnnounced) && !nextScreen) {
         nextScreen = reuseOrCreate(slot.screenStream, track);
         usedTrackIds.add(track.id);
-      } else if ((!meta || meta.hasCamera || !slot.remoteScreenAnnounced) && !nextCam) {
+      } else if (cameraAllowed && !track.muted && !nextCam) {
         nextCam = reuseOrCreate(slot.cameraStream, track);
         usedTrackIds.add(track.id);
-      } else if (isWatchingScreen && !nextScreen) {
-        nextScreen = reuseOrCreate(slot.screenStream, track);
+      } else if (cameraAllowed && meta?.hasCamera && !nextCam) {
+        nextCam = reuseOrCreate(slot.cameraStream, track);
         usedTrackIds.add(track.id);
       }
     }
 
-    slot.cameraStream = nextCam;
-    slot.screenStream = isWatchingScreen ? nextScreen : null;
+    slot.cameraStream = cameraAllowed ? nextCam : null;
+    slot.screenStream = screenAllowed ? nextScreen : null;
+  }
+
+  private reclassifyRemoteAudioStreams(slot: PeerSlot): void {
+    const meta = slot.remoteMeta;
+    const isWatchingScreen = this.watchedRemoteStreams.has(slot.peerId);
+
+    for (const [tid, entry] of Array.from(slot.remoteAudioTracks.entries())) {
+      if (
+        entry.track.readyState === 'ended' ||
+        !this.isTransceiverReceiving(slot.pc, tid, entry.mid)
+      ) {
+        slot.remoteAudioTracks.delete(tid);
+      }
+    }
+
+    let micTrack: MediaStreamTrack | null = null;
+    let screenAudioTrack: MediaStreamTrack | null = null;
+    const entries = Array.from(slot.remoteAudioTracks.values());
+
+    if (meta) {
+      for (const { track, streamId, mid } of entries) {
+        const isScreenAudio =
+          meta.hasScreenAudio &&
+          ((meta.screenAudioMid && mid && mid === meta.screenAudioMid) ||
+            (meta.screenAudioTrackId && track.id === meta.screenAudioTrackId) ||
+            (meta.screenStreamId && streamId && streamId === meta.screenStreamId));
+        const isMic =
+          (meta.micMid && mid && mid === meta.micMid) ||
+          (meta.micTrackId && track.id === meta.micTrackId);
+
+        if (isScreenAudio && !screenAudioTrack) {
+          screenAudioTrack = track;
+        } else if (isMic && !micTrack) {
+          micTrack = track;
+        }
+      }
+    }
+
+    // Fallback assignment: keep first audio track on mic, second audio track on screen audio
+    for (const { track } of entries) {
+      if (track === micTrack || track === screenAudioTrack) continue;
+      if (!micTrack) {
+        micTrack = track;
+      } else if (!screenAudioTrack && (meta?.hasScreenAudio || meta?.hasScreen || slot.remoteScreenAnnounced)) {
+        screenAudioTrack = track;
+      }
+    }
+
+    const peerVol = Math.max(0, Math.min(1, (this.peerVolumes[slot.peerId] ?? 100) / 100));
+
+    // 1. Bind peer voice microphone audio (never clobbered by screen share audio!)
+    if (micTrack) {
+      const alreadyBound = slot.audioStream?.getAudioTracks().some((t) => t.id === micTrack!.id);
+      if (!alreadyBound) {
+        const freshAudio = new MediaStream([micTrack]);
+        slot.audioStream = freshAudio;
+        slot.audioEl.srcObject = freshAudio;
+        slot.audioEl.muted = this.deafened;
+        slot.audioEl.volume = peerVol;
+        applySinkId(slot.audioEl, this.mediaSettings.audioOutputId);
+        void slot.audioEl.play().catch(() => {});
+
+        const ctx = this.ensureAudioContext();
+        if (ctx) {
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+          try {
+            if (slot.analyserSource) {
+              slot.analyserSource.disconnect();
+            }
+            const src = ctx.createMediaStreamSource(freshAudio);
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 256;
+            src.connect(analyser);
+            slot.analyserSource = src;
+            slot.analyser = analyser;
+          } catch {
+            // Audio playback still works via `<audio>` even if AnalyserNode fails.
+          }
+        }
+      }
+    }
+
+    // 2. Bind dedicated screen-share audio (plays ONLY while watching stream & not deafened)
+    if (screenAudioTrack && isWatchingScreen) {
+      const alreadyBound = slot.screenAudioStream
+        ?.getAudioTracks()
+        .some((t) => t.id === screenAudioTrack!.id);
+      if (!alreadyBound) {
+        const freshScreenAudio = new MediaStream([screenAudioTrack]);
+        slot.screenAudioStream = freshScreenAudio;
+        slot.screenAudioEl.srcObject = freshScreenAudio;
+      }
+      slot.screenAudioEl.muted = this.deafened;
+      slot.screenAudioEl.volume = peerVol;
+      applySinkId(slot.screenAudioEl, this.mediaSettings.audioOutputId);
+      void slot.screenAudioEl.play().catch(() => {});
+    } else {
+      slot.screenAudioStream = null;
+      slot.screenAudioEl.muted = true;
+      if (slot.screenAudioEl.srcObject) {
+        slot.screenAudioEl.srcObject = null;
+      }
+    }
   }
 
   private applyLocalMuteState(): void {
@@ -1040,8 +1442,19 @@ export class VoiceRtcManager {
     audioEl.volume = Math.max(0, Math.min(1, (this.peerVolumes[peerId] ?? 100) / 100));
     applySinkId(audioEl, this.mediaSettings.audioOutputId);
 
+    const screenAudioEl = document.createElement('audio');
+    screenAudioEl.autoplay = true;
+    screenAudioEl.setAttribute('playsinline', '');
+    (screenAudioEl as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+    screenAudioEl.muted = true;
+    screenAudioEl.volume = Math.max(0, Math.min(1, (this.peerVolumes[peerId] ?? 100) / 100));
+    applySinkId(screenAudioEl, this.mediaSettings.audioOutputId);
+
     const sink = ensureAudioSinkContainer();
-    if (sink) sink.appendChild(audioEl);
+    if (sink) {
+      sink.appendChild(audioEl);
+      sink.appendChild(screenAudioEl);
+    }
 
     const slot: PeerSlot = {
       peerId,
@@ -1063,10 +1476,14 @@ export class VoiceRtcManager {
       cameraSender: null,
       screenSenders: [],
       screenVideoSender: null,
+      screenAudioSender: null,
       watchingMyScreen: false,
       remoteScreenAnnounced: false,
       audioEl,
+      screenAudioEl,
       audioStream: null,
+      screenAudioStream: null,
+      remoteAudioTracks: new Map(),
       remoteVideoTracks: new Map(),
       remoteMeta: null,
       cameraStream: null,
@@ -1140,40 +1557,24 @@ export class VoiceRtcManager {
 
     pc.ontrack = (ev) => {
       const track = ev.track;
+      const streamId = ev.streams[0]?.id ?? null;
+      const mid = ev.transceiver?.mid ?? null;
       if (track.kind === 'audio') {
-        const freshAudio = new MediaStream([track]);
-        slot.audioStream = freshAudio;
-        slot.audioEl.srcObject = freshAudio;
-        slot.audioEl.muted = this.deafened;
-        slot.audioEl.volume = Math.max(0, Math.min(1, (this.peerVolumes[peerId] ?? 100) / 100));
-        applySinkId(slot.audioEl, this.mediaSettings.audioOutputId);
-        void slot.audioEl.play().catch(() => {});
-
-        const ctx = this.ensureAudioContext();
-        if (ctx) {
-          if (ctx.state === 'suspended') {
-            void ctx.resume().catch(() => {});
-          }
-          try {
-            if (slot.analyserSource) {
-              slot.analyserSource.disconnect();
-            }
-            const src = ctx.createMediaStreamSource(freshAudio);
-            const analyser = ctx.createAnalyser();
-            analyser.fftSize = 256;
-            src.connect(analyser);
-            slot.analyserSource = src;
-            slot.analyser = analyser;
-          } catch {
-            // Audio playback still works via `<audio>` even if AnalyserNode fails.
-          }
-        }
+        slot.remoteAudioTracks.set(track.id, { track, streamId, mid });
+        track.onended = () => {
+          slot.remoteAudioTracks.delete(track.id);
+          this.reclassifyRemoteAudioStreams(slot);
+          this.emitSnapshot();
+        };
+        this.reclassifyRemoteAudioStreams(slot);
       } else if (track.kind === 'video') {
-        const streamId = ev.streams[0]?.id ?? null;
-        const mid = ev.transceiver?.mid ?? null;
         slot.remoteVideoTracks.set(track.id, { track, streamId, mid });
         track.onended = () => {
           slot.remoteVideoTracks.delete(track.id);
+          this.reclassifyRemoteVideoStreams(slot);
+          this.emitSnapshot();
+        };
+        track.onmute = () => {
           this.reclassifyRemoteVideoStreams(slot);
           this.emitSnapshot();
         };
@@ -1309,6 +1710,7 @@ export class VoiceRtcManager {
       }
       slot.screenSenders = [];
       slot.screenVideoSender = null;
+      slot.screenAudioSender = null;
 
       if (this.screenStream && slot.watchingMyScreen) {
         for (const track of this.screenStream.getTracks()) {
@@ -1318,6 +1720,9 @@ export class VoiceRtcManager {
             slot.screenSenders.push(sender);
             if (track.kind === 'video') {
               slot.screenVideoSender = sender;
+              this.applyScreenEncoderParams(sender);
+            } else if (track.kind === 'audio') {
+              slot.screenAudioSender = sender;
             }
           } catch {
             // Ignore duplicate track errors.
@@ -1413,6 +1818,13 @@ export class VoiceRtcManager {
       // Ignore cleanup error.
     }
     try {
+      slot.screenAudioEl.pause();
+      slot.screenAudioEl.srcObject = null;
+      slot.screenAudioEl.remove();
+    } catch {
+      // Ignore cleanup error.
+    }
+    try {
       slot.pc.close();
     } catch {
       // Ignore cleanup error.
@@ -1454,6 +1866,7 @@ export class VoiceRtcManager {
       remotePeers[peerId] = {
         peerId,
         audioStream: slot.audioStream,
+        screenAudioStream: slot.screenAudioStream,
         cameraStream: slot.cameraStream,
         screenStream: slot.screenStream,
         videoStream: slot.screenStream ?? slot.cameraStream,

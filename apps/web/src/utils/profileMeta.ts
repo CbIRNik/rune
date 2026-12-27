@@ -14,6 +14,12 @@ import {
 
 const AVATAR_SENTINEL = '\u2063RUNE_AV\u2063';
 const GUILD_META_SENTINEL = '\u2063RUNE_GM\u2063';
+/**
+ * Zero-width invisible marker stored inside signed `UserProfileCard.bio` when the user enables
+ * multi-tier privacy modes. Invisible on older clients and never touches avatar data URLs.
+ */
+const PRIVACY_MODE_ON_TAG = '\u2063\u2060\u2062\u2063';
+const LEGACY_PRIVACY_MODE_ON_TAG = '\u2063RUNE_PM:1\u2063';
 
 const LEGACY_UNSCOPED_STORAGE_KEYS = [
   'rune.notifications.v1',
@@ -230,22 +236,41 @@ export function parseEncryptedClientPrefs(
 export function decodeBioWithAvatar(raw: string | null | undefined): {
   text: string;
   avatarUrl?: string;
+  privacyModesEnabled: boolean;
 } {
-  if (!raw) return { text: '' };
-  const idx = raw.indexOf(AVATAR_SENTINEL);
-  if (idx < 0) return { text: raw };
-  const text = raw.slice(0, idx).trimEnd();
-  const payload = raw.slice(idx + AVATAR_SENTINEL.length).trim();
+  if (!raw) return { text: '', privacyModesEnabled: false };
+  const privacyModesEnabled =
+    raw.includes(PRIVACY_MODE_ON_TAG) || raw.includes(LEGACY_PRIVACY_MODE_ON_TAG);
+  const cleaned = raw
+    .split(PRIVACY_MODE_ON_TAG)
+    .join('')
+    .split(LEGACY_PRIVACY_MODE_ON_TAG)
+    .join('');
+  const idx = cleaned.indexOf(AVATAR_SENTINEL);
+  if (idx < 0) return { text: cleaned, privacyModesEnabled };
+  const text = cleaned.slice(0, idx).trimEnd();
+  const payload = cleaned.slice(idx + AVATAR_SENTINEL.length).trim();
   const avatarUrl = payload.startsWith('data:image/') ? payload : undefined;
-  return { text, avatarUrl };
+  return { text, avatarUrl, privacyModesEnabled };
 }
 
-export function encodeBioWithAvatar(text: string, avatarUrl?: string): string {
-  const cleanText = text.split(AVATAR_SENTINEL)[0].trimEnd();
+export function encodeBioWithAvatar(
+  text: string,
+  avatarUrl?: string,
+  privacyModesEnabled = false,
+): string {
+  const cleanText = text
+    .split(PRIVACY_MODE_ON_TAG)
+    .join('')
+    .split(LEGACY_PRIVACY_MODE_ON_TAG)
+    .join('')
+    .split(AVATAR_SENTINEL)[0]
+    .trimEnd();
+  const base = privacyModesEnabled ? `${cleanText}${PRIVACY_MODE_ON_TAG}` : cleanText;
   if (!avatarUrl || !avatarUrl.startsWith('data:image/')) {
-    return cleanText;
+    return base;
   }
-  return `${cleanText}${AVATAR_SENTINEL}${avatarUrl}`;
+  return `${base}${AVATAR_SENTINEL}${avatarUrl}`;
 }
 
 /**

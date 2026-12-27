@@ -93,6 +93,15 @@ pub enum PeerChatControlKind {
         created_at: i64,
         expires_at: Option<i64>,
     },
+    /// Cryptographically authenticated mutual friend introduction sent when adding a peer via Contact Rune.
+    FriendHello {
+        display_name: String,
+        x25519_pubkey: rune_proto::X25519PublicKeyBytes,
+        routing_hints: Vec<rune_proto::NodeEndpoint>,
+        profile_card: Option<Box<UserProfileCard>>,
+        /// When `true`, receiver sends back a single reciprocal `FriendHello` (`request_reciprocal: false`).
+        request_reciprocal: bool,
+    },
 }
 
 /// Direct device-to-device P2P wire request (never hits storage nodes).

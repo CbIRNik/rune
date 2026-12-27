@@ -3167,6 +3167,12 @@
   opacity: 1;
 }
 
+@media (max-width: 860px), (hover: none) {
+  .friend-header-actions {
+    opacity: 1;
+  }
+}
+
 .friend-mini-btn {
   width: 22px;
   height: 22px;
@@ -5032,12 +5038,12 @@
 .voice-full-canvas {
   flex: 1;
   min-height: 0;
-  padding: 24px 28px;
+  padding: 20px 24px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 18px;
+  justify-content: safe center;
+  gap: 16px;
   overflow-y: auto;
 }
 
@@ -5076,25 +5082,38 @@
 
 .voice-full-cards-grid {
   width: 100%;
-  max-width: 1080px;
+  max-width: 1120px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 14px;
   align-items: stretch;
+  margin: auto 0;
 }
 
 .voice-full-cards-grid.single-card {
-  max-width: 540px;
+  max-width: 560px;
 }
 
 .voice-full-cards-grid.compact-strip {
-  grid-template-columns: repeat(auto-fit, minmax(170px, 220px));
+  width: 100%;
+  max-width: 1180px;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
   justify-content: center;
+  gap: 10px;
+  overflow-x: auto;
+  flex-shrink: 0;
+  margin: 0;
+  padding-bottom: 2px;
 }
 
 .voice-full-card {
   position: relative;
-  min-height: 290px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  aspect-ratio: 16 / 10;
   border-radius: 16px;
   border: 1px solid var(--border-strong);
   background: linear-gradient(180deg, #101116 0%, #090a0d 100%);
@@ -5104,12 +5123,21 @@
   justify-content: center;
   padding: 20px;
   cursor: pointer;
+  overflow: hidden;
   transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.14s ease;
 }
 
+.voice-full-card.screen-grid-card,
+.voice-full-card.screen-optin-card {
+  aspect-ratio: 16 / 9;
+}
+
 .voice-full-card.compact {
-  min-height: 126px;
-  padding: 12px;
+  flex: 0 0 184px;
+  width: 184px;
+  min-height: 110px;
+  aspect-ratio: 16 / 10;
+  padding: 10px;
 }
 
 .voice-full-card.speaking {
@@ -6578,56 +6606,142 @@
   }
 
   .voice-full-canvas {
-    padding: 12px 10px;
-    gap: 12px;
+    padding: 10px 10px;
+    gap: 10px;
+    justify-content: flex-start;
   }
 
+  /* Discord / Element Call mobile adaptive grid: balanced proportions, never squashed */
   .voice-full-cards-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+    width: 100%;
+    margin: auto 0;
+  }
+
+  .voice-full-cards-grid.single-card {
+    max-width: 100%;
+  }
+
+  .voice-full-cards-grid.single-card .voice-full-card {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+  }
+
+  .voice-full-cards-grid.two-up {
     grid-template-columns: 1fr;
     gap: 10px;
   }
 
-  .voice-full-card {
-    min-height: 170px;
+  .voice-full-cards-grid.two-up .voice-full-card {
+    width: 100%;
+    aspect-ratio: 4 / 3;
     padding: 14px;
+  }
+
+  .voice-full-cards-grid.multi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .voice-full-cards-grid.multi-grid .voice-full-card {
+    width: 100%;
+    aspect-ratio: 3 / 4;
+    padding: 12px;
+  }
+
+  .voice-full-card.span-full-mobile {
+    grid-column: 1 / -1;
+    width: 100%;
+    aspect-ratio: 16 / 9 !important;
+  }
+
+  .voice-return-room-pill {
+    height: 30px;
+    padding: 0 9px;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+
+  .voice-focus-shell {
+    min-height: 210px;
+    flex: 1 1 auto;
+    border-radius: 12px;
+  }
+
+  .voice-focus-video-el {
+    max-height: 46dvh;
+  }
+
+  .voice-full-cards-grid.compact-strip {
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 2px 0 4px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .voice-full-card.compact {
+    flex: 0 0 128px;
+    width: 128px;
+    min-height: 92px;
+    aspect-ratio: 4 / 3;
+    padding: 8px;
+    border-radius: 12px;
+  }
+
+  .voice-full-card.compact .voice-full-card-footer {
+    left: 6px;
+    right: 6px;
+    bottom: 6px;
+  }
+
+  .voice-full-card.compact .voice-full-name-pill {
+    padding: 3px 6px;
+    font-size: 11px;
   }
 
   .voice-full-dock {
     height: auto !important;
-    padding: 8px 8px max(12px, env(safe-area-inset-bottom)) !important;
-    gap: 6px;
-    flex-wrap: wrap;
-    justify-content: center;
+    padding: 8px 10px max(12px, env(safe-area-inset-bottom)) !important;
+    gap: 8px;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+  }
+
+  .desktop-only-btn {
+    display: none !important;
   }
 
   .voice-dock-side {
     width: auto;
+    flex-shrink: 0;
   }
 
   .voice-dock-center {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     justify-content: center;
-    gap: 5px;
+    gap: 6px;
   }
 
   .voice-dock-pill {
     padding: 3px;
     gap: 2px;
+    border-radius: 12px;
   }
 
   .voice-dock-btn {
-    width: 34px;
-    height: 34px;
+    width: 38px;
+    height: 38px;
   }
 
   .voice-dock-icon-btn {
-    width: 36px;
-    height: 36px;
+    width: 38px;
+    height: 38px;
   }
 
   .voice-dock-hangup {
-    width: 44px;
-    height: 38px;
+    width: 46px;
+    height: 40px;
   }
 
   .voice-dock-invite-popover {

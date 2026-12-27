@@ -487,12 +487,50 @@ fn init_macos_menu() -> Menu {
     menu
 }
 
-/// Unlocks native ProMotion / 120Hz+ high-refresh-rate rendering inside macOS `WKWebView`
-/// by disabling WebKit's `PreferPageRenderingUpdatesNear60FPS` throttle when supported.
-/// Every Objective-C selector is strictly checked with `respondsToSelector:` so future macOS
-/// versions where WebKit already unlocks ProMotion natively treat this as a safe no-op.
+/// Prevents macOS App Nap from throttling WebRTC calls, screen shares, and background sync
+/// when Rune is hidden (`Cmd+H`), minimized, or occluded behind another app/game.
 #[cfg(target_os = "macos")]
-fn unlock_macos_high_refresh_rate(webview: &wry::WebView) {
+fn begin_macos_no_app_nap_activity() -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::NSString;
+
+    // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00EFFFFF) | NSActivityLatencyCritical (0xFF00000000)
+    // Opts out of App Nap & timer coalescing while still allowing idle system sleep when unused.
+    const NS_ACTIVITY_OPTIONS: u64 = 0x00EF_FFFF | 0x00FF_0000_0000;
+
+    unsafe {
+        let proc_info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+        let reason = NSString::from_str("Rune active P2P messaging, voice calls, and screen sharing");
+        let token: Option<Retained<AnyObject>> = msg_send![
+            &*proc_info,
+            beginActivityWithOptions: NS_ACTIVITY_OPTIONS,
+            reason: &*reason
+        ];
+        if token.is_some() {
+            tracing::info!("disabled macOS App Nap so calls and screen shares keep running in background");
+        }
+        token
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn end_macos_no_app_nap_activity(token: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>) {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    if let Some(tok) = token {
+        unsafe {
+            let proc_info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+            let _: () = msg_send![&*proc_info, endActivity: &*tok];
+        }
+    }
+}
+
+/// Unlocks native ProMotion / 120Hz+ high-refresh-rate rendering AND disables background/occlusion
+/// throttling inside macOS `WKWebView` so hiding or covering the Rune window never pauses
+/// WebRTC screen shares, video streams, or call signaling.
+/// Every Objective-C selector is strictly checked with `respondsToSelector:` so future macOS
+/// versions treat unsupported private selectors as safe no-ops.
+#[cfg(target_os = "macos")]
+fn configure_macos_webview_runtime(webview: &wry::WebView) {
     use objc2::{
         msg_send,
         rc::Retained,
@@ -502,8 +540,25 @@ fn unlock_macos_high_refresh_rate(webview: &wry::WebView) {
     use objc2_foundation::{NSArray, NSString};
     use wry::WebViewExtMacOS;
 
+    const DISABLE_FEATURES: &[&str] = &[
+        "PreferPageRenderingUpdatesNear60FPS",
+        "HiddenPageDOMTimerThrottlingEnabled",
+        "HiddenPageDOMTimerThrottlingAutoIncreases",
+        "PageVisibilityBasedProcessSuppressionEnabled",
+        "ProcessSuspensionEnabled",
+    ];
+
     unsafe {
         let wk = webview.webview();
+
+        // Keep WebContent process at foreground priority even when Rune is hidden (Cmd+H) or occluded.
+        let fg_sel = sel!(_setAlwaysRunsAtForegroundPriority:);
+        let can_fg: Bool = msg_send![&*wk, respondsToSelector: fg_sel];
+        if can_fg.as_bool() {
+            let _: () = msg_send![&*wk, _setAlwaysRunsAtForegroundPriority: Bool::YES];
+            tracing::info!("enabled WKWebView foreground priority to prevent background stream pause");
+        }
+
         let config: Retained<AnyObject> = msg_send![&*wk, configuration];
         let prefs: Retained<AnyObject> = msg_send![&*config, preferences];
 
@@ -537,7 +592,7 @@ fn unlock_macos_high_refresh_rate(webview: &wry::WebView) {
                 let Some(key_str) = key_obj.map(|s| s.to_string()) else {
                     continue;
                 };
-                if key_str.contains("PreferPageRenderingUpdatesNear60FPS") {
+                if DISABLE_FEATURES.iter().any(|target| key_str.contains(target)) {
                     if set_sel == sel!(_setEnabled:forFeature:) {
                         let _: () = msg_send![&*prefs, _setEnabled: Bool::NO, forFeature: &*feat];
                     } else {
@@ -549,9 +604,8 @@ fn unlock_macos_high_refresh_rate(webview: &wry::WebView) {
                     }
                     tracing::info!(
                         feature = %key_str,
-                        "unlocked ProMotion / high-refresh-rate rendering on macOS WKWebView"
+                        "configured macOS WKWebView runtime feature"
                     );
-                    return;
                 }
             }
         }
@@ -664,6 +718,8 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "macos")]
     let _menu = init_macos_menu();
+    #[cfg(target_os = "macos")]
+    let mut app_nap_token = begin_macos_no_app_nap_activity();
 
     let window = WindowBuilder::new()
         .with_title("Rune")
@@ -706,7 +762,7 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
     let webview = webview_builder.build(&window)?;
 
     #[cfg(target_os = "macos")]
-    unlock_macos_high_refresh_rate(&webview);
+    configure_macos_webview_runtime(&webview);
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let webview = {
@@ -727,6 +783,8 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         match event {
             Event::UserEvent(DesktopUserEvent::ShutdownForUpdate(ver)) => {
                 tracing::info!(version = %ver, "closing Rune desktop for atomic update apply");
+                #[cfg(target_os = "macos")]
+                end_macos_no_app_nap_activity(app_nap_token.take());
                 if let Some(mut b) = backend.take() {
                     b.shutdown();
                 }
@@ -736,12 +794,16 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                #[cfg(target_os = "macos")]
+                end_macos_no_app_nap_activity(app_nap_token.take());
                 if let Some(mut b) = backend.take() {
                     b.shutdown();
                 }
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
+                #[cfg(target_os = "macos")]
+                end_macos_no_app_nap_activity(app_nap_token.take());
                 if let Some(mut b) = backend.take() {
                     b.shutdown();
                 }

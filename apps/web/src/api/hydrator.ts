@@ -187,6 +187,7 @@ export interface HydratedWorkspaceState {
   contactRuneLink: string;
   p2pAddrJson: string | null;
   clientPrefsJson: string | null;
+  selfCardPrivacyModesEnabled: boolean;
 }
 
 export function hydrateWorkspaceSnapshot(
@@ -268,6 +269,7 @@ export function hydrateWorkspaceSnapshot(
         runeId: f.rune_id,
         pinned: f.pinned,
         blocked: blockedSet.has(f.rune_id),
+        privacyModesEnabled: parsedBio.privacyModesEnabled,
         devices: [
           {
             id: `dev-${f.rune_id.slice(0, 12)}`,
@@ -295,6 +297,7 @@ export function hydrateWorkspaceSnapshot(
         peerName: peer?.petname || peer?.displayName || `${chat.peer.slice(0, 8)}…`,
         peerAvatarUrl: peer?.avatarUrl,
         peerStatus: peer?.status ?? 'offline',
+        peerPrivacyModesEnabled: Boolean(peer?.privacyModesEnabled),
         chatType: lvl,
         title: chat.title ?? undefined,
         localAlias: chat.local_alias ?? undefined,
@@ -482,6 +485,7 @@ export function hydrateWorkspaceSnapshot(
     contactRuneLink: snap.contact_rune_link,
     p2pAddrJson: snap.p2p_addr_json,
     clientPrefsJson: snap.client_prefs_json ?? null,
+    selfCardPrivacyModesEnabled: selfBioParsed.privacyModesEnabled,
   };
 }
 

@@ -77,10 +77,47 @@ export async function startDisplayCapture(
 
   let stream: MediaStream;
   try {
-    stream = await navigator.mediaDevices.getDisplayMedia({
-      video: videoConstraints,
-      audio: config.includeSystemAudio,
-    });
+    if (config.includeSystemAudio) {
+      // Request clean stereo system audio (disable voice DSP that destroys music/game audio),
+      // falling back to plain `audio: true` and finally `audio: false` if OS forbids system audio.
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraints,
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 2,
+            sampleRate: 48000,
+          } as MediaTrackConstraints,
+        });
+      } catch (firstAudioErr) {
+        const fname = firstAudioErr instanceof Error ? firstAudioErr.name : '';
+        if (fname === 'NotAllowedError' || fname === 'AbortError' || fname === 'PermissionDeniedError') {
+          throw firstAudioErr;
+        }
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: videoConstraints,
+            audio: true,
+          });
+        } catch (secondAudioErr) {
+          const sname = secondAudioErr instanceof Error ? secondAudioErr.name : '';
+          if (sname === 'NotAllowedError' || sname === 'AbortError' || sname === 'PermissionDeniedError') {
+            throw secondAudioErr;
+          }
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: videoConstraints,
+            audio: false,
+          });
+        }
+      }
+    } else {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraints,
+        audio: false,
+      });
+    }
   } catch (err) {
     const name = err instanceof Error ? err.name : '';
     if (name === 'NotAllowedError' || name === 'AbortError' || name === 'PermissionDeniedError') {

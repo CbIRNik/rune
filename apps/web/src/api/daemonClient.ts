@@ -681,6 +681,8 @@ export type DaemonEvent =
   | { type: 'explore_results'; guilds: ExploreGuildEntryWire[] }
   | { type: 'knock_received'; request: KnockRequestWire }
   | { type: 'profile_updated'; card: UserProfileCardWire }
+  | { type: 'friend_added'; rune_id: string; display_name: string }
+  | { type: 'vault_merged'; version: number }
   | {
       type: 'voice_state_updated';
       state: VoiceStateWire;
@@ -1063,6 +1065,24 @@ export class RuneDaemonClient {
   async getBiometricStatus(
     profileId?: string | null,
   ): Promise<{ supported: boolean; enrolled: boolean; label: string }> {
+    const androidBio = getAndroidBiometricBridge();
+    if (androidBio) {
+      try {
+        const raw = androidBio.biometricStatus(profileId ?? '');
+        const parsed = JSON.parse(raw) as {
+          supported?: boolean;
+          enrolled?: boolean;
+          label?: string;
+        };
+        return {
+          supported: Boolean(parsed.supported),
+          enrolled: Boolean(parsed.enrolled),
+          label: parsed.label || 'Touch ID / Биометрия',
+        };
+      } catch {
+        return { supported: false, enrolled: false, label: 'Touch ID' };
+      }
+    }
     if (!this.isConnected()) {
       return { supported: false, enrolled: false, label: 'Touch ID' };
     }
@@ -1086,6 +1106,12 @@ export class RuneDaemonClient {
     profileId: string,
     password: string,
   ): Promise<{ ok: boolean; error?: string }> {
+    const androidBio = getAndroidBiometricBridge();
+    if (androidBio) {
+      return callAndroidBiometricAsync((cbId) =>
+        androidBio.enrollBiometric(cbId, profileId, password),
+      );
+    }
     const base = normalizeBaseUrl(this.config.baseUrl);
     const resp = await fetch(`${base}/v1/biometric/enroll`, {
       method: 'POST',
@@ -1103,6 +1129,10 @@ export class RuneDaemonClient {
   }
 
   async disableBiometric(profileId: string): Promise<{ ok: boolean; error?: string }> {
+    const androidBio = getAndroidBiometricBridge();
+    if (androidBio) {
+      return callAndroidBiometricAsync((cbId) => androidBio.disableBiometric(cbId, profileId));
+    }
     const base = normalizeBaseUrl(this.config.baseUrl);
     const resp = await fetch(`${base}/v1/biometric/disable`, {
       method: 'POST',
@@ -1122,6 +1152,15 @@ export class RuneDaemonClient {
   async unlockBiometric(
     profileId: string,
   ): Promise<{ ok: boolean; profile_id?: string; rune_id?: string; error?: string }> {
+    const androidBio = getAndroidBiometricBridge();
+    if (androidBio) {
+      return callAndroidBiometricAsync<{
+        ok: boolean;
+        profile_id?: string;
+        rune_id?: string;
+        error?: string;
+      }>((cbId) => androidBio.unlockBiometric(cbId, profileId));
+    }
     const base = normalizeBaseUrl(this.config.baseUrl);
     const resp = await fetch(`${base}/v1/biometric/unlock`, {
       method: 'POST',
@@ -1142,6 +1181,64 @@ export class RuneDaemonClient {
     }
     return { ok: true, profile_id: body.profile_id, rune_id: body.rune_id };
   }
+}
+
+interface AndroidBiometricBridge {
+  biometricStatus: (profileId: string) => string;
+  enrollBiometric: (callbackId: string, profileId: string, password: string) => void;
+  disableBiometric: (callbackId: string, profileId: string) => void;
+  unlockBiometric: (callbackId: string, profileId: string) => void;
+}
+
+const pendingAndroidBioCallbacks = new Map<string, (rawJson: string) => void>();
+
+function getAndroidBiometricBridge(): AndroidBiometricBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    __RUNE_ANDROID__?: Partial<AndroidBiometricBridge>;
+    __runeAndroidBioCallback?: (callbackId: string, rawJson: string) => void;
+  };
+  const b = w.__RUNE_ANDROID__;
+  if (
+    b &&
+    typeof b.biometricStatus === 'function' &&
+    typeof b.enrollBiometric === 'function' &&
+    typeof b.disableBiometric === 'function' &&
+    typeof b.unlockBiometric === 'function'
+  ) {
+    if (!w.__runeAndroidBioCallback) {
+      w.__runeAndroidBioCallback = (cbId: string, rawJson: string) => {
+        const resolver = pendingAndroidBioCallbacks.get(cbId);
+        if (resolver) {
+          pendingAndroidBioCallbacks.delete(cbId);
+          resolver(rawJson);
+        }
+      };
+    }
+    return b as AndroidBiometricBridge;
+  }
+  return null;
+}
+
+function callAndroidBiometricAsync<T extends { ok: boolean; error?: string }>(
+  invoke: (callbackId: string) => void,
+): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const cbId = `bio-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const timer = window.setTimeout(() => {
+      pendingAndroidBioCallbacks.delete(cbId);
+      resolve({ ok: false, error: 'Biometric prompt timed out' } as T);
+    }, 65_000);
+    pendingAndroidBioCallbacks.set(cbId, (rawJson) => {
+      window.clearTimeout(timer);
+      try {
+        resolve(JSON.parse(rawJson) as T);
+      } catch {
+        resolve({ ok: false, error: 'Invalid biometric response' } as T);
+      }
+    });
+    invoke(cbId);
+  });
 }
 
 export const daemonClient = new RuneDaemonClient();

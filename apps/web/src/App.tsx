@@ -5,6 +5,7 @@ import {
   PhoneOff,
   Plus,
   Shield,
+  Trash2,
   UserMinus,
   UserPlus,
   Users,
@@ -67,6 +68,7 @@ import {
   DEFAULT_UPDATE_SETTINGS,
   DEFAULT_WIPE_POLICY,
   DirectChat,
+  estimateStreamBitrateKbps,
   ExploreGuildItem,
   ForumPostMeta,
   GROUP_PERM,
@@ -143,6 +145,7 @@ import {
   VoiceStageParticipant,
 } from './components/VoiceRoomStage';
 import {
+  decodeBioWithAvatar,
   DEFAULT_CLIENT_PREFS,
   DEFAULT_NOTIFICATION_SETTINGS,
   encodeBioWithAvatar,
@@ -395,6 +398,10 @@ export const App: React.FC = () => {
   const [voiceStatesByRoom, setVoiceStatesByRoom] = useState<Record<string, VoiceStateWire[]>>({});
   const [localVoiceSpeaking, setLocalVoiceSpeaking] = useState(false);
   const [remoteVoiceMedia, setRemoteVoiceMedia] = useState<Record<string, RemotePeerMedia>>({});
+  const remoteVoiceMediaRef = useRef<Record<string, RemotePeerMedia>>({});
+  useEffect(() => {
+    remoteVoiceMediaRef.current = remoteVoiceMedia;
+  }, [remoteVoiceMedia]);
   const [incomingCallInvite, setIncomingCallInvite] = useState<IncomingCallInvite | null>(null);
   const [outgoingCall, setOutgoingCall] = useState<OutgoingCallInfo | null>(null);
   const outgoingCallRef = useRef<OutgoingCallInfo | null>(null);
@@ -414,9 +421,26 @@ export const App: React.FC = () => {
     logged: boolean;
   } | null>(null);
   const voiceRtcRef = useRef<VoiceRtcManager | null>(null);
-  const joinVoiceRoomKeyRef = useRef<(roomKey: string, initialPeerIds?: string[]) => Promise<void>>(
-    async () => {},
-  );
+  const joinVoiceRoomKeyRef = useRef<
+    (roomKey: string, initialPeerIds?: string[], callId?: string) => Promise<void>
+  >(async () => {});
+  const leaveActiveVoiceRoomRef = useRef<
+    (opts?: { silent?: boolean; noBanner?: boolean; endForAll?: boolean }) => void
+  >(() => {});
+  const voiceLifecycleEpochRef = useRef(0);
+  const activeCallIdRef = useRef<string | null>(null);
+  const dismissedCallIdsRef = useRef<Set<string>>(new Set());
+  const dismissedRoomUntilRef = useRef<Map<string, number>>(new Map());
+  const soloDmAutoCloseTimerRef = useRef<number | null>(null);
+  const recentCallPeerIdsRef = useRef<string[]>([]);
+  const recentCallBannerRef = useRef<RecentCallBannerInfo | null>(null);
+  useEffect(() => {
+    recentCallBannerRef.current = recentCallBanner;
+  }, [recentCallBanner]);
+  const voiceStatesByRoomRef = useRef<Record<string, VoiceStateWire[]>>({});
+  useEffect(() => {
+    voiceStatesByRoomRef.current = voiceStatesByRoom;
+  }, [voiceStatesByRoom]);
   const joinedVoiceChannelIdRef = useRef<string | null>(joinedVoiceChannelId);
   useEffect(() => {
     joinedVoiceChannelIdRef.current = joinedVoiceChannelId;
@@ -521,13 +545,16 @@ export const App: React.FC = () => {
   const activeDm = useMemo(() => {
     const raw = activeDmId ? (dmChats.find((c) => c.id === activeDmId) ?? null) : null;
     if (!raw) return null;
-    const contact = contacts.find((c) => c.id === raw.peerId);
+    const contact = contacts.find(
+      (c) => c.id === raw.peerId || Boolean(raw.peerRuneId && c.runeId === raw.peerRuneId),
+    );
     if (!contact) return raw;
     return {
       ...raw,
       peerName: contact.petname || contact.displayName,
       peerAvatarUrl: contact.avatarUrl ?? raw.peerAvatarUrl,
       peerStatus: contact.status,
+      peerPrivacyModesEnabled: Boolean(contact.privacyModesEnabled),
     };
   }, [dmChats, activeDmId, contacts]);
 
@@ -535,6 +562,13 @@ export const App: React.FC = () => {
     () => (activeGroupId ? groups.find((g) => g.id === activeGroupId) : null) ?? null,
     [groups, activeGroupId],
   );
+
+  // Selective per-peer privacy: when our privacy modes are ON, multi-tier UI & controls
+  // activate in a DM ONLY if the peer also has privacy modes enabled on their profile card.
+  const effectiveChatPrivacyModesEnabled =
+    mode === 'dm'
+      ? Boolean(privacyModesEnabled && activeDm?.peerPrivacyModesEnabled)
+      : privacyModesEnabled;
 
   const currentScopeId =
     mode === 'guild'
@@ -981,6 +1015,26 @@ export const App: React.FC = () => {
           ? false
           : loadedPrefs.showMembers,
       );
+      if (loadedPrefs.privacyModesEnabled !== hydrated.selfCardPrivacyModesEnabled) {
+        const publishNodes = hydrated.nodes
+          .map((n) => n.nodeEndpoint)
+          .filter((ep): ep is NodeEndpointWire => Boolean(ep && !isLoopbackEndpoint(ep)));
+        void daemonClient
+          .sendCommand(
+            {
+              type: 'update_profile',
+              display_name: hydrated.profile.displayName,
+              bio: encodeBioWithAvatar(
+                hydrated.profile.bio,
+                hydrated.profile.avatarUrl,
+                loadedPrefs.privacyModesEnabled,
+              ),
+              publish_to_nodes: publishNodes,
+            },
+            { silent: true, timeoutMs: 6000 },
+          )
+          .catch(() => {});
+      }
     }
 
     const prevById = isSameProfile
@@ -1357,7 +1411,11 @@ export const App: React.FC = () => {
       privacyLevel: PrivacyLevel,
       callEvent: CallLogEvent,
     ) => {
-      const effectiveLevel: PrivacyLevel = privacyModesEnabled ? privacyLevel : 'common';
+      const peerContact = contactsRef.current.find(
+        (c) => c.runeId === peerRuneId || c.id === peerRuneId,
+      );
+      const effectiveLevel: PrivacyLevel =
+        privacyModesEnabled && peerContact?.privacyModesEnabled ? privacyLevel : 'common';
       const payloadBody = encodeRichMessage({ text: '', callEvent });
       const now = formatNowTime();
       const preview = previewFromRichBody(payloadBody, t('voiceMessageLabel'));
@@ -1463,11 +1521,20 @@ export const App: React.FC = () => {
             }
           }
         }
-        // Ignore duplicate invites if already in this exact room
+        // Ignore duplicate/stale invites for already-dismissed calls, recently cancelled rooms, or active room
+        if (invite.callId && dismissedCallIdsRef.current.has(invite.callId)) return;
+        const roomBlockedUntil = dismissedRoomUntilRef.current.get(invite.roomId) ?? 0;
+        if (Date.now() < roomBlockedUntil && (!invite.callId || dismissedCallIdsRef.current.has(invite.callId))) {
+          return;
+        }
+        if (Date.now() < roomBlockedUntil && !invite.callId) return;
         const activeJoined = joinedVoiceChannelIdRef.current;
         if (activeJoined && toWireVoiceRoomId(activeJoined) === invite.roomId) return;
         setIncomingCallInvite((curr) =>
-          curr && curr.roomId === invite.roomId && curr.senderId === invite.senderId
+          curr &&
+          curr.roomId === invite.roomId &&
+          curr.senderId === invite.senderId &&
+          curr.callId === invite.callId
             ? curr
             : invite,
         );
@@ -1514,13 +1581,15 @@ export const App: React.FC = () => {
         }
         const pending = outgoingCallRef.current;
         if (!pending || pending.wireRoomId !== sig.roomId) return;
+        if (sig.callId && pending.callId !== sig.callId) return;
         if (activeDmCallMetaRef.current && !activeDmCallMetaRef.current.connectedAtMs) {
           activeDmCallMetaRef.current.connectedAtMs = Date.now();
         }
+        outgoingCallRef.current = null;
         setOutgoingCall(null);
         setVoiceViewMode('room');
         setMobilePane('chat');
-        void joinVoiceRoomKeyRef.current(pending.roomKey, [sig.senderId]);
+        void joinVoiceRoomKeyRef.current(pending.roomKey, [sig.senderId], pending.callId);
         notify(
           locale === 'en'
             ? `${sig.senderName} joined the call`
@@ -1528,8 +1597,11 @@ export const App: React.FC = () => {
         );
       },
       onCallDecline: (sig) => {
+        if (sig.callId) dismissedCallIdsRef.current.add(sig.callId);
+        dismissedRoomUntilRef.current.set(sig.roomId, Date.now() + 10_000);
         const pending = outgoingCallRef.current;
         if (!pending || pending.wireRoomId !== sig.roomId) return;
+        if (sig.callId && pending.callId !== sig.callId) return;
         if (!pending.isGroup) {
           const meta = activeDmCallMetaRef.current;
           if (meta && !meta.logged) {
@@ -1540,6 +1612,7 @@ export const App: React.FC = () => {
             });
           }
           activeDmCallMetaRef.current = null;
+          outgoingCallRef.current = null;
           setOutgoingCall(null);
           setVoiceViewMode('chat');
           notify(
@@ -1550,9 +1623,99 @@ export const App: React.FC = () => {
         }
       },
       onCallCancel: (sig) => {
+        if (sig.callId) dismissedCallIdsRef.current.add(sig.callId);
+        dismissedRoomUntilRef.current.set(sig.roomId, Date.now() + 10_000);
         setIncomingCallInvite((curr) =>
-          curr && curr.roomId === sig.roomId ? null : curr,
+          curr && curr.roomId === sig.roomId && (!sig.callId || !curr.callId || curr.callId === sig.callId)
+            ? null
+            : curr,
         );
+      },
+      onPeerLeft: (sig) => {
+        if (sig.callId) dismissedCallIdsRef.current.add(sig.callId);
+        setVoiceStatesByRoom((prev) => {
+          const list = prev[sig.roomId];
+          if (!list) return prev;
+          return {
+            ...prev,
+            [sig.roomId]: list.filter((s) => s.rune_id !== sig.senderId),
+          };
+        });
+        const curJoined = joinedVoiceChannelIdRef.current;
+        const curWireRoom = curJoined ? toWireVoiceRoomId(curJoined) : null;
+        const isCurrentDmCall = Boolean(
+          curJoined &&
+            curWireRoom === sig.roomId &&
+            (curJoined.startsWith('dm-call:') || curJoined.startsWith('voice:dm:')),
+        );
+        if (isCurrentDmCall) {
+          const selfId = currentUserRef.current.runeId;
+          const remainingStates = (voiceStatesByRoomRef.current[sig.roomId] ?? []).filter(
+            (s) => s.active && s.rune_id !== selfId && s.rune_id !== sig.senderId,
+          );
+          const remainingMedia = Object.keys(remoteVoiceMediaRef.current).filter(
+            (id) => id !== sig.senderId && id !== selfId,
+          );
+          if (remainingStates.length === 0 && remainingMedia.length === 0) {
+            notify(
+              locale === 'en'
+                ? 'Peer disconnected — call will close in 60s if they do not reconnect'
+                : 'Собеседник отключился — звонок закроется через 60 с, если он не вернётся',
+            );
+            if (soloDmAutoCloseTimerRef.current !== null) {
+              window.clearTimeout(soloDmAutoCloseTimerRef.current);
+            }
+            soloDmAutoCloseTimerRef.current = window.setTimeout(() => {
+              soloDmAutoCloseTimerRef.current = null;
+              const stillIn = joinedVoiceChannelIdRef.current;
+              if (!stillIn || toWireVoiceRoomId(stillIn) !== sig.roomId) return;
+              const nowPeers = (voiceStatesByRoomRef.current[sig.roomId] ?? []).filter(
+                (s) => s.active && s.rune_id !== currentUserRef.current.runeId,
+              );
+              if (nowPeers.length === 0 && Object.keys(remoteVoiceMediaRef.current).length === 0) {
+                leaveActiveVoiceRoomRef.current({ silent: true, noBanner: true });
+                notify(locale === 'en' ? 'Call ended' : 'Звонок завершён');
+              }
+            }, 60_000);
+          }
+        }
+        // If we are on the 60s reconnect banner and the peer ALSO left, dismiss banner immediately!
+        const banner = recentCallBannerRef.current;
+        if (banner && banner.wireRoomId === sig.roomId) {
+          const selfId = currentUserRef.current.runeId;
+          const stillOther = (voiceStatesByRoomRef.current[sig.roomId] ?? []).some(
+            (s) => s.active && s.rune_id !== selfId && s.rune_id !== sig.senderId,
+          );
+          if (!stillOther) {
+            if (recentCallTimerRef.current !== null) {
+              window.clearTimeout(recentCallTimerRef.current);
+              recentCallTimerRef.current = null;
+            }
+            setRecentCallBanner(null);
+          }
+        }
+      },
+      onCallEnd: (sig) => {
+        if (sig.callId) dismissedCallIdsRef.current.add(sig.callId);
+        dismissedRoomUntilRef.current.set(sig.roomId, Date.now() + 10_000);
+        setIncomingCallInvite((curr) => (curr && curr.roomId === sig.roomId ? null : curr));
+        const banner = recentCallBannerRef.current;
+        if (banner && banner.wireRoomId === sig.roomId) {
+          if (recentCallTimerRef.current !== null) {
+            window.clearTimeout(recentCallTimerRef.current);
+            recentCallTimerRef.current = null;
+          }
+          setRecentCallBanner(null);
+        }
+        const curJoined = joinedVoiceChannelIdRef.current;
+        if (
+          curJoined &&
+          toWireVoiceRoomId(curJoined) === sig.roomId &&
+          (curJoined.startsWith('dm-call:') || curJoined.startsWith('voice:dm:'))
+        ) {
+          leaveActiveVoiceRoomRef.current({ silent: true, noBanner: true });
+          notify(locale === 'en' ? 'Call ended' : 'Звонок завершён');
+        }
       },
     });
     voiceRtcRef.current = rtc;
@@ -1686,6 +1849,7 @@ export const App: React.FC = () => {
 
         // Poll live room peers & WebRTC signaling packets (and incoming call invites globally!)
         const activeJoined = joinedVoiceChannelIdRef.current;
+        const voiceEpoch = voiceLifecycleEpochRef.current;
         if (activeJoined) {
           const wireRoom = toWireVoiceRoomId(activeJoined);
           await daemonClient
@@ -1694,17 +1858,34 @@ export const App: React.FC = () => {
               { silent: true, timeoutMs: 6000 },
             )
             .then((evs) => {
+              if (
+                voiceLifecycleEpochRef.current !== voiceEpoch ||
+                joinedVoiceChannelIdRef.current !== activeJoined
+              ) {
+                return;
+              }
               const rs = evs.find((e) => e.type === 'room_voice_states');
               if (rs && rs.type === 'room_voice_states') {
                 setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
+                const remoteActive = rs.states
+                  .filter((s) => s.active && s.rune_id !== currentUserRef.current.runeId)
+                  .map((s) => s.rune_id);
+                if (remoteActive.length > 0 && soloDmAutoCloseTimerRef.current !== null) {
+                  window.clearTimeout(soloDmAutoCloseTimerRef.current);
+                  soloDmAutoCloseTimerRef.current = null;
+                }
                 voiceRtcRef.current?.syncPeers(
                   rs.states.filter((s) => s.active).map((s) => s.rune_id),
                 );
               }
             })
             .catch(() => {});
-          // Keep RAM-only presence TTL alive with a 10-second heartbeat
-          if (tickCounter % 4 === 0) {
+          // Keep RAM-only presence TTL alive with a 10-second heartbeat (strictly guarded against hangup race!)
+          if (
+            tickCounter % 4 === 0 &&
+            voiceLifecycleEpochRef.current === voiceEpoch &&
+            joinedVoiceChannelIdRef.current === activeJoined
+          ) {
             await daemonClient
               .sendCommand(
                 {
@@ -1735,11 +1916,28 @@ export const App: React.FC = () => {
           })
           .catch(() => {});
 
+        // Periodically sync background guilds too so non-active guilds never drift out of sync
+        if (tickCounter % 6 === 0) {
+          const bgGuilds = guildsRef.current.filter(
+            (g) => isHex64(g.id) && (mode !== 'guild' || g.id !== activeGuild?.id),
+          );
+          await Promise.all(
+            bgGuilds.map((g) =>
+              daemonClient
+                .sendCommand(
+                  { type: 'sync_guild', guild_id: g.id, after_seq: 0 },
+                  { silent: true, timeoutMs: 6000 },
+                )
+                .catch(() => {}),
+            ),
+          );
+        }
+
         if (tickCounter === 1 || tickCounter % 2 === 0) {
           queryPresenceNow();
         }
-        // Periodically sync encrypted vault across linked devices (every ~45s)
-        if (tickCounter % 18 === 0) {
+        // Sync encrypted vault shortly after unlock (~5s) and periodically every ~45s
+        if (tickCounter === 2 || tickCounter % 18 === 0) {
           void daemonClient
             .sendCommand({ type: 'sync_vault' }, { silent: true, timeoutMs: 8000 })
             .catch(() => {});
@@ -2008,7 +2206,7 @@ export const App: React.FC = () => {
   );
 
   const stopScreenShare = useCallback(
-    (endedBySystem = false) => {
+    (endedBySystem = false, skipVoiceStateSync = false) => {
       const current = activeScreenStreamRef.current;
       if (current) {
         stopActiveScreenStream(current);
@@ -2017,7 +2215,10 @@ export const App: React.FC = () => {
       setActiveScreenStream(null);
       setStreamError(null);
       voiceRtcRef.current?.setScreenStream(null);
-      syncDaemonVoiceState(micMuted, deafened, false);
+      // NEVER send `update_voice_state(active: true)` when hanging up or when no stream was active!
+      if (current && !skipVoiceStateSync && joinedVoiceChannelIdRef.current) {
+        syncDaemonVoiceState(micMuted, deafened, false);
+      }
       if (current) {
         notify(endedBySystem ? t('toastStreamEndedByOs') : t('toastStreamStopped'));
       }
@@ -2044,10 +2245,23 @@ export const App: React.FC = () => {
         }
         activeScreenStreamRef.current = nextStream;
         setActiveScreenStream(nextStream);
+        voiceRtcRef.current?.setScreenStreamQuality({
+          bitrateKbps: estimateStreamBitrateKbps(nextCfg),
+          fps: nextCfg.fps,
+          contentHint: nextCfg.contentHint,
+        });
         voiceRtcRef.current?.setScreenStream(nextStream.stream);
         setShowScreenShareModal(false);
         syncDaemonVoiceState(micMuted, deafened, true);
-        notify(t('toastStreamStarted'));
+        if (nextCfg.includeSystemAudio && !nextStream.hasAudio) {
+          notify(
+            locale === 'en'
+              ? 'Screen share started (OS did not share system audio for this source)'
+              : 'Стрим запущен (система не передала звук для этого окна/экрана)',
+          );
+        } else {
+          notify(t('toastStreamStarted'));
+        }
       } catch (err) {
         if (err instanceof ScreenCaptureError) {
           if (err.code === 'denied') setStreamError(t('streamErrDenied'));
@@ -2090,6 +2304,11 @@ export const App: React.FC = () => {
         const updated = await applyStreamQualityConstraints(current, nextCfg);
         activeScreenStreamRef.current = updated;
         setActiveScreenStream(updated);
+        voiceRtcRef.current?.setScreenStreamQuality({
+          bitrateKbps: estimateStreamBitrateKbps(nextCfg),
+          fps: nextCfg.fps,
+          contentHint: nextCfg.contentHint,
+        });
       }
       notify(t('toastStreamQualityUpdated'));
     },
@@ -2259,7 +2478,51 @@ export const App: React.FC = () => {
           break;
         }
         case 'guild_config_updated':
+        case 'vault_merged': {
+          void hydrateFromDaemon();
+          break;
+        }
+        case 'friend_added': {
+          const alreadyKnown = contactsRef.current.some(
+            (c) => c.id === ev.rune_id || c.runeId === ev.rune_id,
+          );
+          if (!alreadyKnown && ev.rune_id !== currentUserRef.current.runeId) {
+            notify(
+              locale === 'en'
+                ? `${ev.display_name} added you as a friend`
+                : `${ev.display_name} добавил(а) вас в друзья`,
+            );
+          }
+          void hydrateFromDaemon();
+          break;
+        }
         case 'profile_updated': {
+          const parsedCardBio = decodeBioWithAvatar(ev.card.bio);
+          setContacts((prev) =>
+            prev.map((c) =>
+              c.id === ev.card.rune_id || c.runeId === ev.card.rune_id
+                ? {
+                    ...c,
+                    displayName: ev.card.display_name || c.displayName,
+                    bio: parsedCardBio.text,
+                    avatarUrl: parsedCardBio.avatarUrl ?? c.avatarUrl,
+                    privacyModesEnabled: parsedCardBio.privacyModesEnabled,
+                  }
+                : c,
+            ),
+          );
+          setDmChats((prev) =>
+            prev.map((dm) =>
+              dm.peerId === ev.card.rune_id || dm.peerRuneId === ev.card.rune_id
+                ? {
+                    ...dm,
+                    peerName: dm.localAlias || ev.card.display_name || dm.peerName,
+                    peerAvatarUrl: parsedCardBio.avatarUrl ?? dm.peerAvatarUrl,
+                    peerPrivacyModesEnabled: parsedCardBio.privacyModesEnabled,
+                  }
+                : dm,
+            ),
+          );
           void hydrateFromDaemon();
           break;
         }
@@ -2714,7 +2977,7 @@ export const App: React.FC = () => {
         screenSharing: Boolean(media?.screenStream) || Boolean(st?.screen_sharing),
         cameraOn: Boolean(media?.cameraStream),
         speaking: Boolean(media?.speaking) && !(st?.muted ?? false),
-        connectionState: media?.connectionState,
+        connectionState: media?.connectionState ?? (!daemonClient.isConnected() ? 'connected' : undefined),
       });
     };
 
@@ -2722,6 +2985,23 @@ export const App: React.FC = () => {
     for (const st of states) {
       if (!st.active || st.rune_id === selfId) continue;
       addOrUpdateRemote(st.rune_id, st);
+    }
+    if (!daemonClient.isConnected()) {
+      for (const g of guilds) {
+        const vch = g.channels.find((c) => c.kind === 'voice' && c.id === joinedVoiceChannelId);
+        if (vch?.voicePeers) {
+          for (const pid of vch.voicePeers) {
+            if (pid === 'me' || pid === selfId || byId.has(pid)) continue;
+            const m = g.members.find((x) => x.id === pid);
+            addOrUpdateRemote(pid, {
+              muted: Boolean(m?.muted),
+              deafened: false,
+              screen_sharing: false,
+            });
+          }
+          break;
+        }
+      }
     }
     for (const peerId of Object.keys(remoteVoiceMedia)) {
       if (!byId.has(peerId)) {
@@ -2829,19 +3109,31 @@ export const App: React.FC = () => {
   );
 
   const joinVoiceRoomKey = useCallback(
-    async (roomKey: string, initialPeerIds: string[] = []) => {
+    async (roomKey: string, initialPeerIds: string[] = [], callId?: string) => {
       const wireRoom = toWireVoiceRoomId(roomKey);
-      if (joinedVoiceChannelId && joinedVoiceChannelId !== roomKey) {
+      const prevJoined = joinedVoiceChannelIdRef.current;
+      voiceLifecycleEpochRef.current += 1;
+      const myEpoch = voiceLifecycleEpochRef.current;
+
+      if (soloDmAutoCloseTimerRef.current !== null) {
+        window.clearTimeout(soloDmAutoCloseTimerRef.current);
+        soloDmAutoCloseTimerRef.current = null;
+      }
+      if (prevJoined && prevJoined !== roomKey) {
+        const prevWire = toWireVoiceRoomId(prevJoined);
+        const prevPeers = Object.keys(remoteVoiceMediaRef.current);
+        if (prevPeers.length > 0) {
+          voiceRtcRef.current?.sendCallLeave(prevPeers, prevWire, activeCallIdRef.current ?? undefined);
+        }
         if (daemonClient.isConnected()) {
           void daemonClient.sendCommand(
-            {
-              type: 'leave_voice',
-              room_id: toWireVoiceRoomId(joinedVoiceChannelId),
-            },
+            { type: 'leave_voice', room_id: prevWire },
             { silent: true },
           );
         }
       }
+      activeCallIdRef.current = callId ?? activeCallIdRef.current ?? `call-${Date.now()}`;
+      joinedVoiceChannelIdRef.current = roomKey;
       setJoinedVoiceChannelId(roomKey);
       playVoiceSound('join');
       const micRes = await voiceRtcRef.current?.joinRoom(wireRoom, currentUserRef.current.runeId, {
@@ -2850,6 +3142,11 @@ export const App: React.FC = () => {
         screenStream: activeScreenStreamRef.current?.stream ?? null,
         cameraStream: localCameraStreamRef.current ?? null,
       });
+      if (voiceLifecycleEpochRef.current !== myEpoch) {
+        // User hung up while microphone permission prompt was still resolving!
+        voiceRtcRef.current?.leaveRoom();
+        return;
+      }
       if (micRes && !micRes.micOk) {
         notify(
           locale === 'en'
@@ -2861,6 +3158,7 @@ export const App: React.FC = () => {
         voiceRtcRef.current?.syncPeers(initialPeerIds);
       }
       if (daemonClient.isConnected()) {
+        if (voiceLifecycleEpochRef.current !== myEpoch) return;
         await daemonClient
           .sendCommand(
             {
@@ -2872,12 +3170,20 @@ export const App: React.FC = () => {
             { silent: true },
           )
           .catch(() => {});
+        if (voiceLifecycleEpochRef.current !== myEpoch) {
+          // User hung up while `join_voice` was in flight -> immediately send `leave_voice`!
+          void daemonClient
+            .sendCommand({ type: 'leave_voice', room_id: wireRoom }, { silent: true })
+            .catch(() => {});
+          return;
+        }
         const evs = await daemonClient
           .sendCommand(
             { type: 'sync_room_voice_states', room_id: wireRoom, node: null },
             { silent: true },
           )
           .catch(() => []);
+        if (voiceLifecycleEpochRef.current !== myEpoch) return;
         const rs = evs.find((e) => e.type === 'room_voice_states');
         if (rs && rs.type === 'room_voice_states') {
           setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
@@ -2891,7 +3197,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [deafened, joinedVoiceChannelId, locale, micMuted, notify, toWireVoiceRoomId],
+    [deafened, locale, micMuted, notify, toWireVoiceRoomId],
   );
 
   useEffect(() => {
@@ -2912,68 +3218,122 @@ export const App: React.FC = () => {
     activeDmCallMetaRef.current = null;
   }, [emitDmCallLog]);
 
-  const leaveActiveVoiceRoom = useCallback(() => {
-    const leavingRoomKey = joinedVoiceChannelId;
-    const isDmOrGroupCall = Boolean(
-      leavingRoomKey &&
-        (leavingRoomKey.startsWith('dm-call:') ||
-          leavingRoomKey.startsWith('group-call:') ||
-          leavingRoomKey.startsWith('voice:dm:') ||
-          leavingRoomKey.startsWith('voice:group:')),
-    );
+  const leaveActiveVoiceRoom = useCallback(
+    (opts?: { silent?: boolean; noBanner?: boolean; endForAll?: boolean }) => {
+      const leavingRoomKey = joinedVoiceChannelIdRef.current ?? joinedVoiceChannelId;
+      voiceLifecycleEpochRef.current += 1;
+      joinedVoiceChannelIdRef.current = null;
+      outgoingCallRef.current = null;
 
-    if (recentCallTimerRef.current !== null) {
-      window.clearTimeout(recentCallTimerRef.current);
-      recentCallTimerRef.current = null;
-    }
+      if (soloDmAutoCloseTimerRef.current !== null) {
+        window.clearTimeout(soloDmAutoCloseTimerRef.current);
+        soloDmAutoCloseTimerRef.current = null;
+      }
 
-    if (isDmOrGroupCall && leavingRoomKey) {
-      const wireRoom = toWireVoiceRoomId(leavingRoomKey);
-      const roomStates = voiceStatesByRoom[wireRoom] ?? [];
+      const wireRoom = leavingRoomKey ? toWireVoiceRoomId(leavingRoomKey) : null;
       const selfId = currentUserRef.current.runeId;
-      const peerStillInRoom = roomStates.some((s) => s.active && s.rune_id !== selfId);
-      setRecentCallBanner({
-        roomKey: leavingRoomKey,
-        wireRoomId: wireRoom,
-        label: activeVoiceChannelName,
-        peerStillInRoom,
-        expiresAt: Date.now() + 60_000,
-      });
-      recentCallTimerRef.current = window.setTimeout(() => {
-        recentCallTimerRef.current = null;
-        finalizePendingDmCallLog();
-        setRecentCallBanner(null);
-      }, 60_000);
-    } else {
-      finalizePendingDmCallLog();
-      setRecentCallBanner(null);
-    }
-
-    playVoiceSound('leave');
-    stopScreenShare(false);
-    stopCamera();
-    setWatchedStreamPeerIds([]);
-    voiceRtcRef.current?.leaveRoom();
-    if (daemonClient.isConnected() && leavingRoomKey) {
-      void daemonClient.sendCommand(
-        {
-          type: 'leave_voice',
-          room_id: toWireVoiceRoomId(leavingRoomKey),
-        },
-        { silent: true },
+      const isDmOrGroupCall = Boolean(
+        leavingRoomKey &&
+          (leavingRoomKey.startsWith('dm-call:') ||
+            leavingRoomKey.startsWith('group-call:') ||
+            leavingRoomKey.startsWith('voice:dm:') ||
+            leavingRoomKey.startsWith('voice:group:')),
       );
-    }
-    setJoinedVoiceChannelId(null);
-    setVoiceViewMode('chat');
-  }, [
-    activeVoiceChannelName,
-    finalizePendingDmCallLog,
-    joinedVoiceChannelId,
-    stopCamera,
-    stopScreenShare,
-    toWireVoiceRoomId,
-    voiceStatesByRoom,
-  ]);
+
+      // Collect all known peers in this call so they get an INSTANT `call_leave`/`call_end` signal
+      const activePeerIds = new Set<string>();
+      if (wireRoom) {
+        for (const s of voiceStatesByRoomRef.current[wireRoom] ?? []) {
+          if (s.active && s.rune_id && s.rune_id !== selfId) activePeerIds.add(s.rune_id);
+        }
+      }
+      for (const pid of Object.keys(remoteVoiceMediaRef.current)) {
+        if (pid && pid !== selfId) activePeerIds.add(pid);
+      }
+      if (activeDmCallMetaRef.current?.peerRuneId && isHex64(activeDmCallMetaRef.current.peerRuneId)) {
+        activePeerIds.add(activeDmCallMetaRef.current.peerRuneId);
+      }
+      const peerList = Array.from(activePeerIds).filter((id) => isHex64(id));
+      const peerStillInRoom =
+        wireRoom != null &&
+        ((voiceStatesByRoomRef.current[wireRoom] ?? []).some(
+          (s) => s.active && s.rune_id !== selfId,
+        ) ||
+          Object.keys(remoteVoiceMediaRef.current).some((id) => id !== selfId));
+
+      if (recentCallTimerRef.current !== null) {
+        window.clearTimeout(recentCallTimerRef.current);
+        recentCallTimerRef.current = null;
+      }
+
+      if (wireRoom && peerList.length > 0) {
+        if (opts?.endForAll || !peerStillInRoom) {
+          voiceRtcRef.current?.sendCallEnd(peerList, wireRoom, activeCallIdRef.current ?? undefined);
+        } else {
+          voiceRtcRef.current?.sendCallLeave(peerList, wireRoom, activeCallIdRef.current ?? undefined);
+        }
+      }
+
+      if (isDmOrGroupCall && leavingRoomKey && wireRoom && !opts?.noBanner && peerStillInRoom) {
+        recentCallPeerIdsRef.current = peerList;
+        setRecentCallBanner({
+          roomKey: leavingRoomKey,
+          wireRoomId: wireRoom,
+          label: activeVoiceChannelName,
+          peerStillInRoom: true,
+          expiresAt: Date.now() + 60_000,
+        });
+        recentCallTimerRef.current = window.setTimeout(() => {
+          recentCallTimerRef.current = null;
+          finalizePendingDmCallLog();
+          recentCallPeerIdsRef.current = [];
+          setRecentCallBanner(null);
+        }, 60_000);
+      } else {
+        finalizePendingDmCallLog();
+        recentCallPeerIdsRef.current = [];
+        setRecentCallBanner(null);
+      }
+
+      if (!opts?.silent) {
+        playVoiceSound('leave');
+      }
+      // Pass `skipVoiceStateSync = true` so `stopScreenShare` NEVER races `update_voice_state(active: true)`!
+      stopScreenShare(false, true);
+      stopCamera();
+      setWatchedStreamPeerIds([]);
+      remoteVoiceMediaRef.current = {};
+      setRemoteVoiceMedia({});
+      voiceRtcRef.current?.leaveRoom();
+      if (wireRoom) {
+        setVoiceStatesByRoom((prev) => {
+          const cur = prev[wireRoom];
+          if (!cur) return prev;
+          return { ...prev, [wireRoom]: cur.filter((s) => s.rune_id !== selfId) };
+        });
+        if (daemonClient.isConnected()) {
+          void daemonClient
+            .sendCommand({ type: 'leave_voice', room_id: wireRoom }, { silent: true })
+            .catch(() => {});
+        }
+      }
+      setJoinedVoiceChannelId(null);
+      setOutgoingCall(null);
+      setVoiceViewMode('chat');
+    },
+    [
+      activeVoiceChannelName,
+      finalizePendingDmCallLog,
+      joinedVoiceChannelId,
+      stopCamera,
+      stopScreenShare,
+      toWireVoiceRoomId,
+    ],
+  );
+
+  useEffect(() => {
+    leaveActiveVoiceRoomRef.current = leaveActiveVoiceRoom;
+  }, [leaveActiveVoiceRoom]);
 
   const handleReconnectRecentCall = useCallback(() => {
     const banner = recentCallBanner;
@@ -2989,10 +3349,19 @@ export const App: React.FC = () => {
   }, [joinVoiceRoomKey, recentCallBanner]);
 
   const handleDismissRecentCall = useCallback(() => {
+    const banner = recentCallBannerRef.current;
+    if (banner && recentCallPeerIdsRef.current.length > 0) {
+      voiceRtcRef.current?.sendCallEnd(
+        recentCallPeerIdsRef.current,
+        banner.wireRoomId,
+        activeCallIdRef.current ?? undefined,
+      );
+    }
     if (recentCallTimerRef.current !== null) {
       window.clearTimeout(recentCallTimerRef.current);
       recentCallTimerRef.current = null;
     }
+    recentCallPeerIdsRef.current = [];
     finalizePendingDmCallLog();
     setRecentCallBanner(null);
   }, [finalizePendingDmCallLog]);
@@ -3046,9 +3415,19 @@ export const App: React.FC = () => {
         if (rs && rs.type === 'room_voice_states') {
           const selfId = currentUserRef.current.runeId;
           const stillThere = rs.states.some((s) => s.active && s.rune_id !== selfId);
-          setRecentCallBanner((prev) =>
-            prev && prev.wireRoomId === wireRoom ? { ...prev, peerStillInRoom: stillThere } : prev,
-          );
+          if (!stillThere) {
+            if (recentCallTimerRef.current !== null) {
+              window.clearTimeout(recentCallTimerRef.current);
+              recentCallTimerRef.current = null;
+            }
+            recentCallPeerIdsRef.current = [];
+            finalizePendingDmCallLog();
+            setRecentCallBanner(null);
+          } else {
+            setRecentCallBanner((prev) =>
+              prev && prev.wireRoomId === wireRoom ? { ...prev, peerStillInRoom: true } : prev,
+            );
+          }
         }
       } catch {
         // Non-fatal.
@@ -3064,16 +3443,24 @@ export const App: React.FC = () => {
   const cancelOutgoingCall = useCallback(
     (reason: 'cancelled' | 'missed' = 'cancelled') => {
       const pending = outgoingCallRef.current;
+      outgoingCallRef.current = null;
+      voiceLifecycleEpochRef.current += 1;
       if (pending) {
+        dismissedCallIdsRef.current.add(pending.callId);
+        dismissedRoomUntilRef.current.set(pending.wireRoomId, Date.now() + 10_000);
         for (const tid of pending.targetIds) {
           if (isHex64(tid)) {
             voiceRtcRef.current?.sendCallCancel(
               tid,
               pending.wireRoomId,
               currentUserRef.current.displayName,
+              pending.callId,
             );
           }
         }
+        setIncomingCallInvite((curr) =>
+          curr && curr.roomId === pending.wireRoomId ? null : curr,
+        );
       }
       const dmCallMeta = activeDmCallMetaRef.current;
       if (dmCallMeta && !dmCallMeta.connectedAtMs && !dmCallMeta.logged) {
@@ -3101,9 +3488,12 @@ export const App: React.FC = () => {
       dmChat?: DirectChat;
     }) => {
       if (joinedVoiceChannelIdRef.current) {
-        leaveActiveVoiceRoom();
+        leaveActiveVoiceRoom({ silent: true, noBanner: true });
       }
       const wireRoom = toWireVoiceRoomId(params.roomKey);
+      const callId = `call-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      activeCallIdRef.current = callId;
+      dismissedRoomUntilRef.current.delete(wireRoom);
       if (!params.isGroup && params.dmChat) {
         activeDmCallMetaRef.current = {
           dmId: params.dmChat.id,
@@ -3117,6 +3507,7 @@ export const App: React.FC = () => {
         activeDmCallMetaRef.current = null;
       }
       const nextCall: OutgoingCallInfo = {
+        callId,
         roomKey: params.roomKey,
         wireRoomId: wireRoom,
         targetIds: params.targetIds,
@@ -3126,6 +3517,7 @@ export const App: React.FC = () => {
         isGroup: params.isGroup,
         startedAt: Date.now(),
       };
+      outgoingCallRef.current = nextCall;
       setOutgoingCall(nextCall);
       setVoiceViewMode('room');
       setMobilePane('chat');
@@ -3141,6 +3533,7 @@ export const App: React.FC = () => {
       for (const tid of params.targetIds) {
         if (isHex64(tid)) {
           voiceRtcRef.current?.sendCallInvite(tid, {
+            callId,
             roomId: wireRoom,
             roomLabel: params.isGroup ? params.targetName : currentUserRef.current.displayName,
             senderName: currentUserRef.current.displayName,
@@ -3182,6 +3575,7 @@ export const App: React.FC = () => {
       for (const tid of pending.targetIds) {
         if (isHex64(tid)) {
           voiceRtcRef.current?.sendCallInvite(tid, {
+            callId: pending.callId,
             roomId: pending.wireRoomId,
             roomLabel: pending.isGroup ? pending.targetName : currentUserRef.current.displayName,
             senderName: currentUserRef.current.displayName,
@@ -3639,7 +4033,9 @@ export const App: React.FC = () => {
     forumPost?: ForumPostMeta,
   ) => {
     if (!currentScopeId) return;
-    const effectivePrivacy: PrivacyLevel = privacyModesEnabled ? privacyLevel : 'common';
+    const effectivePrivacy: PrivacyLevel = effectiveChatPrivacyModesEnabled
+      ? privacyLevel
+      : 'common';
     const now = formatNowTime();
     const expiresAtMs = ttlSecs ? Date.now() + ttlSecs * 1000 : undefined;
 
@@ -4539,11 +4935,31 @@ export const App: React.FC = () => {
     setPrivacyModesEnabled((prev) => {
       const next = !prev;
       persistClientPrefs({ privacyModesEnabled: next });
+      if (daemonClient.isConnected()) {
+        const publishNodes = nodesRef.current
+          .map((n) => n.nodeEndpoint)
+          .filter((ep): ep is NodeEndpointWire => Boolean(ep && !isLoopbackEndpoint(ep)));
+        void daemonClient
+          .sendCommand(
+            {
+              type: 'update_profile',
+              display_name: currentUserRef.current.displayName,
+              bio: encodeBioWithAvatar(
+                currentUserRef.current.bio,
+                currentUserRef.current.avatarUrl,
+                next,
+              ),
+              publish_to_nodes: publishNodes,
+            },
+            { silent: true, timeoutMs: 8000 },
+          )
+          .catch(() => {});
+      }
       notify(
         next
           ? locale === 'en'
-            ? 'Privacy modes enabled'
-            : 'Режимы приватности включены'
+            ? 'Privacy modes enabled (active with peers who also enabled them)'
+            : 'Режимы приватности включены (работают с теми, у кого они тоже включены)'
           : locale === 'en'
             ? 'Simplified Discord-like mode enabled (1 Common chat per friend)'
             : 'Упрощённый режим включён (1 общий чат на друга)',
@@ -4639,10 +5055,12 @@ export const App: React.FC = () => {
     title?: string,
     selectedNodeId?: string,
   ) => {
+    const effectiveChatType: PrivacyLevel =
+      privacyModesEnabled && contact.privacyModesEnabled ? chatType : 'common';
     if (daemonClient.isConnected() && contact.runeId && isHex64(contact.runeId)) {
       const proceedCreate = () => {
         const chosenNode =
-          chatType === 'common' ? resolveNodeEndpoint(selectedNodeId) : null;
+          effectiveChatType === 'common' ? resolveNodeEndpoint(selectedNodeId) : null;
         const peerRune = contact.runeId!;
         // Instant 0ms optimistic chat creation so the DM opens immediately without waiting on network
         const tempId = `pending-dm-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
@@ -4653,13 +5071,14 @@ export const App: React.FC = () => {
           peerName: contact.petname || contact.displayName,
           peerAvatarUrl: contact.avatarUrl,
           peerStatus: contact.status,
-          chatType,
+          peerPrivacyModesEnabled: Boolean(contact.privacyModesEnabled),
+          chatType: effectiveChatType,
           title: title || undefined,
           unreadCount: 0,
-          lastMessagePreview: privacyMeta[chatType].title,
+          lastMessagePreview: privacyMeta[effectiveChatType].title,
           lastActivity: formatNowTime(),
         };
-        pendingDmMetaRef.current.set(tempId, { peerRuneId: peerRune, chatType });
+        pendingDmMetaRef.current.set(tempId, { peerRuneId: peerRune, chatType: effectiveChatType });
         setDmChats((prev) => [optimisticChat, ...prev]);
         setMode('dm');
         setActiveDmId(tempId);
@@ -4670,7 +5089,7 @@ export const App: React.FC = () => {
           .sendCommand({
             type: 'create_dm_chat',
             peer: peerRune,
-            chat_level: toWirePrivacy(chatType),
+            chat_level: toWirePrivacy(effectiveChatType),
             title: title ?? null,
             primary_node: chosenNode,
           })
@@ -4712,7 +5131,7 @@ export const App: React.FC = () => {
       };
 
       // If creating a Secret chat before configuring/unlocking the Secret PIN, open in-app modal!
-      if (chatType === 'secret' && !secretUnlocked) {
+      if (effectiveChatType === 'secret' && !secretUnlocked) {
         openPromptModal({
           title: currentUser.secretPinConfigured
             ? locale === 'en'
@@ -4751,17 +5170,18 @@ export const App: React.FC = () => {
       return;
     }
 
-    const id = `dm-${contact.id}-${chatType}-${Date.now()}`;
+    const id = `dm-${contact.id}-${effectiveChatType}-${Date.now()}`;
     const newChat: DirectChat = {
       id,
       peerId: contact.id,
       peerRuneId: contact.runeId,
       peerName: contact.petname || contact.displayName,
       peerStatus: contact.status,
-      chatType,
-      title: title || privacyMeta[chatType].title,
+      peerPrivacyModesEnabled: Boolean(contact.privacyModesEnabled),
+      chatType: effectiveChatType,
+      title: title || privacyMeta[effectiveChatType].title,
       unreadCount: 0,
-      lastMessagePreview: privacyMeta[chatType].title,
+      lastMessagePreview: privacyMeta[effectiveChatType].title,
       lastActivity: formatNowTime(),
     };
 
@@ -5430,6 +5850,12 @@ export const App: React.FC = () => {
   };
 
   const handleLockApp = () => {
+    if (outgoingCallRef.current) {
+      cancelOutgoingCall('cancelled');
+    }
+    if (joinedVoiceChannelIdRef.current) {
+      leaveActiveVoiceRoom({ silent: true, noBanner: true, endForAll: true });
+    }
     if (demoMode && !daemonClient.isConnected()) {
       setLocked(true);
       return;
@@ -5989,7 +6415,7 @@ export const App: React.FC = () => {
           setVoiceViewMode('room');
           setMobilePane('chat');
         }}
-        onLeaveVoice={leaveActiveVoiceRoom}
+        onLeaveVoice={() => leaveActiveVoiceRoom()}
         onToggleMic={handleToggleMic}
         onToggleDeafen={handleToggleDeafen}
         onSelectDm={(dmId) => {
@@ -6107,7 +6533,7 @@ export const App: React.FC = () => {
         dmChat={activeDm}
         groupChat={activeGroup}
         messages={currentMessages}
-        privacyModesEnabled={privacyModesEnabled}
+        privacyModesEnabled={effectiveChatPrivacyModesEnabled}
         freshMessageId={freshMessageId}
         secretPinConfigured={Boolean(currentUser.secretPinConfigured)}
         secretUnlocked={secretUnlocked}
@@ -6158,7 +6584,7 @@ export const App: React.FC = () => {
         onToggleCall={handleToggleChatCall}
         onToggleMic={handleToggleMic}
         onToggleDeafen={handleToggleDeafen}
-        onLeaveVoice={leaveActiveVoiceRoom}
+        onLeaveVoice={() => leaveActiveVoiceRoom()}
         onSetPeerVolume={handleSetPeerVolume}
         onInviteToCall={handleInviteContactToActiveCall}
         onInspectPeerProfile={
@@ -6365,7 +6791,11 @@ export const App: React.FC = () => {
               void daemonClient.sendCommand({
                 type: 'update_profile',
                 display_name: currentUser.displayName,
-                bio: encodeBioWithAvatar(currentUser.bio, currentUser.avatarUrl),
+                bio: encodeBioWithAvatar(
+                  currentUser.bio,
+                  currentUser.avatarUrl,
+                  privacyModesEnabled,
+                ),
                 publish_to_nodes: [],
               });
             }
@@ -6380,7 +6810,11 @@ export const App: React.FC = () => {
               void daemonClient.sendCommand({
                 type: 'update_profile',
                 display_name: currentUser.displayName,
-                bio: encodeBioWithAvatar(currentUser.bio, currentUser.avatarUrl),
+                bio: encodeBioWithAvatar(
+                  currentUser.bio,
+                  currentUser.avatarUrl,
+                  privacyModesEnabled,
+                ),
                 publish_to_nodes: publishNodes,
               });
             }
@@ -6560,10 +6994,13 @@ export const App: React.FC = () => {
                     className="btn-primary"
                     style={{ width: '100%' }}
                     onClick={() => {
-                      if (!privacyModesEnabled) {
-                        const existingContact = contacts.find(
-                          (c) => c.id === inspectedMember.id || c.runeId === inspectedMember.id,
-                        );
+                      const existingContact = contacts.find(
+                        (c) => c.id === inspectedMember.id || c.runeId === inspectedMember.id,
+                      );
+                      const peerPrivacyActive = Boolean(
+                        privacyModesEnabled && existingContact?.privacyModesEnabled,
+                      );
+                      if (!peerPrivacyActive) {
                         handleOpenFlatFriendDm(
                           existingContact ?? {
                             id: inspectedMember.id,
@@ -6668,11 +7105,14 @@ export const App: React.FC = () => {
                               c.peerRuneId === inspectedFriend.runeId,
                           ),
                       );
+                      const peerPrivacyActive = Boolean(
+                        privacyModesEnabled && inspectedFriend.privacyModesEnabled,
+                      );
                       if (existing.length === 1) {
                         setActiveDmId(existing[0].id);
                         setMode('dm');
                         setMobilePane('chat');
-                      } else if (!privacyModesEnabled) {
+                      } else if (!peerPrivacyActive) {
                         handleOpenFlatFriendDm(inspectedFriend);
                         setMobilePane('chat');
                       } else {
@@ -6732,6 +7172,32 @@ export const App: React.FC = () => {
                       <span>{locale === 'en' ? 'Add to group' : 'В группу'}</span>
                     </button>
                   </div>
+                  {(() => {
+                    const existingDm = dmChats.find(
+                      (c) =>
+                        c.peerId === inspectedFriend.id ||
+                        Boolean(
+                          inspectedFriend.runeId &&
+                            c.peerRuneId &&
+                            c.peerRuneId === inspectedFriend.runeId,
+                        ),
+                    );
+                    if (!existingDm) return null;
+                    return (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ width: '100%', height: 32, fontSize: 12, color: '#e08b84' }}
+                        onClick={() => {
+                          setInspectedFriend(null);
+                          setConfirmDeleteChat(existingDm);
+                        }}
+                      >
+                        <Trash2 size={12.5} />
+                        <span>{locale === 'en' ? 'Delete chat' : 'Удалить чат'}</span>
+                      </button>
+                    );
+                  })()}
                 </div>
               }
             />
@@ -7578,17 +8044,19 @@ export const App: React.FC = () => {
                     inv.roomId,
                     currentUser.displayName,
                     callNodeHints,
+                    inv.callId,
                   );
                 }
+                if (inv.callId) dismissedCallIdsRef.current.add(inv.callId);
                 setVoiceViewMode('room');
                 setMobilePane('chat');
                 const callerPeers = isHex64(inv.senderId) ? [inv.senderId] : [];
                 if (inv.guildId && inv.channelId) {
                   setMode('guild');
                   setActiveGuildId(inv.guildId);
-                  void joinVoiceRoomKey(inv.channelId, callerPeers);
+                  void joinVoiceRoomKey(inv.channelId, callerPeers, inv.callId);
                 } else {
-                  void joinVoiceRoomKey(inv.roomId, callerPeers);
+                  void joinVoiceRoomKey(inv.roomId, callerPeers, inv.callId);
                 }
               }}
             >
@@ -7601,12 +8069,15 @@ export const App: React.FC = () => {
               style={{ height: 32, padding: '0 11px', fontSize: 12 }}
               onClick={() => {
                 const inv = incomingCallInvite;
+                if (inv.callId) dismissedCallIdsRef.current.add(inv.callId);
+                dismissedRoomUntilRef.current.set(inv.roomId, Date.now() + 10_000);
                 setIncomingCallInvite(null);
                 if (isHex64(inv.senderId)) {
                   voiceRtcRef.current?.sendCallDecline(
                     inv.senderId,
                     inv.roomId,
                     currentUser.displayName,
+                    inv.callId,
                   );
                 }
               }}

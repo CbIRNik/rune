@@ -257,7 +257,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               onClick={onOpenGuildManage}
               title={t('guildManageTitle')}
             >
-              <UserPlus size={14.5} />
+              <Settings size={14.5} />
               {knockCount > 0 && <span className="mini-dot-badge" />}
             </button>
           </div>
@@ -627,14 +627,6 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                   <span className="nav-section-title" style={{ paddingBottom: 0 }}>
                     {t('groupsHeading')}
                   </span>
-                  <button
-                    type="button"
-                    className="nav-section-add"
-                    onClick={onOpenCreateGroup}
-                    title={t('createGroupTitle')}
-                  >
-                    <Plus size={12.5} />
-                  </button>
                 </div>
 
                 {visibleGroups.map((grp) => {
@@ -729,14 +721,6 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                 <span className="nav-section-title" style={{ paddingBottom: 0 }}>
                   {t('friendsAndChatsHeading')}
                 </span>
-                <button
-                  type="button"
-                  className="nav-section-add"
-                  onClick={() => onOpenNewChat()}
-                  title={t('createDmTitle')}
-                >
-                  <Plus size={12.5} />
-                </button>
               </div>
 
               {visibleFriendsWithChats.length === 0 && (
@@ -768,9 +752,13 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               )}
 
               {visibleFriendsWithChats.map(({ contact, display, chats }) => {
-                // Simplified Discord-like flat DM mode when privacy modes are disabled:
-                // strictly 1 flat Common chat per friend without nested expandable subchat tree!
-                if (!privacyModesEnabled) {
+                // Selective per-peer privacy:
+                // Multi-tier sub-chats only activate when BOTH we and this friend enabled privacy modes.
+                // Otherwise render a clean flat Discord-like single Common E2EE chat row.
+                const peerPrivacyActive = Boolean(
+                  privacyModesEnabled && contact.privacyModesEnabled,
+                );
+                if (!peerPrivacyActive) {
                   const commonChat =
                     chats.find((c) => c.chatType === 'common') ?? chats[0] ?? null;
                   const isActive = Boolean(

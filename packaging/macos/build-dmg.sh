@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PKG_DIR="$ROOT_DIR/packaging/macos"
 DIST_DIR="$ROOT_DIR/dist"
 APP_NAME="Rune"
-VERSION="${RUNE_VERSION:-0.1.14}"
+VERSION="${RUNE_VERSION:-0.1.15}"
 ARCH="${RUNE_ARCH:-$(uname -m)}"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 DMG_STAGING="$DIST_DIR/dmg-staging"
@@ -58,12 +58,23 @@ mkdir -p "$DMG_STAGING"
 cp -R "$APP_BUNDLE" "$DMG_STAGING/${APP_NAME}.app"
 ln -s /Applications "$DMG_STAGING/Applications"
 
-hdiutil create \
-  -volname "$APP_NAME" \
-  -srcfolder "$DMG_STAGING" \
-  -ov \
-  -format UDZO \
-  "$DMG_OUT"
+for attempt in 1 2 3; do
+  if hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$DMG_STAGING" \
+    -ov \
+    -format UDZO \
+    "$DMG_OUT"; then
+    break
+  fi
+  if [[ "$attempt" -eq 3 ]]; then
+    echo "ERROR: hdiutil create failed after 3 attempts" >&2
+    exit 1
+  fi
+  echo "hdiutil create transient failure (attempt $attempt), retrying in 4s..."
+  rm -f "$DMG_OUT"
+  sleep 4
+done
 
 rm -rf "$DMG_STAGING"
 hdiutil verify "$DMG_OUT"

@@ -734,6 +734,13 @@ pub enum DaemonEvent {
     ProfileUpdated {
         card: UserProfileCard,
     },
+    FriendAdded {
+        rune_id: RuneId,
+        display_name: String,
+    },
+    VaultMerged {
+        version: u64,
+    },
     VoiceStateUpdated {
         state: VoiceState,
         /// `true` when this update superseded another device of the same `RuneId`.

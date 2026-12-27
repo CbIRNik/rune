@@ -58,6 +58,9 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
   const selectedContact =
     availableContacts.find((c) => c.id === selectedContactId) ?? availableContacts[0];
+  const peerPrivacyActive = Boolean(
+    privacyModesEnabled && selectedContact?.privacyModesEnabled,
+  );
 
   const suggestedTitle = useMemo(() => {
     const count = selectedContact ? (existingDmCountByPeer?.[selectedContact.id] ?? 0) : 0;
@@ -67,11 +70,11 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
   const handleCreate = () => {
     if (!selectedContact) return;
-    const effectiveType: PrivacyLevel = privacyModesEnabled ? chatType : 'common';
+    const effectiveType: PrivacyLevel = peerPrivacyActive ? chatType : 'common';
     onCreateChat(
       selectedContact,
       effectiveType,
-      privacyModesEnabled ? chatTitle.trim() || suggestedTitle : undefined,
+      peerPrivacyActive ? chatTitle.trim() || suggestedTitle : undefined,
       effectiveType === 'common' ? selectedNodeId || undefined : undefined,
     );
     onClose();
@@ -198,7 +201,17 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
           )}
         </div>
 
-        {privacyModesEnabled && (
+        {privacyModesEnabled && selectedContact && !selectedContact.privacyModesEnabled && (
+          <div className="auth-hint-banner" style={{ marginTop: 12 }}>
+            <span>
+              {locale === 'en'
+                ? 'This friend has privacy modes turned off — only a Common E2EE chat is available with them.'
+                : 'У собеседника выключены режимы приватности — с ним доступен только обычный E2EE-чат.'}
+            </span>
+          </div>
+        )}
+
+        {peerPrivacyActive && (
           <>
             <div style={{ marginTop: 14 }}>
               <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
@@ -265,7 +278,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
           </>
         )}
 
-        {(chatType === 'common' || !privacyModesEnabled) && nodes.length > 0 && (
+        {(chatType === 'common' || !peerPrivacyActive) && nodes.length > 0 && (
           <div style={{ marginTop: 12 }}>
             <div className="nav-section-title" style={{ paddingLeft: 2, marginBottom: 6 }}>
               {locale === 'en' ? 'Delivery & History Node' : 'Нода доставки и истории ЛС'}
