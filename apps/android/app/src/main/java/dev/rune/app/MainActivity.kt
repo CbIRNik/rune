@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private val notifIdGen = AtomicInteger(2000)
     private val bootExecutor = Executors.newSingleThreadExecutor()
     private val bioExecutor = Executors.newSingleThreadExecutor()
+    private val pluginExecutor = Executors.newCachedThreadPool()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -167,6 +168,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pluginExecutor.shutdownNow()
         bioExecutor.shutdownNow()
         bootExecutor.shutdownNow()
         webView?.let { wv ->
@@ -431,6 +433,107 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun isAndroid(): Boolean = true
+
+        @JavascriptInterface
+        fun listPlugins(): String {
+            return YoutubeNewPipePlugin.listPluginsJson(this@MainActivity).toString()
+        }
+
+        @JavascriptInterface
+        fun installPlugin(callbackId: String, pluginId: String) {
+            pluginExecutor.execute {
+                if (pluginId != YoutubeNewPipePlugin.PLUGIN_ID) {
+                    resolvePluginCallback(
+                        callbackId,
+                        JSONObject().put("ok", false).put("error", "Unknown Android plugin: $pluginId"),
+                    )
+                    return@execute
+                }
+                try {
+                    val status = YoutubeNewPipePlugin.installOrUpdate(this@MainActivity)
+                    resolvePluginCallback(callbackId, JSONObject().put("ok", true).put("plugin", status))
+                } catch (e: Throwable) {
+                    resolvePluginCallback(
+                        callbackId,
+                        JSONObject().put("ok", false).put("error", e.message ?: "Failed to enable NewPipeExtractor"),
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun updatePlugin(callbackId: String, pluginId: String) {
+            installPlugin(callbackId, pluginId)
+        }
+
+        @JavascriptInterface
+        fun removePlugin(callbackId: String, pluginId: String) {
+            pluginExecutor.execute {
+                if (pluginId != YoutubeNewPipePlugin.PLUGIN_ID) {
+                    resolvePluginCallback(
+                        callbackId,
+                        JSONObject().put("ok", false).put("error", "Unknown Android plugin: $pluginId"),
+                    )
+                    return@execute
+                }
+                try {
+                    val status = YoutubeNewPipePlugin.remove(this@MainActivity)
+                    resolvePluginCallback(callbackId, JSONObject().put("ok", true).put("plugin", status))
+                } catch (e: Throwable) {
+                    resolvePluginCallback(
+                        callbackId,
+                        JSONObject().put("ok", false).put("error", e.message ?: "Failed to disable plugin"),
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun resolveAudioUrl(callbackId: String, url: String) {
+            pluginExecutor.execute {
+                val boot = daemonBootstrap
+                if (boot == null) {
+                    resolvePluginCallback(callbackId, JSONObject().put("ok", false).put("error", "Daemon not ready"))
+                    return@execute
+                }
+                try {
+                    val extracted = YoutubeNewPipePlugin.resolveYoutubeAudio(this@MainActivity, url)
+                    val hdrsJson = JSONObject()
+                    for ((k, v) in extracted.headers) {
+                        hdrsJson.put(k, v)
+                    }
+                    val regBody = JSONObject()
+                        .put("source_url", extracted.sourceUrl)
+                        .put("stream_url", extracted.streamUrl)
+                        .put("title", extracted.title)
+                        .put("author", extracted.author)
+                        .put("duration_sec", extracted.durationSec)
+                        .put("thumbnail_url", extracted.thumbnailUrl ?: JSONObject.NULL)
+                        .put("mime_type", extracted.mimeType)
+                        .put("source", "youtube")
+                        .put("plugin_id", YoutubeNewPipePlugin.PLUGIN_ID)
+                        .put("headers", hdrsJson)
+                        .toString()
+
+                    val registered = postLocalDaemon(boot, "/v1/audio-share/register", regBody)
+                    if (registered == null || !registered.has("proxy_path")) {
+                        val err = registered?.optString("error")?.takeIf { it.isNotBlank() }
+                            ?: "Не удалось зарегистрировать аудиопоток в локальном прокси"
+                        resolvePluginCallback(callbackId, JSONObject().put("ok", false).put("error", err))
+                        return@execute
+                    }
+                    resolvePluginCallback(callbackId, JSONObject().put("ok", true).put("track", registered))
+                } catch (e: Throwable) {
+                    resolvePluginCallback(
+                        callbackId,
+                        JSONObject().put("ok", false).put("error", e.message ?: "YouTube extraction error"),
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun biometricStatus(profileId: String): String {
             val supported = BiometricVault.isSupported(this@MainActivity)
             val enrolled = supported && BiometricVault.hasStoredSecret(this@MainActivity, profileId)
@@ -638,6 +741,17 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             webView?.evaluateJavascript(
                 "window.__runeAndroidBioCallback && window.__runeAndroidBioCallback($quotedId, $quotedJson);",
+                null,
+            )
+        }
+    }
+
+    private fun resolvePluginCallback(callbackId: String, payload: JSONObject) {
+        val quotedId = JSONObject.quote(callbackId)
+        val quotedJson = JSONObject.quote(payload.toString())
+        runOnUiThread {
+            webView?.evaluateJavascript(
+                "window.__runeAndroidPluginCallback && window.__runeAndroidPluginCallback($quotedId, $quotedJson);",
                 null,
             )
         }

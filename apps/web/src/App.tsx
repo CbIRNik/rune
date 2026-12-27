@@ -25,6 +25,7 @@ import {
   isUuid,
   loadSessionDaemonConfig,
   NodeEndpointWire,
+  PluginStatusWire,
   toWirePrivacy,
   VoiceStateWire,
 } from './api/daemonClient';
@@ -108,9 +109,13 @@ import {
 import {
   CallSignalingNodeHint,
   IncomingCallInvite,
+  MusicControlCommand,
+  MusicRoomState,
+  MusicTrackMeta,
   RemotePeerMedia,
   VoiceRtcManager,
 } from './media/voiceRtc';
+import { RuneMusicPlayer } from './media/musicPlayer';
 import { AddServerModal } from './components/AddServerModal';
 import { ChannelSidebar } from './components/ChannelSidebar';
 import {
@@ -463,6 +468,35 @@ export const App: React.FC = () => {
   const autoCheckedUpdatesRef = useRef(false);
   const markedReadMsgIdsRef = useRef<Set<string>>(new Set());
   const [showGuildManage, setShowGuildManage] = useState(false);
+
+  // Rune Plugin System v1 & Host/Listener Audio Stream Sharing
+  const [plugins, setPlugins] = useState<PluginStatusWire[]>([]);
+  const [pluginBusyId, setPluginBusyId] = useState<string | null>(null);
+  const [musicState, setMusicState] = useState<MusicRoomState | null>(null);
+  const musicStateRef = useRef<MusicRoomState | null>(null);
+  useEffect(() => {
+    musicStateRef.current = musicState;
+  }, [musicState]);
+  const [musicVolume, setMusicVolume] = useState<number>(80);
+  const [musicMuted, setMusicMuted] = useState<boolean>(false);
+  const [musicAllowEveryonePref, setMusicAllowEveryonePref] = useState<boolean>(false);
+  const musicAllowEveryonePrefRef = useRef<boolean>(false);
+  useEffect(() => {
+    musicAllowEveryonePrefRef.current = musicAllowEveryonePref;
+  }, [musicAllowEveryonePref]);
+  const [musicResolving, setMusicResolving] = useState<boolean>(false);
+  const [musicError, setMusicError] = useState<string | null>(null);
+  const musicPlayerRef = useRef<RuneMusicPlayer | null>(null);
+  const hostTrackUrlsRef = useRef<Map<string, { playUrl: string; isObjectUrl: boolean }>>(new Map());
+  const musicSeqRef = useRef<number>(0);
+  const lastHostPosSyncRef = useRef<number>(0);
+  const stopMusicSessionRef = useRef<() => void>(() => {});
+  const onMusicStateHandlerRef = useRef<
+    (senderId: string, state: MusicRoomState | null) => void
+  >(() => {});
+  const onMusicCommandHandlerRef = useRef<
+    (senderId: string, cmd: MusicControlCommand) => void
+  >(() => {});
   const [createChannelKind, setCreateChannelKind] = useState<ChannelKind | null>(null);
   const [inspectedMember, setInspectedMember] = useState<GuildMember | null>(null);
 
@@ -1643,6 +1677,9 @@ export const App: React.FC = () => {
         });
         const curJoined = joinedVoiceChannelIdRef.current;
         const curWireRoom = curJoined ? toWireVoiceRoomId(curJoined) : null;
+        if (musicStateRef.current && musicStateRef.current.hostPeerId === sig.senderId) {
+          setMusicState(null);
+        }
         const isCurrentDmCall = Boolean(
           curJoined &&
             curWireRoom === sig.roomId &&
@@ -1716,6 +1753,12 @@ export const App: React.FC = () => {
           leaveActiveVoiceRoomRef.current({ silent: true, noBanner: true });
           notify(locale === 'en' ? 'Call ended' : 'Звонок завершён');
         }
+      },
+      onMusicState: (senderId, nextState) => {
+        onMusicStateHandlerRef.current(senderId, nextState);
+      },
+      onMusicCommand: (senderId, cmd) => {
+        onMusicCommandHandlerRef.current(senderId, cmd);
       },
     });
     voiceRtcRef.current = rtc;
@@ -3301,6 +3344,7 @@ export const App: React.FC = () => {
       // Pass `skipVoiceStateSync = true` so `stopScreenShare` NEVER races `update_voice_state(active: true)`!
       stopScreenShare(false, true);
       stopCamera();
+      stopMusicSessionRef.current();
       setWatchedStreamPeerIds([]);
       remoteVoiceMediaRef.current = {};
       setRemoteVoiceMedia({});
@@ -3334,6 +3378,526 @@ export const App: React.FC = () => {
   useEffect(() => {
     leaveActiveVoiceRoomRef.current = leaveActiveVoiceRoom;
   }, [leaveActiveVoiceRoom]);
+
+  // ---------------------------------------------------------------------------
+  // Rune Plugin System v1 & Host/Listener Audio Stream Sharing (`musicAudio`)
+  // ---------------------------------------------------------------------------
+  const refreshPlugins = useCallback(async () => {
+    try {
+      const list = await daemonClient.listPlugins();
+      setPlugins(list);
+    } catch {
+      // Ignore transient daemon disconnect.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshPlugins();
+  }, [daemonStatus, refreshPlugins]);
+
+  useEffect(() => {
+    if (profileOverlaySection === 'plugins') {
+      void refreshPlugins();
+    }
+  }, [profileOverlaySection, refreshPlugins]);
+
+  const youtubePlugin = useMemo(
+    () =>
+      plugins.find((p) => p.capabilities.includes('audio_resolver:youtube')) ??
+      plugins[0] ??
+      null,
+    [plugins],
+  );
+
+  const handleInstallPlugin = useCallback(
+    async (pluginId: string) => {
+      setPluginBusyId(pluginId);
+      setMusicError(null);
+      try {
+        const updated = await daemonClient.installPlugin(pluginId);
+        setPlugins((prev) => {
+          const exists = prev.some((p) => p.id === updated.id);
+          return exists ? prev.map((p) => (p.id === updated.id ? updated : p)) : [...prev, updated];
+        });
+        notify(
+          locale === 'en'
+            ? `Plugin ${updated.engine} installed`
+            : `Плагин ${updated.engine} установлен`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Ошибка установки плагина';
+        setMusicError(msg);
+        notify(msg);
+      } finally {
+        setPluginBusyId(null);
+      }
+    },
+    [locale, notify],
+  );
+
+  const handleUpdatePlugin = useCallback(
+    async (pluginId: string) => {
+      setPluginBusyId(pluginId);
+      try {
+        const updated = await daemonClient.updatePlugin(pluginId);
+        setPlugins((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        notify(
+          locale === 'en'
+            ? `Plugin ${updated.engine} updated`
+            : `Плагин ${updated.engine} обновлён`,
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Ошибка обновления плагина');
+      } finally {
+        setPluginBusyId(null);
+      }
+    },
+    [locale, notify],
+  );
+
+  const handleRemovePlugin = useCallback(
+    async (pluginId: string) => {
+      setPluginBusyId(pluginId);
+      try {
+        const updated = await daemonClient.removePlugin(pluginId);
+        setPlugins((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        notify(
+          locale === 'en'
+            ? `Plugin ${updated.engine} removed`
+            : `Плагин ${updated.engine} удалён`,
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Ошибка удаления плагина');
+      } finally {
+        setPluginBusyId(null);
+      }
+    },
+    [locale, notify],
+  );
+
+  // Sync personal music monitoring volume/mute/output device to BOTH local host player & remote RTC sink
+  useEffect(() => {
+    musicPlayerRef.current?.setLocalMonitoring(musicVolume, musicMuted, deafened);
+    voiceRtcRef.current?.setMusicPlaybackVolume(musicVolume, musicMuted);
+  }, [deafened, musicMuted, musicVolume]);
+
+  useEffect(() => {
+    musicPlayerRef.current?.setOutputDevice(mediaSettings.audioOutputId);
+  }, [mediaSettings.audioOutputId]);
+
+  const publishHostMusicState = useCallback((next: MusicRoomState | null) => {
+    musicStateRef.current = next;
+    setMusicState(next);
+    voiceRtcRef.current?.broadcastMusicState(next);
+  }, []);
+
+  const stopMusicSession = useCallback(() => {
+    const cur = musicStateRef.current;
+    const selfId = currentUserRef.current.runeId;
+    const wasHost = Boolean(cur && cur.hostPeerId === selfId);
+    musicPlayerRef.current?.stop();
+    for (const item of hostTrackUrlsRef.current.values()) {
+      if (item.isObjectUrl) {
+        try {
+          URL.revokeObjectURL(item.playUrl);
+        } catch {
+          // Ignore.
+        }
+      }
+    }
+    hostTrackUrlsRef.current.clear();
+    voiceRtcRef.current?.setMusicStream(null);
+    if (wasHost) {
+      voiceRtcRef.current?.broadcastMusicState(null);
+    }
+    musicStateRef.current = null;
+    setMusicState(null);
+    setMusicError(null);
+  }, []);
+
+  useEffect(() => {
+    stopMusicSessionRef.current = stopMusicSession;
+  }, [stopMusicSession]);
+
+  const startHostTrackRef = useRef<
+    (track: MusicTrackMeta, nextQueue: MusicTrackMeta[], allowEveryone: boolean) => Promise<void>
+  >(async () => {});
+
+  const ensureHostMusicPlayer = useCallback((): RuneMusicPlayer => {
+    if (musicPlayerRef.current) return musicPlayerRef.current;
+    const player = new RuneMusicPlayer({
+      onTimeUpdate: (positionMs, durationSec) => {
+        const cur = musicStateRef.current;
+        if (!cur || cur.hostPeerId !== currentUserRef.current.runeId || !cur.current) return;
+        const roundedDur = Math.round(durationSec);
+        const durChanged = roundedDur > 0 && cur.current.durationSec !== roundedDur;
+        const now = Date.now();
+        if (durChanged) {
+          const updated: MusicRoomState = {
+            ...cur,
+            seq: ++musicSeqRef.current,
+            positionMs,
+            updatedAtMs: now,
+            current: { ...cur.current, durationSec: roundedDur },
+          };
+          lastHostPosSyncRef.current = now;
+          publishHostMusicState(updated);
+        } else if (now - lastHostPosSyncRef.current >= 1000) {
+          lastHostPosSyncRef.current = now;
+          const updated: MusicRoomState = {
+            ...cur,
+            positionMs,
+            updatedAtMs: now,
+          };
+          musicStateRef.current = updated;
+          setMusicState(updated);
+        }
+      },
+      onPlayStateChange: (playing) => {
+        const cur = musicStateRef.current;
+        if (!cur || cur.hostPeerId !== currentUserRef.current.runeId || !cur.current) return;
+        if (cur.playing === playing) return;
+        const updated: MusicRoomState = {
+          ...cur,
+          seq: ++musicSeqRef.current,
+          playing,
+          positionMs: player.getPositionMs(),
+          updatedAtMs: Date.now(),
+        };
+        publishHostMusicState(updated);
+      },
+      onEnded: () => {
+        const cur = musicStateRef.current;
+        if (!cur || cur.hostPeerId !== currentUserRef.current.runeId) return;
+        if (cur.queue.length > 0) {
+          const [nextTrack, ...rest] = cur.queue;
+          void startHostTrackRef.current(nextTrack, rest, cur.allowEveryoneControl);
+        } else {
+          stopMusicSessionRef.current();
+        }
+      },
+      onError: (msg) => {
+        setMusicError(msg);
+        notify(msg);
+      },
+    });
+    player.setLocalMonitoring(musicVolume, musicMuted, deafened);
+    player.setOutputDevice(mediaSettingsRef.current.audioOutputId);
+    musicPlayerRef.current = player;
+    return player;
+  }, [deafened, musicMuted, musicVolume, notify, publishHostMusicState]);
+
+  useEffect(() => {
+    return () => {
+      musicPlayerRef.current?.dispose();
+      musicPlayerRef.current = null;
+    };
+  }, []);
+
+  const startHostTrack = useCallback(
+    async (track: MusicTrackMeta, nextQueue: MusicTrackMeta[], allowEveryone: boolean) => {
+      const entry = hostTrackUrlsRef.current.get(track.id);
+      if (!entry) {
+        setMusicError(
+          locale === 'en' ? 'Audio source expired — add the track again' : 'Источник трека истёк — добавьте трек заново',
+        );
+        return;
+      }
+      setMusicError(null);
+      const player = ensureHostMusicPlayer();
+      try {
+        const outboundStream = await player.loadAndPlay(entry.playUrl, {
+          isObjectUrl: entry.isObjectUrl,
+        });
+        voiceRtcRef.current?.setMusicStream(outboundStream);
+        const nextState: MusicRoomState = {
+          seq: ++musicSeqRef.current,
+          hostPeerId: currentUserRef.current.runeId,
+          hostDisplayName: currentUserRef.current.displayName,
+          allowEveryoneControl: allowEveryone,
+          playing: true,
+          positionMs: 0,
+          updatedAtMs: Date.now(),
+          current: track,
+          queue: nextQueue,
+        };
+        publishHostMusicState(nextState);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Не удалось запустить воспроизведение аудиотрека';
+        setMusicError(msg);
+        notify(msg);
+      }
+    },
+    [ensureHostMusicPlayer, locale, notify, publishHostMusicState],
+  );
+
+  useEffect(() => {
+    startHostTrackRef.current = startHostTrack;
+  }, [startHostTrack]);
+
+  const enqueueResolvedOnHost = useCallback(
+    async (
+      track: MusicTrackMeta,
+      playUrl: string,
+      isObjectUrl: boolean,
+    ) => {
+      hostTrackUrlsRef.current.set(track.id, { playUrl, isObjectUrl });
+      const cur = musicStateRef.current;
+      const selfId = currentUserRef.current.runeId;
+      if (!cur || !cur.current || cur.hostPeerId !== selfId) {
+        await startHostTrack(
+          track,
+          [],
+          cur?.hostPeerId === selfId ? cur.allowEveryoneControl : musicAllowEveryonePrefRef.current,
+        );
+      } else {
+        const updated: MusicRoomState = {
+          ...cur,
+          seq: ++musicSeqRef.current,
+          updatedAtMs: Date.now(),
+          queue: [...cur.queue, track],
+        };
+        publishHostMusicState(updated);
+      }
+    },
+    [publishHostMusicState, startHostTrack],
+  );
+
+  const handleAddLocalAudioFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const cur = musicStateRef.current;
+      const selfId = currentUserRef.current.runeId;
+      if (cur && cur.hostPeerId !== selfId) {
+        notify(
+          locale === 'en'
+            ? 'Another participant is currently hosting music'
+            : 'Сейчас музыку транслирует другой участник',
+        );
+        return;
+      }
+      setMusicError(null);
+      for (const file of files) {
+        const blobUrl = URL.createObjectURL(file);
+        const cleanTitle = file.name.replace(/\.[^.]+$/, '') || file.name;
+        const track: MusicTrackMeta = {
+          id: `loc-${Date.now()}-${Math.random().toString(16).slice(2, 7)}`,
+          title: cleanTitle,
+          author: currentUserRef.current.displayName,
+          durationSec: 0,
+          source: 'local',
+          addedByName: currentUserRef.current.displayName,
+        };
+        await enqueueResolvedOnHost(track, blobUrl, true);
+      }
+    },
+    [enqueueResolvedOnHost, locale, notify],
+  );
+
+  const resolveAndEnqueueYoutubeOnHost = useCallback(
+    async (rawUrl: string, requesterName?: string) => {
+      setMusicResolving(true);
+      setMusicError(null);
+      try {
+        const resolved = await daemonClient.resolveAudioUrl(rawUrl);
+        const playUrl = daemonClient.resolveAudioProxyFullUrl(resolved.proxy_path);
+        const track: MusicTrackMeta = {
+          id: resolved.track_id,
+          title: resolved.title,
+          author: resolved.author,
+          durationSec: resolved.duration_sec,
+          source: 'youtube',
+          thumbnailUrl: resolved.thumbnail_url,
+          sourceUrl: resolved.source_url,
+          addedByName: requesterName ?? currentUserRef.current.displayName,
+        };
+        await enqueueResolvedOnHost(track, playUrl, false);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Не удалось загрузить трек с YouTube';
+        setMusicError(msg.replace(/^PLUGIN_NOT_INSTALLED:\s*/i, ''));
+      } finally {
+        setMusicResolving(false);
+      }
+    },
+    [enqueueResolvedOnHost],
+  );
+
+  const isMusicHost = useMemo(() => {
+    if (!musicState) return true;
+    return musicState.hostPeerId === currentUser.runeId;
+  }, [currentUser.runeId, musicState]);
+
+  const handleAddMusicUrl = useCallback(
+    (rawUrl: string) => {
+      const cur = musicStateRef.current;
+      const selfId = currentUserRef.current.runeId;
+      if (cur && cur.hostPeerId !== selfId) {
+        if (!cur.allowEveryoneControl) {
+          notify(
+            locale === 'en'
+              ? 'Only the host can add tracks right now'
+              : 'Сейчас добавлять треки может только хост',
+          );
+          return;
+        }
+        voiceRtcRef.current?.sendMusicCommand(cur.hostPeerId, {
+          action: 'enqueue_url',
+          url: rawUrl,
+          requesterName: currentUserRef.current.displayName,
+        });
+        notify(locale === 'en' ? 'Track sent to host queue' : 'Ссылка отправлена в очередь хоста');
+        return;
+      }
+      void resolveAndEnqueueYoutubeOnHost(rawUrl);
+    },
+    [locale, notify, resolveAndEnqueueYoutubeOnHost],
+  );
+
+  const executeHostMusicCommand = useCallback(
+    (cmd: MusicControlCommand) => {
+      const cur = musicStateRef.current;
+      const selfId = currentUserRef.current.runeId;
+      if (!cur || cur.hostPeerId !== selfId) return;
+      const player = musicPlayerRef.current;
+
+      if (cmd.action === 'toggle_play') {
+        if (!player || !cur.current) return;
+        if (cur.playing) {
+          player.pause();
+          publishHostMusicState({
+            ...cur,
+            seq: ++musicSeqRef.current,
+            playing: false,
+            positionMs: player.getPositionMs(),
+            updatedAtMs: Date.now(),
+          });
+        } else {
+          void player.play().then(() => {
+            const latest = musicStateRef.current;
+            if (!latest || latest.hostPeerId !== selfId) return;
+            publishHostMusicState({
+              ...latest,
+              seq: ++musicSeqRef.current,
+              playing: true,
+              positionMs: player.getPositionMs(),
+              updatedAtMs: Date.now(),
+            });
+          });
+        }
+        return;
+      }
+      if (cmd.action === 'seek') {
+        if (!player || !cur.current) return;
+        player.seek(cmd.positionMs / 1000);
+        publishHostMusicState({
+          ...cur,
+          seq: ++musicSeqRef.current,
+          positionMs: Math.max(0, cmd.positionMs),
+          updatedAtMs: Date.now(),
+        });
+        return;
+      }
+      if (cmd.action === 'next') {
+        if (cur.queue.length > 0) {
+          const [nextTrack, ...rest] = cur.queue;
+          void startHostTrack(nextTrack, rest, cur.allowEveryoneControl);
+        } else {
+          stopMusicSession();
+        }
+        return;
+      }
+      if (cmd.action === 'stop') {
+        stopMusicSession();
+        return;
+      }
+      if (cmd.action === 'remove_queue') {
+        const removed = hostTrackUrlsRef.current.get(cmd.trackId);
+        if (removed?.isObjectUrl) {
+          try {
+            URL.revokeObjectURL(removed.playUrl);
+          } catch {
+            // Ignore.
+          }
+        }
+        hostTrackUrlsRef.current.delete(cmd.trackId);
+        publishHostMusicState({
+          ...cur,
+          seq: ++musicSeqRef.current,
+          updatedAtMs: Date.now(),
+          queue: cur.queue.filter((t) => t.id !== cmd.trackId),
+        });
+        return;
+      }
+      if (cmd.action === 'enqueue_url') {
+        void resolveAndEnqueueYoutubeOnHost(cmd.url, cmd.requesterName);
+      }
+    },
+    [publishHostMusicState, resolveAndEnqueueYoutubeOnHost, startHostTrack, stopMusicSession],
+  );
+
+  const sendOrExecMusicCmd = useCallback(
+    (cmd: MusicControlCommand) => {
+      const cur = musicStateRef.current;
+      const selfId = currentUserRef.current.runeId;
+      if (!cur) return;
+      if (cur.hostPeerId === selfId) {
+        executeHostMusicCommand(cmd);
+      } else if (cur.allowEveryoneControl && cmd.action !== 'stop') {
+        voiceRtcRef.current?.sendMusicCommand(cur.hostPeerId, cmd);
+      }
+    },
+    [executeHostMusicCommand],
+  );
+
+  const handleToggleAllowEveryoneMusic = useCallback(() => {
+    const cur = musicStateRef.current;
+    const selfId = currentUserRef.current.runeId;
+    if (!cur) {
+      setMusicAllowEveryonePref((v) => !v);
+      return;
+    }
+    if (cur.hostPeerId !== selfId) return;
+    const nextAllow = !cur.allowEveryoneControl;
+    setMusicAllowEveryonePref(nextAllow);
+    publishHostMusicState({
+      ...cur,
+      seq: ++musicSeqRef.current,
+      allowEveryoneControl: nextAllow,
+      updatedAtMs: Date.now(),
+    });
+  }, [publishHostMusicState]);
+
+  useEffect(() => {
+    onMusicStateHandlerRef.current = (senderId, incoming) => {
+      const cur = musicStateRef.current;
+      const selfId = currentUserRef.current.runeId;
+      if (!incoming) {
+        if (cur && cur.hostPeerId === senderId) {
+          setMusicState(null);
+        }
+        return;
+      }
+      if (incoming.hostPeerId !== senderId) return;
+      if (cur && cur.hostPeerId === senderId && incoming.seq < cur.seq) return;
+      if (cur && cur.hostPeerId === selfId && cur.current) {
+        // Ignore remote music_state takeover while we are actively hosting locally.
+        return;
+      }
+      setMusicState({
+        ...incoming,
+        updatedAtMs: Date.now(),
+      });
+    };
+    onMusicCommandHandlerRef.current = (senderId, cmd) => {
+      const cur = musicStateRef.current;
+      const selfId = currentUserRef.current.runeId;
+      if (!cur || cur.hostPeerId !== selfId) return;
+      if (senderId !== selfId && !cur.allowEveryoneControl) return;
+      if (cmd.action === 'stop' && senderId !== selfId) return;
+      executeHostMusicCommand(cmd);
+    };
+  }, [executeHostMusicCommand]);
 
   const handleReconnectRecentCall = useCallback(() => {
     const banner = recentCallBanner;
@@ -6564,6 +7128,33 @@ export const App: React.FC = () => {
         streamConfig={streamConfig}
         mediaSettings={mediaSettings}
         watchedStreamPeerIds={watchedStreamPeerIds}
+        musicState={musicState}
+        isMusicHost={isMusicHost}
+        musicAllowEveryone={musicState ? musicState.allowEveryoneControl : musicAllowEveryonePref}
+        musicVolume={musicVolume}
+        musicMuted={musicMuted}
+        musicResolving={musicResolving}
+        musicError={musicError}
+        youtubePlugin={youtubePlugin}
+        pluginBusy={pluginBusyId !== null}
+        onInstallYoutubePlugin={() => {
+          if (youtubePlugin) void handleInstallPlugin(youtubePlugin.id);
+        }}
+        onAddMusicUrl={handleAddMusicUrl}
+        onAddLocalAudioFiles={(files) => void handleAddLocalAudioFiles(files)}
+        onMusicTogglePlay={() => sendOrExecMusicCmd({ action: 'toggle_play' })}
+        onMusicSeek={(posMs) => sendOrExecMusicCmd({ action: 'seek', positionMs: posMs })}
+        onMusicNext={() => sendOrExecMusicCmd({ action: 'next' })}
+        onMusicStop={stopMusicSession}
+        onMusicRemoveQueueItem={(trackId) =>
+          sendOrExecMusicCmd({ action: 'remove_queue', trackId })
+        }
+        onMusicToggleAllowEveryone={handleToggleAllowEveryoneMusic}
+        onSetMusicVolume={(vol) => {
+          setMusicVolume(vol);
+          if (vol > 0 && musicMuted) setMusicMuted(false);
+        }}
+        onToggleMusicMute={() => setMusicMuted((m) => !m)}
         recentCallBanner={recentCallBanner}
         activeVoiceChannelName={activeVoiceChannelName}
         onSetVoiceViewMode={setVoiceViewMode}
@@ -6780,6 +7371,12 @@ export const App: React.FC = () => {
           onUpdateNotificationSettings={handleUpdateNotificationSettings}
           mediaSettings={mediaSettings}
           onUpdateMediaSettings={handleUpdateMediaSettings}
+          plugins={plugins}
+          pluginBusyId={pluginBusyId}
+          onRefreshPlugins={refreshPlugins}
+          onInstallPlugin={handleInstallPlugin}
+          onUpdatePlugin={handleUpdatePlugin}
+          onRemovePlugin={handleRemovePlugin}
           biometricStatus={biometricStatus}
           onEnrollBiometric={handleEnrollBiometric}
           onDisableBiometric={handleDisableBiometric}

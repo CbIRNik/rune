@@ -43,8 +43,9 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import { PluginStatusWire } from '../api/daemonClient';
 import { useI18n } from '../i18n';
-import { RemotePeerMedia } from '../media/voiceRtc';
+import { MusicRoomState, RemotePeerMedia } from '../media/voiceRtc';
 import {
   ActiveScreenStream,
   canDowngradeChatLevel,
@@ -143,6 +144,26 @@ interface ChatHallProps {
   streamConfig: ScreenStreamConfig;
   mediaSettings: MediaDeviceSettings;
   watchedStreamPeerIds: string[];
+  musicState: MusicRoomState | null;
+  isMusicHost: boolean;
+  musicAllowEveryone: boolean;
+  musicVolume: number;
+  musicMuted: boolean;
+  musicResolving: boolean;
+  musicError: string | null;
+  youtubePlugin: PluginStatusWire | null;
+  pluginBusy: boolean;
+  onInstallYoutubePlugin: () => void;
+  onAddMusicUrl: (url: string) => void;
+  onAddLocalAudioFiles: (files: File[]) => void;
+  onMusicTogglePlay: () => void;
+  onMusicSeek: (positionMs: number) => void;
+  onMusicNext: () => void;
+  onMusicStop: () => void;
+  onMusicRemoveQueueItem: (trackId: string) => void;
+  onMusicToggleAllowEveryone: () => void;
+  onSetMusicVolume: (volume: number) => void;
+  onToggleMusicMute: () => void;
   recentCallBanner: RecentCallBannerInfo | null;
   activeVoiceChannelName: string;
   onSetVoiceViewMode: (next: 'room' | 'chat') => void;
@@ -874,6 +895,26 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   streamConfig,
   mediaSettings,
   watchedStreamPeerIds,
+  musicState,
+  isMusicHost,
+  musicAllowEveryone,
+  musicVolume,
+  musicMuted,
+  musicResolving,
+  musicError,
+  youtubePlugin,
+  pluginBusy,
+  onInstallYoutubePlugin,
+  onAddMusicUrl,
+  onAddLocalAudioFiles,
+  onMusicTogglePlay,
+  onMusicSeek,
+  onMusicNext,
+  onMusicStop,
+  onMusicRemoveQueueItem,
+  onMusicToggleAllowEveryone,
+  onSetMusicVolume,
+  onToggleMusicMute,
   recentCallBanner,
   activeVoiceChannelName,
   onSetVoiceViewMode,
@@ -1544,6 +1585,26 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           cameraEnabled={cameraEnabled}
           peerVolumes={peerVolumes}
           watchedStreamPeerIds={watchedStreamPeerIds}
+          musicState={musicState}
+          isMusicHost={isMusicHost}
+          musicAllowEveryone={musicAllowEveryone}
+          musicVolume={musicVolume}
+          musicMuted={musicMuted}
+          musicResolving={musicResolving}
+          musicError={musicError}
+          youtubePlugin={youtubePlugin}
+          pluginBusy={pluginBusy}
+          onInstallYoutubePlugin={onInstallYoutubePlugin}
+          onAddMusicUrl={onAddMusicUrl}
+          onAddLocalAudioFiles={onAddLocalAudioFiles}
+          onMusicTogglePlay={onMusicTogglePlay}
+          onMusicSeek={onMusicSeek}
+          onMusicNext={onMusicNext}
+          onMusicStop={onMusicStop}
+          onMusicRemoveQueueItem={onMusicRemoveQueueItem}
+          onMusicToggleAllowEveryone={onMusicToggleAllowEveryone}
+          onSetMusicVolume={onSetMusicVolume}
+          onToggleMusicMute={onToggleMusicMute}
           invitableContacts={voiceInvitableContacts}
           onShowChat={() => onSetVoiceViewMode('chat')}
           onToggleMic={onToggleMic}

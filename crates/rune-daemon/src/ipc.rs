@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hint::black_box,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -9,9 +9,9 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{
-        DefaultBodyLimit, State,
+        DefaultBodyLimit, Path as AxumPath, Query, State,
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
@@ -28,7 +28,7 @@ use rune_proto::{
     HydratedMessage, IPC_PROTOCOL_VERSION, PrivacyLevel, PublicKeyBytes, RuneLink,
     WorkspaceSnapshot,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore, broadcast::error::RecvError};
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 use crate::{
     engine::DaemonEngine,
     error::DaemonError,
+    plugins::{PluginManager, RegisterProxiedAudioInput, validate_safe_upstream_audio_url},
     profile::ProfileUnlockResult,
 };
 
@@ -95,6 +96,11 @@ pub struct IpcState {
     /// Lock-free cached `UpdateExecutionContext` so `CheckForUpdates` / `DownloadUpdate` NEVER
     /// stall even if a slow background node sync briefly holds `Mutex<DaemonEngine>`.
     update_ctx_cache: Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>,
+    /// Lock-free platform plugin manager & loopback audio proxy store.
+    plugins: Option<PluginManager>,
+    /// Dedicated HTTP client for streaming upstream audio over `/v1/audio-share/proxy/{track_id}`
+    /// with redirect-SSRF protection.
+    audio_proxy_http: reqwest::Client,
 }
 
 impl IpcState {
@@ -104,10 +110,24 @@ impl IpcState {
             .into_iter()
             .filter_map(|o| normalize_origin(&o))
             .collect();
-        let initial_ctx = engine
+        let (initial_ctx, initial_plugins) = engine
             .try_lock()
             .ok()
-            .map(|eng| eng.snapshot_update_context());
+            .map(|eng| (Some(eng.snapshot_update_context()), Some(eng.plugins())))
+            .unwrap_or((None, None));
+        let audio_proxy_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("too many redirects");
+                }
+                if validate_safe_upstream_audio_url(attempt.url().as_str()).is_err() {
+                    return attempt.error("blocked redirect to local/private address");
+                }
+                attempt.follow()
+            }))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             engine,
             token: Arc::new(token),
@@ -115,7 +135,16 @@ impl IpcState {
             allow_uds_without_host: cfg.allow_uds_without_host,
             ws_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_WS)),
             update_ctx_cache: Arc::new(tokio::sync::RwLock::new(initial_ctx)),
+            plugins: initial_plugins,
+            audio_proxy_http,
         }
+    }
+
+    pub async fn plugins(&self) -> PluginManager {
+        if let Some(p) = &self.plugins {
+            return p.clone();
+        }
+        self.engine.lock().await.plugins()
     }
 
     pub fn engine(&self) -> &Arc<Mutex<DaemonEngine>> {
@@ -193,6 +222,14 @@ pub fn build_ipc_router(state: IpcState) -> Router {
         .route("/v1/health", get(health_handler).options(cors_preflight))
         .route("/v1/command", post(command_handler).options(cors_preflight))
         .route("/v1/ws", get(ws_handler).options(cors_preflight))
+        .route(
+            "/v1/audio-share/proxy/{track_id}",
+            get(audio_share_proxy_handler).options(cors_preflight),
+        )
+        .route(
+            "/v1/audio-share/register",
+            post(audio_share_register_handler).options(cors_preflight),
+        )
         .layer(DefaultBodyLimit::max(MAX_IPC_HTTP_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -390,11 +427,15 @@ fn attach_cors(mut resp: Response, origin: Option<String>) -> Response {
         h.insert(header::VARY, HeaderValue::from_static("Origin"));
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Authorization, Content-Type"),
+            HeaderValue::from_static("Authorization, Content-Type, Range"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Content-Range, Accept-Ranges, Content-Length, Content-Type"),
         );
         h.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, OPTIONS"),
+            HeaderValue::from_static("GET, HEAD, POST, OPTIONS"),
         );
     }
     resp
@@ -416,7 +457,7 @@ async fn cors_preflight(State(state): State<IpcState>, headers: HeaderMap) -> Re
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<Method>().ok());
     if let Some(m) = req_method
-        && !matches!(m, Method::GET | Method::POST | Method::OPTIONS)
+        && !matches!(m, Method::GET | Method::HEAD | Method::POST | Method::OPTIONS)
     {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -480,6 +521,173 @@ async fn command_handler(
     )
     .await;
     attach_cors(Json(events).into_response(), origin)
+}
+
+#[derive(Deserialize)]
+struct AudioProxyQuery {
+    s: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RegisterProxiedAudioReq {
+    source_url: String,
+    stream_url: String,
+    title: String,
+    author: String,
+    #[serde(default)]
+    duration_sec: u64,
+    #[serde(default)]
+    thumbnail_url: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    plugin_id: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+}
+
+async fn audio_share_register_handler(
+    State(state): State<IpcState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterProxiedAudioReq>,
+) -> Response {
+    let origin = match verify_request_security(&state, &headers, false) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    let plugins = state.plugins().await;
+    let res = plugins
+        .audio_proxy()
+        .register(RegisterProxiedAudioInput {
+            source_url: req.source_url,
+            stream_url: req.stream_url,
+            title: req.title,
+            author: req.author,
+            duration_sec: req.duration_sec,
+            thumbnail_url: req.thumbnail_url,
+            mime_type: req.mime_type.unwrap_or_else(|| "audio/webm".to_string()),
+            source: req.source.unwrap_or_else(|| "youtube".to_string()),
+            plugin_id: req.plugin_id.unwrap_or_else(|| "youtube-newpipe".to_string()),
+            headers: req.headers.into_iter().collect(),
+        })
+        .await;
+    match res {
+        Ok(wire) => attach_cors(Json(wire).into_response(), origin),
+        Err(err) => attach_cors(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+            origin,
+        ),
+    }
+}
+
+async fn audio_share_proxy_handler(
+    State(state): State<IpcState>,
+    AxumPath(track_id): AxumPath<String>,
+    Query(query): Query<AudioProxyQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if validate_host(&headers, state.allow_uds_without_host).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let origin = match validate_origin(&headers, &state.allowed_origins) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    let Some(stream_token) = query.s.as_deref() else {
+        return attach_cors(StatusCode::UNAUTHORIZED.into_response(), origin);
+    };
+    let plugins = state.plugins().await;
+    let Some(entry) = plugins
+        .audio_proxy()
+        .lookup_verified(&track_id, stream_token)
+        .await
+    else {
+        return attach_cors(StatusCode::UNAUTHORIZED.into_response(), origin);
+    };
+
+    let mut req = state.audio_proxy_http.get(&entry.upstream_url);
+    let mut has_ua = false;
+    for (k, v) in &entry.upstream_headers {
+        if k.eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        if let (Ok(name), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(v),
+        ) {
+            req = req.header(name, val);
+        }
+    }
+    if !has_ua {
+        req = req.header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        );
+    }
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        req = req.header(reqwest::header::RANGE, range_val);
+    }
+
+    let upstream = match req.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::warn!(error = %err, "audio share proxy upstream fetch failed");
+            return attach_cors(StatusCode::BAD_GATEWAY.into_response(), origin);
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| entry.mime_type.clone());
+    let content_length = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_range = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let accept_ranges = upstream
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| "bytes".to_string());
+
+    let stream = upstream.bytes_stream();
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = status;
+    let resp_headers = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&content_type) {
+        resp_headers.insert(header::CONTENT_TYPE, v);
+    }
+    if let Some(cl) = content_length
+        && let Ok(v) = HeaderValue::from_str(&cl)
+    {
+        resp_headers.insert(header::CONTENT_LENGTH, v);
+    }
+    if let Some(cr) = content_range
+        && let Ok(v) = HeaderValue::from_str(&cr)
+    {
+        resp_headers.insert(header::CONTENT_RANGE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&accept_ranges) {
+        resp_headers.insert(header::ACCEPT_RANGES, v);
+    }
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    attach_cors(resp, origin)
 }
 
 async fn ws_handler(
@@ -783,6 +991,46 @@ async fn dispatch_command_inner(
                 }
             }
             Ok(vec![DaemonEvent::PeerPresence { online }])
+        }
+        ClientCommand::ListPlugins => {
+            let plugins_mgr = {
+                let eng = engine.lock().await;
+                eng.plugins()
+            };
+            let plugins = plugins_mgr.list_plugins().await;
+            Ok(vec![DaemonEvent::PluginsList { plugins }])
+        }
+        ClientCommand::InstallPlugin { plugin_id } => {
+            let plugins_mgr = {
+                let eng = engine.lock().await;
+                eng.plugins()
+            };
+            let plugin = plugins_mgr.install_plugin(&plugin_id).await?;
+            Ok(vec![DaemonEvent::PluginUpdated { plugin }])
+        }
+        ClientCommand::UpdatePlugin { plugin_id } => {
+            let plugins_mgr = {
+                let eng = engine.lock().await;
+                eng.plugins()
+            };
+            let plugin = plugins_mgr.update_plugin(&plugin_id).await?;
+            Ok(vec![DaemonEvent::PluginUpdated { plugin }])
+        }
+        ClientCommand::RemovePlugin { plugin_id } => {
+            let plugins_mgr = {
+                let eng = engine.lock().await;
+                eng.plugins()
+            };
+            let plugin = plugins_mgr.remove_plugin(&plugin_id).await?;
+            Ok(vec![DaemonEvent::PluginUpdated { plugin }])
+        }
+        ClientCommand::ResolveAudioUrl { url } => {
+            let plugins_mgr = {
+                let eng = engine.lock().await;
+                eng.plugins()
+            };
+            let track = plugins_mgr.resolve_audio_url(&url).await?;
+            Ok(vec![DaemonEvent::AudioTrackResolved { track }])
         }
         other => {
             dispatch_locked_command(engine, update_ctx_cache, other, include_broadcast).await
@@ -2257,6 +2505,13 @@ async fn dispatch_locked_command(
         ClientCommand::ApplyUpdate => {
             let ev = eng.apply_update().await?;
             Ok(vec![ev])
+        }
+        ClientCommand::ListPlugins
+        | ClientCommand::InstallPlugin { .. }
+        | ClientCommand::UpdatePlugin { .. }
+        | ClientCommand::RemovePlugin { .. }
+        | ClientCommand::ResolveAudioUrl { .. } => {
+            unreachable!("plugin commands are dispatched lock-free before acquiring engine lock")
         }
     }
 }

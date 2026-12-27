@@ -117,6 +117,46 @@ pub struct CallSignalPacket {
     pub created_at: i64,
 }
 
+/// Status and metadata of a platform Rune plugin (e.g. `youtube-ytdlp` on Desktop, `youtube-newpipe` on Android).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginStatusWire {
+    pub id: String,
+    pub name: String,
+    pub engine: String,
+    pub platform: String,
+    pub capabilities: Vec<String>,
+    pub installed: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub installed_at: Option<i64>,
+    #[serde(default)]
+    pub last_updated_at: Option<i64>,
+    pub auto_update: bool,
+    pub supported_on_platform: bool,
+    pub description: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Resolved remote audio track proxied over local loopback for zero-CORS WebRTC stereo streaming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAudioTrackWire {
+    pub track_id: String,
+    pub source_url: String,
+    pub proxy_path: String,
+    pub title: String,
+    pub author: String,
+    pub duration_sec: u64,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    pub mime_type: String,
+    pub source: String,
+    pub plugin_id: String,
+}
+
 /// Complete hydrated snapshot of the unlocked local profile returned by `GetWorkspaceSnapshot`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
@@ -622,6 +662,25 @@ pub enum ClientCommand {
     DownloadUpdate,
     /// Backs up SQLite DB (`daemon.db.pre-<ver>.bak`), checkpoints WAL, and launches atomic `rune apply-update`.
     ApplyUpdate,
+    /// Lists available & installed Rune platform plugins (`youtube-ytdlp` on Desktop).
+    ListPlugins,
+    /// Installs a Rune platform plugin in 1 click (downloads official artifact + verifies SHA-256).
+    InstallPlugin {
+        plugin_id: String,
+    },
+    /// Updates an installed Rune platform plugin to the latest SHA-256 verified release.
+    UpdatePlugin {
+        plugin_id: String,
+    },
+    /// Removes an installed Rune platform plugin from `<data_dir>/plugins/<plugin_id>`.
+    RemovePlugin {
+        plugin_id: String,
+    },
+    /// Resolves a remote audio URL (e.g. YouTube) via the installed platform plugin and creates
+    /// a temporary loopback audio proxy endpoint with a single-purpose stream token.
+    ResolveAudioUrl {
+        url: String,
+    },
 }
 
 /// Real-time events pushed from `rune-daemon` to connected UI clients.
@@ -853,6 +912,15 @@ pub enum DaemonEvent {
     /// Live RAM-only online subset of queried `RuneId` peers (zero disk / zero historical `last_seen`).
     PeerPresence {
         online: Vec<RuneId>,
+    },
+    PluginsList {
+        plugins: Vec<PluginStatusWire>,
+    },
+    PluginUpdated {
+        plugin: PluginStatusWire,
+    },
+    AudioTrackResolved {
+        track: ResolvedAudioTrackWire,
     },
     Error {
         code: String,

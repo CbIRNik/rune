@@ -15,8 +15,10 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  Music,
   Plug,
   Plus,
+  Puzzle,
   QrCode,
   Radio,
   RefreshCw,
@@ -38,6 +40,7 @@ import {
   DaemonConnectionStatus,
   DEFAULT_DAEMON_URL,
   getDesktopBootstrap,
+  PluginStatusWire,
 } from '../api/daemonClient';
 import { Locale, useI18n } from '../i18n';
 import { generateGem } from '../runeGen';
@@ -79,6 +82,7 @@ export type ProfileSection =
   | 'devices'
   | 'notifications'
   | 'media'
+  | 'plugins'
   | 'privacy'
   | 'security'
   | 'vault'
@@ -106,6 +110,12 @@ interface ProfilePageProps {
   onUpdateNotificationSettings: (patch: Partial<NotificationSettings>) => void;
   mediaSettings: MediaDeviceSettings;
   onUpdateMediaSettings: (patch: Partial<MediaDeviceSettings>) => void;
+  plugins: PluginStatusWire[];
+  pluginBusyId: string | null;
+  onRefreshPlugins: () => Promise<void>;
+  onInstallPlugin: (pluginId: string) => Promise<void>;
+  onUpdatePlugin: (pluginId: string) => Promise<void>;
+  onRemovePlugin: (pluginId: string) => Promise<void>;
   biometricStatus: { supported: boolean; enrolled: boolean; label: string };
   onEnrollBiometric: (password: string) => Promise<{ ok: boolean; error?: string }>;
   onDisableBiometric: () => Promise<void>;
@@ -162,6 +172,12 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onUpdateNotificationSettings,
   mediaSettings,
   onUpdateMediaSettings,
+  plugins,
+  pluginBusyId,
+  onRefreshPlugins,
+  onInstallPlugin,
+  onUpdatePlugin,
+  onRemovePlugin,
   biometricStatus,
   onEnrollBiometric,
   onDisableBiometric,
@@ -215,7 +231,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.15';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.16';
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -407,6 +423,16 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
             'media',
             locale === 'en' ? 'Voice & Video' : 'Голос и видео',
             <Headphones size={14} />,
+          )}
+          {navBtn(
+            'plugins',
+            locale === 'en' ? 'Plugins' : 'Плагины',
+            <Puzzle size={14} />,
+            plugins.some((p) => p.installed) ? (
+              <span className="nav-unread" style={{ color: 'var(--gold-hover)' }}>
+                {plugins.filter((p) => p.installed).length}
+              </span>
+            ) : undefined,
           )}
           {navBtn('privacy', t('tabPrivacy'), <Lock size={14} />)}
           {navBtn(
@@ -2336,6 +2362,174 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
               </div>
                 </>
               )}
+            </div>
+          )}
+
+          {/* ==================== SETTINGS: PLUGINS ==================== */}
+          {section === 'plugins' && (
+            <div className="profile-section-view" key="plugins" style={{ maxWidth: 680 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <h1 className="profile-page-heading" style={{ marginBottom: 0 }}>
+                  {locale === 'en' ? 'Plugins' : 'Плагины'}
+                </h1>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+                  disabled={pluginBusyId !== null}
+                  onClick={() => void onRefreshPlugins()}
+                >
+                  <RefreshCw size={13} />
+                  <span>{locale === 'en' ? 'Refresh' : 'Обновить список'}</span>
+                </button>
+              </div>
+              <p className="profile-page-lead">
+                {locale === 'en'
+                  ? 'Optional platform plugins for Audio Share in calls. Desktop uses standalone yt-dlp; Android uses native NewPipeExtractor. Listeners in the call never need plugins installed.'
+                  : 'Опциональные платформенные плагины для совместного прослушивания в звонках. На Desktop используется standalone yt-dlp, а на Android — нативный плагин NewPipeExtractor. Остальным участникам звонка ставить плагины не нужно.'}
+              </p>
+
+              <div className="plugin-info-banner">
+                <Music size={15} color="var(--gold-hover)" style={{ flexShrink: 0, marginTop: 1 }} />
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
+                    {locale === 'en'
+                      ? 'Local audio files work built-in (zero plugins)'
+                      : 'Локальные аудиофайлы работают встроенно без плагинов'}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                    {locale === 'en'
+                      ? 'MP3, FLAC, OGG, OPUS, WAV, and M4A stream directly over E2EE WebRTC stereo audio on all platforms.'
+                      : 'MP3, FLAC, OGG, OPUS, WAV и M4A стримятся напрямую по E2EE WebRTC в стерео на всех ОС.'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="plugin-cards-list">
+                {plugins.map((plg) => {
+                  const isBusy = pluginBusyId === plg.id;
+                  const updatedLabel = plg.last_updated_at
+                    ? new Date(plg.last_updated_at * 1000).toLocaleDateString(
+                        locale === 'en' ? 'en-US' : 'ru-RU',
+                      )
+                    : null;
+                  return (
+                    <div key={plg.id} className="plugin-card">
+                      <div className="plugin-card-top">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="plugin-card-title-row">
+                            <span className="plugin-card-name">{plg.name}</span>
+                            <span className="plugin-engine-pill">
+                              {plg.engine} · {plg.platform}
+                            </span>
+                            <span className={`plugin-state-pill ${plg.installed ? 'installed' : ''}`}>
+                              {plg.installed
+                                ? plg.version
+                                  ? `${locale === 'en' ? 'Installed' : 'Установлен'} v${plg.version}`
+                                  : locale === 'en'
+                                    ? 'Installed'
+                                    : 'Установлен'
+                                : locale === 'en'
+                                  ? 'Not installed'
+                                  : 'Не установлен'}
+                            </span>
+                          </div>
+                          <p className="plugin-card-desc">{plg.description}</p>
+                        </div>
+                      </div>
+
+                      <div className="plugin-card-meta-row">
+                        <span className="plugin-meta-chip">
+                          {plg.capabilities.join(', ')}
+                        </span>
+                        {plg.auto_update && (
+                          <span className="plugin-meta-chip">
+                            {locale === 'en' ? 'Auto-update on' : 'Автообновление вкл.'}
+                          </span>
+                        )}
+                        {plg.sha256 && (
+                          <span className="plugin-meta-chip" title={`SHA-256: ${plg.sha256}`}>
+                            SHA-256: {plg.sha256.slice(0, 12)}…
+                          </span>
+                        )}
+                        {updatedLabel && (
+                          <span className="plugin-meta-chip">
+                            {locale === 'en' ? `Updated ${updatedLabel}` : `Обновлён ${updatedLabel}`}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="plugin-card-actions">
+                        {!plg.installed ? (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            style={{ height: 34, padding: '0 14px', fontSize: 12.5 }}
+                            disabled={isBusy || !plg.supported_on_platform}
+                            onClick={() => void onInstallPlugin(plg.id)}
+                          >
+                            <Download size={14} />
+                            <span>
+                              {isBusy
+                                ? locale === 'en'
+                                  ? 'Installing…'
+                                  : 'Установка…'
+                                : locale === 'en'
+                                  ? 'Install in 1 click'
+                                  : 'Установить в 1 клик'}
+                            </span>
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ height: 32, padding: '0 12px', fontSize: 12 }}
+                              disabled={isBusy}
+                              onClick={() => void onUpdatePlugin(plg.id)}
+                            >
+                              <RefreshCw size={13} />
+                              <span>
+                                {isBusy
+                                  ? locale === 'en'
+                                    ? 'Updating…'
+                                    : 'Обновление…'
+                                  : locale === 'en'
+                                    ? 'Update now'
+                                    : 'Обновить'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{
+                                height: 32,
+                                padding: '0 12px',
+                                fontSize: 12,
+                                color: '#e57c7c',
+                                borderColor: 'rgba(201,59,59,0.4)',
+                              }}
+                              disabled={isBusy}
+                              onClick={() => void onRemovePlugin(plg.id)}
+                            >
+                              <Trash2 size={13} />
+                              <span>{locale === 'en' ? 'Remove' : 'Удалить'}</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 

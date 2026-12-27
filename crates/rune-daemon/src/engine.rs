@@ -52,6 +52,7 @@ use crate::{
         DaemonP2p, IncomingP2pEvent, PeerChatControlKind, PeerWireRequest, PeerWireResponse,
         sign_peer_burn, sign_peer_chat_control, sign_peer_dm,
     },
+    plugins::PluginManager,
     profile::{
         AAD_SEALED_OUTBOX, AutoLockOutcome, CreatedAccount, DecryptedLocalMessage, ProfileManager,
         ProfileUnlockResult,
@@ -172,6 +173,7 @@ pub struct DaemonEngine {
     p2p_bind_addr: Option<SocketAddr>,
     events_tx: broadcast::Sender<DaemonEvent>,
     updater: DaemonUpdater,
+    plugins: PluginManager,
 }
 
 impl DaemonEngine {
@@ -181,6 +183,7 @@ impl DaemonEngine {
         p2p_bind_addr: Option<SocketAddr>,
     ) -> Self {
         let updater = DaemonUpdater::open_for_db(storage.db_path());
+        let plugins = PluginManager::open_for_db(storage.db_path());
         let (events_tx, _) = broadcast::channel(256);
         Self {
             profiles: ProfileManager::new(storage, kdf),
@@ -199,11 +202,16 @@ impl DaemonEngine {
             p2p_bind_addr,
             events_tx,
             updater,
+            plugins,
         }
     }
 
     pub fn updater_mut(&mut self) -> &mut DaemonUpdater {
         &mut self.updater
+    }
+
+    pub fn plugins(&self) -> PluginManager {
+        self.plugins.clone()
     }
 
     pub fn node_client(&self) -> NodeHttpClient {

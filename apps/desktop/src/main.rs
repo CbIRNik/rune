@@ -83,7 +83,6 @@ struct ApplyUpdateCli {
 #[derive(Debug, Parser)]
 #[command(
     name = "rune sign-release",
-    version,
     about = "Sign a Rune latest.json release manifest offline using Ed25519"
 )]
 struct SignReleaseCli {

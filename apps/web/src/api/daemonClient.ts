@@ -286,6 +286,36 @@ export interface CallSignalPacketWire {
   created_at: number;
 }
 
+export interface PluginStatusWire {
+  id: string;
+  name: string;
+  engine: string;
+  platform: string;
+  capabilities: string[];
+  installed: boolean;
+  version: string | null;
+  sha256: string | null;
+  installed_at: number | null;
+  last_updated_at: number | null;
+  auto_update: boolean;
+  supported_on_platform: boolean;
+  description: string;
+  error?: string | null;
+}
+
+export interface ResolvedAudioTrackWire {
+  track_id: string;
+  source_url: string;
+  proxy_path: string;
+  title: string;
+  author: string;
+  duration_sec: number;
+  thumbnail_url: string | null;
+  mime_type: string;
+  source: string;
+  plugin_id: string;
+}
+
 export interface GuildSnapshotWire {
   guild_id: string;
   name: string;
@@ -613,7 +643,12 @@ export type ClientCommand =
     }
   | { type: 'check_for_updates' }
   | { type: 'download_update' }
-  | { type: 'apply_update' };
+  | { type: 'apply_update' }
+  | { type: 'list_plugins' }
+  | { type: 'install_plugin'; plugin_id: string }
+  | { type: 'update_plugin'; plugin_id: string }
+  | { type: 'remove_plugin'; plugin_id: string }
+  | { type: 'resolve_audio_url'; url: string };
 
 export type DaemonEvent =
   | {
@@ -789,6 +824,9 @@ export type DaemonEvent =
       type: 'peer_presence';
       online: string[];
     }
+  | { type: 'plugins_list'; plugins: PluginStatusWire[] }
+  | { type: 'plugin_updated'; plugin: PluginStatusWire }
+  | { type: 'audio_track_resolved'; track: ResolvedAudioTrackWire }
   | { type: 'error'; code: string; message: string };
 
 export interface IpcHealthResponse {
@@ -1013,17 +1051,21 @@ export class RuneDaemonClient {
     const defaultTimeoutMs =
       cmd.type === 'download_update'
         ? 300_000
-        : cmd.type === 'check_for_updates'
-          ? 12_000
-          : cmd.type === 'sync_mailbox' ||
-              cmd.type === 'poll_ephemeral_relay' ||
-              cmd.type === 'poll_call_signals' ||
-              cmd.type === 'sync_guild_voice_states' ||
-              cmd.type === 'sync_room_voice_states' ||
-              cmd.type === 'query_peer_presence' ||
-              cmd.type === 'drain_p2p_inbox'
-            ? 8_000
-            : 25_000;
+        : cmd.type === 'install_plugin' || cmd.type === 'update_plugin'
+          ? 150_000
+          : cmd.type === 'resolve_audio_url'
+            ? 35_000
+            : cmd.type === 'check_for_updates'
+              ? 12_000
+              : cmd.type === 'sync_mailbox' ||
+                  cmd.type === 'poll_ephemeral_relay' ||
+                  cmd.type === 'poll_call_signals' ||
+                  cmd.type === 'sync_guild_voice_states' ||
+                  cmd.type === 'sync_room_voice_states' ||
+                  cmd.type === 'query_peer_presence' ||
+                  cmd.type === 'drain_p2p_inbox'
+                ? 8_000
+                : 25_000;
     const timeoutMs = opts?.timeoutMs ?? defaultTimeoutMs;
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -1181,6 +1223,227 @@ export class RuneDaemonClient {
     }
     return { ok: true, profile_id: body.profile_id, rune_id: body.rune_id };
   }
+
+  resolveAudioProxyFullUrl(proxyPath: string): string {
+    if (proxyPath.startsWith('http://') || proxyPath.startsWith('https://')) {
+      return proxyPath;
+    }
+    const base = normalizeBaseUrl(this.config.baseUrl);
+    const cleanPath = proxyPath.startsWith('/') ? proxyPath : `/${proxyPath}`;
+    return `${base}${cleanPath}`;
+  }
+
+  async listPlugins(): Promise<PluginStatusWire[]> {
+    const androidPlug = getAndroidPluginBridge();
+    if (androidPlug) {
+      try {
+        const parsed = JSON.parse(androidPlug.listPlugins()) as PluginStatusWire[];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    if (!this.isConnected()) {
+      return [getPreviewDefaultYoutubePlugin()];
+    }
+    const events = await this.sendCommand({ type: 'list_plugins' }, { silent: true });
+    const ev = events.find((e) => e.type === 'plugins_list');
+    return ev && ev.type === 'plugins_list' ? ev.plugins : [];
+  }
+
+  async installPlugin(pluginId: string): Promise<PluginStatusWire> {
+    const androidPlug = getAndroidPluginBridge();
+    if (androidPlug) {
+      const res = await callAndroidPluginAsync<{
+        ok: boolean;
+        plugin?: PluginStatusWire;
+        error?: string;
+      }>((cbId) => androidPlug.installPlugin(cbId, pluginId));
+      if (!res.ok || !res.plugin) {
+        throw new Error(res.error || 'Не удалось установить плагин');
+      }
+      return res.plugin;
+    }
+    if (!this.isConnected()) {
+      return {
+        ...getPreviewDefaultYoutubePlugin(),
+        installed: true,
+        version: '2026.03.17',
+        installed_at: Math.floor(Date.now() / 1000),
+        last_updated_at: Math.floor(Date.now() / 1000),
+      };
+    }
+    const events = await this.sendCommand({ type: 'install_plugin', plugin_id: pluginId });
+    const err = events.find((e) => e.type === 'error');
+    if (err && err.type === 'error') throw new Error(err.message);
+    const ev = events.find((e) => e.type === 'plugin_updated');
+    if (ev && ev.type === 'plugin_updated') return ev.plugin;
+    throw new Error('Демон не вернул статус установленного плагина');
+  }
+
+  async updatePlugin(pluginId: string): Promise<PluginStatusWire> {
+    const androidPlug = getAndroidPluginBridge();
+    if (androidPlug) {
+      const res = await callAndroidPluginAsync<{
+        ok: boolean;
+        plugin?: PluginStatusWire;
+        error?: string;
+      }>((cbId) => androidPlug.updatePlugin(cbId, pluginId));
+      if (!res.ok || !res.plugin) {
+        throw new Error(res.error || 'Не удалось обновить плагин');
+      }
+      return res.plugin;
+    }
+    if (!this.isConnected()) {
+      return {
+        ...getPreviewDefaultYoutubePlugin(),
+        installed: true,
+        version: '2026.03.17',
+        last_updated_at: Math.floor(Date.now() / 1000),
+      };
+    }
+    const events = await this.sendCommand({ type: 'update_plugin', plugin_id: pluginId });
+    const err = events.find((e) => e.type === 'error');
+    if (err && err.type === 'error') throw new Error(err.message);
+    const ev = events.find((e) => e.type === 'plugin_updated');
+    if (ev && ev.type === 'plugin_updated') return ev.plugin;
+    throw new Error('Демон не вернул статус обновлённого плагина');
+  }
+
+  async removePlugin(pluginId: string): Promise<PluginStatusWire> {
+    const androidPlug = getAndroidPluginBridge();
+    if (androidPlug) {
+      const res = await callAndroidPluginAsync<{
+        ok: boolean;
+        plugin?: PluginStatusWire;
+        error?: string;
+      }>((cbId) => androidPlug.removePlugin(cbId, pluginId));
+      if (!res.ok || !res.plugin) {
+        throw new Error(res.error || 'Не удалось удалить плагин');
+      }
+      return res.plugin;
+    }
+    if (!this.isConnected()) {
+      return getPreviewDefaultYoutubePlugin();
+    }
+    const events = await this.sendCommand({ type: 'remove_plugin', plugin_id: pluginId });
+    const err = events.find((e) => e.type === 'error');
+    if (err && err.type === 'error') throw new Error(err.message);
+    const ev = events.find((e) => e.type === 'plugin_updated');
+    if (ev && ev.type === 'plugin_updated') return ev.plugin;
+    throw new Error('Демон не вернул статус удалённого плагина');
+  }
+
+  async resolveAudioUrl(url: string): Promise<ResolvedAudioTrackWire> {
+    const androidPlug = getAndroidPluginBridge();
+    if (androidPlug) {
+      const res = await callAndroidPluginAsync<{
+        ok: boolean;
+        track?: ResolvedAudioTrackWire;
+        error?: string;
+      }>((cbId) => androidPlug.resolveAudioUrl(cbId, url), 40_000);
+      if (!res.ok || !res.track) {
+        throw new Error(res.error || 'Не удалось получить аудиопоток с YouTube');
+      }
+      return res.track;
+    }
+    if (!this.isConnected()) {
+      throw new Error(
+        'В preview-режиме без rune-daemon YouTube-прокси недоступен. Попробуйте локальный аудиофайл или подключите демон.',
+      );
+    }
+    const events = await this.sendCommand({ type: 'resolve_audio_url', url });
+    const err = events.find((e) => e.type === 'error');
+    if (err && err.type === 'error') throw new Error(err.message);
+    const ev = events.find((e) => e.type === 'audio_track_resolved');
+    if (ev && ev.type === 'audio_track_resolved') return ev.track;
+    throw new Error('Не удалось получить аудиопоток');
+  }
+}
+
+export function isAndroidHostShell(): boolean {
+  return Boolean(getAndroidPluginBridge());
+}
+
+function getPreviewDefaultYoutubePlugin(): PluginStatusWire {
+  return {
+    id: 'youtube-ytdlp',
+    name: 'YouTube Audio',
+    engine: 'yt-dlp',
+    platform: 'desktop',
+    capabilities: ['audio_resolver:youtube'],
+    installed: false,
+    version: null,
+    sha256: null,
+    installed_at: null,
+    last_updated_at: null,
+    auto_update: true,
+    supported_on_platform: true,
+    description:
+      'Стриминг аудио с YouTube в звонках (Desktop · yt-dlp standalone, без Python, SHA-256 верификация)',
+    error: null,
+  };
+}
+
+interface AndroidPluginBridge {
+  listPlugins: () => string;
+  installPlugin: (callbackId: string, pluginId: string) => void;
+  updatePlugin: (callbackId: string, pluginId: string) => void;
+  removePlugin: (callbackId: string, pluginId: string) => void;
+  resolveAudioUrl: (callbackId: string, url: string) => void;
+}
+
+const pendingAndroidPluginCallbacks = new Map<string, (rawJson: string) => void>();
+
+function getAndroidPluginBridge(): AndroidPluginBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    __RUNE_ANDROID__?: Partial<AndroidPluginBridge>;
+    __runeAndroidPluginCallback?: (callbackId: string, rawJson: string) => void;
+  };
+  const b = w.__RUNE_ANDROID__;
+  if (
+    b &&
+    typeof b.listPlugins === 'function' &&
+    typeof b.installPlugin === 'function' &&
+    typeof b.updatePlugin === 'function' &&
+    typeof b.removePlugin === 'function' &&
+    typeof b.resolveAudioUrl === 'function'
+  ) {
+    if (!w.__runeAndroidPluginCallback) {
+      w.__runeAndroidPluginCallback = (cbId: string, rawJson: string) => {
+        const resolver = pendingAndroidPluginCallbacks.get(cbId);
+        if (resolver) {
+          pendingAndroidPluginCallbacks.delete(cbId);
+          resolver(rawJson);
+        }
+      };
+    }
+    return b as AndroidPluginBridge;
+  }
+  return null;
+}
+
+function callAndroidPluginAsync<T extends { ok: boolean; error?: string }>(
+  invoke: (callbackId: string) => void,
+  timeoutMs = 30_000,
+): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const cbId = `plg-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const timer = window.setTimeout(() => {
+      pendingAndroidPluginCallbacks.delete(cbId);
+      resolve({ ok: false, error: 'Таймаут ответа Android-плагина' } as T);
+    }, timeoutMs);
+    pendingAndroidPluginCallbacks.set(cbId, (rawJson) => {
+      window.clearTimeout(timer);
+      try {
+        resolve(JSON.parse(rawJson) as T);
+      } catch {
+        resolve({ ok: false, error: 'Некорректный ответ Android-плагина' } as T);
+      }
+    });
+    invoke(cbId);
+  });
 }
 
 interface AndroidBiometricBridge {
