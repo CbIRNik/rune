@@ -58,10 +58,15 @@ mkdir -p "$DMG_STAGING"
 cp -R "$APP_BUNDLE" "$DMG_STAGING/${APP_NAME}.app"
 ln -s /Applications "$DMG_STAGING/Applications"
 
+STAGING_KB=$(du -sk "$DMG_STAGING" | awk '{print $1}')
+DMG_SIZE_MB=$(( (STAGING_KB / 1024) + 64 ))
+
 for attempt in 1 2 3; do
   if hdiutil create \
     -volname "$APP_NAME" \
     -srcfolder "$DMG_STAGING" \
+    -fs HFS+ \
+    -size "${DMG_SIZE_MB}m" \
     -ov \
     -format UDZO \
     "$DMG_OUT"; then
