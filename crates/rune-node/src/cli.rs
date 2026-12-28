@@ -295,6 +295,35 @@ pub async fn run_cli(cli: Cli) -> Result<(), NodeError> {
             let config_path_for_updater = config.clone();
 
             let service = crate::service::NodeService::new(cfg, kp, storage);
+            let embedded_turn = match crate::turn::EmbeddedTurnServer::start_from_config(&cfg_for_updater).await {
+                Ok(Some(turn_srv)) => {
+                    let rt = turn_srv.runtime_info();
+                    service.set_turn_runtime(Some(rt.clone()));
+                    tracing::info!(
+                        bind = %turn_srv.bound_addr(),
+                        public_host = %rt.public_host,
+                        public_port = rt.public_port,
+                        realm = %rt.realm,
+                        allow_private_peers = cfg_for_updater.effective_turn_allow_private_peers(),
+                        "embedded STUN/TURN media relay started"
+                    );
+                    println!(
+                        "rune-node STUN/TURN: udp://{} (public {}:{})",
+                        turn_srv.bound_addr(),
+                        rt.public_host,
+                        rt.public_port
+                    );
+                    Some(turn_srv)
+                }
+                Ok(None) => {
+                    tracing::debug!("embedded STUN/TURN disabled or no public_api_url/public_ip configured");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "embedded STUN/TURN failed to bind; continuing without TURN relay");
+                    None
+                }
+            };
             let p2p_server = crate::p2p::NodeP2pServer::bind(
                 service.clone(),
                 &kp_for_p2p,
@@ -413,6 +442,9 @@ pub async fn run_cli(cli: Cli) -> Result<(), NodeError> {
             if let Some(h) = auto_update_task {
                 h.abort();
             }
+            if let Some(turn_srv) = embedded_turn {
+                let _ = turn_srv.close().await;
+            }
             p2p_endpoint.close().await;
             let _ = p2p_task.await;
             if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
@@ -528,6 +560,13 @@ async fn print_node_info(config_path: &Path) -> Result<(), NodeError> {
     println!("Rune link:      {link}");
     println!("Relay mode:     {:?}", cfg.relay.mode);
     println!("Storage mode:   {:?}", cfg.storage.mode);
+    println!(
+        "Embedded TURN:  {} (udp {}, ports {}..={})",
+        if cfg.turn.enabled { "enabled" } else { "disabled" },
+        cfg.turn.listen_udp,
+        cfg.turn.min_port,
+        cfg.turn.max_port
+    );
     println!("Max disk:       {}", cfg.limits.max_disk_bytes);
     println!("Max blob:       {}", cfg.storage.max_stored_blob_bytes);
     println!("Guilds:         {}/{}", stats.guild_count, cfg.storage.max_guilds);

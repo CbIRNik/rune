@@ -142,11 +142,14 @@ pub async fn fetch_latest_manifest_hybrid(
 ) -> Result<(ReleaseManifest, UpdateDeliveryChannel), NodeError> {
     let mut candidates: Vec<(SemVer, ReleaseManifest, UpdateDeliveryChannel)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let allow_prerelease = manifest_url != DEFAULT_MANIFEST_URL;
 
     // 1. Try HTTPS manifest URL (GitHub Releases or custom mirror)
     match fetch_manifest_http(http, manifest_url, trusted_keys).await {
         Ok(m) => {
-            if let Ok(v) = m.parsed_version() {
+            if let Ok(v) = m.parsed_version()
+                && (!v.is_prerelease() || allow_prerelease)
+            {
                 let ch = if manifest_url == DEFAULT_MANIFEST_URL {
                     UpdateDeliveryChannel::GithubHttps
                 } else {
@@ -163,7 +166,9 @@ pub async fn fetch_latest_manifest_hybrid(
         let url = format!("{peer_base}/v1/updates/latest");
         match fetch_manifest_http(http, &url, trusted_keys).await {
             Ok(m) => {
-                if let Ok(v) = m.parsed_version() {
+                if let Ok(v) = m.parsed_version()
+                    && (!v.is_prerelease() || allow_prerelease)
+                {
                     candidates.push((v, m, UpdateDeliveryChannel::NodeMirrorP2p));
                 }
             }

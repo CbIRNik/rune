@@ -16,8 +16,8 @@ use rune_core::{
 };
 use rune_proto::{
     AccountTombstone, BlobId, CallSignalPacket, Envelope, EnvelopeDelete, EnvelopeKind,
-    ExploreGuildEntry, GuildConfig, GuildId, Hash32, JoinPolicy, KnockRequest, MessageId,
-    NodeAccessTicket, NodeId, ProfileVaultBlob, PublicKeyBytes, RolePermissions, RuneId,
+    ExploreGuildEntry, GuildConfig, GuildId, Hash32, IceServerCredential, JoinPolicy, KnockRequest,
+    MessageId, NodeAccessTicket, NodeId, ProfileVaultBlob, PublicKeyBytes, RolePermissions, RuneId,
     SignatureBytes, UserProfileCard, VoiceState,
 };
 use rune_updater::{
@@ -31,6 +31,7 @@ use crate::{
     error::NodeError,
     keys::NodeKeyPair,
     storage::{MailboxEntry, NodeStorage, StorageStats},
+    turn::TurnRuntimeInfo,
     ws::{EventHub, NodePushEvent},
 };
 
@@ -242,6 +243,10 @@ pub struct NodeInfoResponse {
     pub vault_count: u64,
     #[serde(default)]
     pub mirror_releases: bool,
+    #[serde(default)]
+    pub turn_enabled: bool,
+    #[serde(default)]
+    pub turn_port: Option<u16>,
 }
 
 /// Builds canonical signing bytes for authenticating any HTTP or WebSocket request to `rune-node`.
@@ -377,6 +382,7 @@ pub struct NodeService {
     http_replay_cache: Arc<tokio::sync::Mutex<HashMap<Hash32, i64>>>,
     release_cache: Option<Arc<ReleaseCache>>,
     trusted_release_keys: Arc<Vec<TrustedReleaseKey>>,
+    turn_runtime: Arc<std::sync::RwLock<Option<TurnRuntimeInfo>>>,
 }
 
 impl NodeService {
@@ -397,7 +403,20 @@ impl NodeService {
             http_replay_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             release_cache,
             trusted_release_keys: Arc::new(builtin_trusted_keys()),
+            turn_runtime: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// Attaches (or clears) the active embedded STUN/TURN runtime metadata for `/v1/voice/ice`.
+    pub fn set_turn_runtime(&self, runtime: Option<TurnRuntimeInfo>) {
+        if let Ok(mut guard) = self.turn_runtime.write() {
+            *guard = runtime;
+        }
+    }
+
+    pub fn with_turn_runtime(self, runtime: TurnRuntimeInfo) -> Self {
+        self.set_turn_runtime(Some(runtime));
+        self
     }
 
     /// Enforces bounded anti-replay protection for v2 signed HTTP requests carrying `x-rune-nonce`.
@@ -509,6 +528,12 @@ impl NodeService {
         let stats: StorageStats = self.storage.stats().await?;
         let accepting_new_guilds = !matches!(self.config.storage.mode, StorageMode::Off)
             && stats.guild_count < u64::from(self.config.storage.max_guilds);
+        let (turn_enabled, turn_port) = self
+            .turn_runtime
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| (true, Some(r.public_port))))
+            .unwrap_or((false, None));
         Ok(NodeInfoResponse {
             node_id: self.node_id(),
             relay_mode: self.config.relay.mode,
@@ -527,6 +552,8 @@ impl NodeService {
             total_blob_bytes: stats.total_blob_bytes,
             vault_count: stats.vault_count,
             mirror_releases: self.config.node.mirror_releases,
+            turn_enabled,
+            turn_port,
         })
     }
 
@@ -672,6 +699,52 @@ impl NodeService {
     // -------------------------------------------------------------------------
     // Strictly RAM-Only Live Voice Rooms & WebRTC Signaling (ZERO disk writes!)
     // -------------------------------------------------------------------------
+
+    /// Mints short-lived HMAC-authenticated STUN/TURN ICE server credentials from this node's
+    /// embedded TURN server for authenticated WebRTC callers.
+    pub async fn issue_voice_ice_servers(
+        &self,
+        requester: &RuneId,
+        room_id: Option<&str>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<Vec<IceServerCredential>, NodeError> {
+        if matches!(self.config.relay.mode, RelayMode::Off) {
+            return Ok(Vec::new());
+        }
+        self.ensure_not_tombstoned(requester).await?;
+
+        if !matches!(self.config.relay.mode, RelayMode::Public) && !self.config.is_owner(requester)
+        {
+            let mut authorized_via_guild = false;
+            if let Some(rid) = room_id
+                && let Some(rest) = rid.strip_prefix("voice:guild:")
+                && let Some((guild_hex, _)) = rest.split_once(':')
+                && let Ok(pk) = PublicKeyBytes::from_hex(guild_hex)
+                && let Some(cfg) = self.load_guild_config_cached(&GuildId(pk)).await?
+            {
+                if cfg.is_banned(requester) {
+                    return Err(NodeError::Forbidden("user is banned from guild".into()));
+                }
+                if cfg.is_member(requester) || matches!(cfg.join_policy, JoinPolicy::Public) {
+                    authorized_via_guild = true;
+                }
+            }
+            if !authorized_via_guild {
+                self.check_node_admission(requester, ticket, now)?;
+            }
+        }
+
+        let runtime = self
+            .turn_runtime
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        match runtime {
+            Some(info) => info.issue_ice_servers(self.node_id().0.to_hex()),
+            None => Ok(Vec::new()),
+        }
+    }
 
     pub async fn update_voice_room_state(
         &self,
@@ -2371,6 +2444,16 @@ impl NodeService {
         if !self.config.node.mirror_releases {
             return Err(NodeError::Forbidden(
                 "release mirroring is disabled on this node".into(),
+            ));
+        }
+        if self.config.node.update_manifest_url.is_none()
+            && manifest
+                .parsed_version()
+                .map(|v| v.is_prerelease())
+                .unwrap_or(false)
+        {
+            return Err(NodeError::Forbidden(
+                "stable node refuses pre-release/canary manifest mirroring".into(),
             ));
         }
         let cache = self

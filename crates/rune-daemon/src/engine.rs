@@ -6,7 +6,7 @@ use std::{
 };
 
 use base64::Engine as _;
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all};
 use iroh::EndpointAddr;
 use openmls::prelude::MlsGroup;
 use rand::{RngCore, rngs::OsRng};
@@ -35,12 +35,12 @@ use rune_proto::{
     ContentPayload, DEFAULT_INLINE_THRESHOLD_BYTES, DaemonEvent, DmChatRecord, Envelope,
     EnvelopeKind, ExploreGuildEntry, ExternalBlobRef, ForwardMeta, FriendRecord, GroupConfig,
     GroupId, GroupMembershipRecord, GroupPermissions, GuildConfig, GuildId, GuildMembershipRecord,
-    GuildRuneLink, Hash32, HistoryVisibility, JoinPolicy, KnockRequest, LargeFileStrategy,
-    LinkPreview, LocalProfileSummary, MentionTarget, MessageId, NodeEndpoint, PrivacyLevel,
-    PublicListingMeta, ReceiptStatus, RoleDef, RoleId, RolePermissions, RuneId, RuneLink,
-    SearchHit, SidebarItemRef, UserPrivacySettings, UserProfileCard, UserRuneLink, VaultSyncMode,
-    VoiceMessageMeta, VoiceState, validate_chat_level_transition, validate_forward_allowed,
-    validate_message_level,
+    GuildRuneLink, Hash32, HistoryVisibility, IceServerCredential, JoinPolicy, KnockRequest,
+    LargeFileStrategy, LinkPreview, LocalProfileSummary, MentionTarget, MessageId, NodeEndpoint,
+    PrivacyLevel, PublicListingMeta, ReceiptStatus, RoleDef, RoleId, RolePermissions, RuneId,
+    RuneLink, SearchHit, SidebarItemRef, UserPrivacySettings, UserProfileCard, UserRuneLink,
+    VaultSyncMode, VoiceMessageMeta, VoiceState, validate_chat_level_transition,
+    validate_forward_allowed, validate_message_level,
 };
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
@@ -1583,9 +1583,21 @@ impl DaemonEngine {
             .delete_account_everywhere(confirm_password, unix_now())
             .await?;
         self.stop_session_subsystems().await;
-        for node in nodes_to_notify {
-            let _ = self.node_client.submit_tombstone(node, &tombstone).await;
-        }
+        // Notify all nodes in parallel with a strict 2.5s timeout so unreachable/dead nodes
+        // NEVER hang account deletion or exceed the UI IPC command timeout!
+        let client = self.node_client.clone();
+        let futs = nodes_to_notify.iter().cloned().map(|node| {
+            let c = client.clone();
+            let ts = tombstone.clone();
+            async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    c.submit_tombstone(&node, &ts),
+                )
+                .await;
+            }
+        });
+        let _ = join_all(futs).await;
         let _ = self.events_tx.send(DaemonEvent::AccountWiped {
             reason: "account deleted globally".into(),
         });
@@ -1938,24 +1950,50 @@ impl DaemonEngine {
             .to_secret_bytes();
         let client = self.node_client.clone();
         let peer_copy = *peer;
-        let futs = relay_candidates.into_iter().take(4).map(|node| {
-            let c = client.clone();
-            let raw = raw_req.clone();
-            let id = IdentityKeyPair::from_secret_bytes(id_bytes);
-            async move {
-                tokio::time::timeout(
-                    Duration::from_millis(2500),
-                    c.push_ephemeral_relay(&node, &id, &peer_copy, raw, require_online_relay, None),
-                )
-                .await
-            }
-        });
+        let healthy: Vec<NodeEndpoint> = relay_candidates
+            .iter()
+            .filter(|n| !client.is_in_backoff(n))
+            .cloned()
+            .collect();
+        let chosen = if healthy.is_empty() {
+            relay_candidates
+        } else {
+            healthy
+        };
+        let mut in_flight: futures_util::stream::FuturesUnordered<_> = chosen
+            .into_iter()
+            .take(4)
+            .map(|node| {
+                let c = client.clone();
+                let raw = raw_req.clone();
+                let id = IdentityKeyPair::from_secret_bytes(id_bytes);
+                async move {
+                    let res = tokio::time::timeout(
+                        Duration::from_millis(2000),
+                        c.push_ephemeral_relay(&node, &id, &peer_copy, raw, require_online_relay, None),
+                    )
+                    .await;
+                    if res.is_err() {
+                        c.note_timeout_for_node(&node);
+                    }
+                    res
+                }
+            })
+            .collect();
 
         let mut delivered = false;
-        for outcome in join_all(futs).await {
+        while let Some(outcome) = in_flight.next().await {
             let Ok(res) = outcome else { continue };
             match self.handle_node_result(res).await {
-                Ok(()) => delivered = true,
+                Ok(()) => {
+                    delivered = true;
+                    if !in_flight.is_empty() {
+                        tokio::spawn(async move {
+                            while in_flight.next().await.is_some() {}
+                        });
+                    }
+                    break;
+                }
                 Err(DaemonError::AccountTombstoned) => return Err(DaemonError::AccountTombstoned),
                 Err(_) => {}
             }
@@ -1993,8 +2031,18 @@ impl DaemonEngine {
 
         let client = self.node_client.clone();
         let peer_copy = *peer;
-        let primary_batch: Vec<NodeEndpoint> = candidates.iter().take(3).cloned().collect();
-        let fallback_batch: Vec<NodeEndpoint> = candidates.into_iter().skip(3).collect();
+        let healthy: Vec<NodeEndpoint> = candidates
+            .iter()
+            .filter(|n| !client.is_in_backoff(n))
+            .cloned()
+            .collect();
+        let ordered = if healthy.is_empty() {
+            candidates
+        } else {
+            healthy
+        };
+        let primary_batch: Vec<NodeEndpoint> = ordered.iter().take(3).cloned().collect();
+        let fallback_batch: Vec<NodeEndpoint> = ordered.into_iter().skip(3).collect();
 
         let mut delivered = 0usize;
         let mut last_err: Option<DaemonError> = None;
@@ -2003,22 +2051,50 @@ impl DaemonEngine {
             if batch.is_empty() {
                 continue;
             }
-            let futs = batch.into_iter().map(|node| {
-                let c = client.clone();
-                let bytes = sealed_bytes.clone();
-                let id = IdentityKeyPair::from_secret_bytes(id_bytes);
-                async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(4),
-                        c.push_mailbox(&node, &id, &peer_copy, msg_id, bytes, None),
-                    )
-                    .await
-                }
-            });
-            for res in join_all(futs).await {
+            let mut in_flight: futures_util::stream::FuturesUnordered<_> = batch
+                .into_iter()
+                .map(|node| {
+                    let c = client.clone();
+                    let bytes = sealed_bytes.clone();
+                    let id = IdentityKeyPair::from_secret_bytes(id_bytes);
+                    async move {
+                        let res = tokio::time::timeout(
+                            Duration::from_millis(2500),
+                            c.push_mailbox(&node, &id, &peer_copy, msg_id, bytes, None),
+                        )
+                        .await;
+                        if res.is_err() {
+                            c.note_timeout_for_node(&node);
+                        }
+                        res
+                    }
+                })
+                .collect();
+            while let Some(res) = in_flight.next().await {
                 match res {
                     Ok(node_res) => match self.handle_node_result(node_res).await {
-                        Ok(_seq) => delivered += 1,
+                        Ok(_seq) => {
+                            delivered += 1;
+                            // Give healthy sibling replicas a brief 250ms window to finish synchronously
+                            // (deterministic multi-node replication) then detach any slow/dead node!
+                            if !in_flight.is_empty() {
+                                let grace_deadline =
+                                    tokio::time::Instant::now() + Duration::from_millis(250);
+                                while let Ok(Some(sib)) =
+                                    tokio::time::timeout_at(grace_deadline, in_flight.next()).await
+                                {
+                                    if let Ok(Ok(_)) = sib {
+                                        delivered += 1;
+                                    }
+                                }
+                                if !in_flight.is_empty() {
+                                    tokio::spawn(async move {
+                                        while in_flight.next().await.is_some() {}
+                                    });
+                                }
+                            }
+                            return Ok(delivered);
+                        }
                         Err(DaemonError::AccountTombstoned) => {
                             return Err(DaemonError::AccountTombstoned);
                         }
@@ -2220,6 +2296,21 @@ impl DaemonEngine {
         }
 
         let chat_id = ChatId::new();
+        let created_ts = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            let peer_del = s.social_graph.deleted_friends.get(peer).copied().unwrap_or(0);
+            let chat_del = s
+                .social_graph
+                .deleted_dm_chats
+                .get(&chat_id)
+                .copied()
+                .unwrap_or(0);
+            now.max(peer_del.saturating_add(1))
+                .max(chat_del.saturating_add(1))
+        };
         let record = DmChatRecord {
             chat_id,
             peer: *peer,
@@ -2228,7 +2319,7 @@ impl DaemonEngine {
             local_alias: None,
             pinned: false,
             sort_order: 0,
-            created_at: now,
+            created_at: created_ts,
         };
 
         if chat_level == PrivacyLevel::SuperSecret {
@@ -3853,7 +3944,17 @@ impl DaemonEngine {
         // 1. Publish signed VoiceState (and instant `call_leave` signals on disconnect) in
         //    parallel across all candidate voice signaling nodes FIRST so slow/offline QUIC peers
         //    NEVER stall or time out call exit during window close!
-        let voice_nodes = self.resolve_voice_nodes(&state.room_id);
+        let voice_nodes_all = self.resolve_voice_nodes(&state.room_id);
+        let voice_nodes_healthy: Vec<NodeEndpoint> = voice_nodes_all
+            .iter()
+            .filter(|n| !self.node_client.is_in_backoff(n))
+            .cloned()
+            .collect();
+        let voice_nodes = if voice_nodes_healthy.is_empty() {
+            voice_nodes_all
+        } else {
+            voice_nodes_healthy
+        };
         if !voice_nodes.is_empty()
             && let Some(id_bytes) = self
                 .profiles
@@ -3867,11 +3968,15 @@ impl DaemonEngine {
                 let st = st_clone.clone();
                 let id_copy = IdentityKeyPair::from_secret_bytes(id_bytes);
                 async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
+                    let res = tokio::time::timeout(
+                        Duration::from_millis(1600),
                         c.post_voice_state(&node, &id_copy, &st, None),
                     )
-                    .await
+                    .await;
+                    if res.is_err() {
+                        c.note_timeout_for_node(&node);
+                    }
+                    res
                 }
             });
 
@@ -4188,6 +4293,55 @@ impl DaemonEngine {
 
     /// Polls ephemeral WebRTC SDP/ICE & incoming call-invite packets in parallel across all
     /// connected nodes, guild nodes, friends' routing hints, and automatic public fallback node.
+    /// Fetches ephemeral STUN/TURN ICE server credentials from all reachable `rune-node`s in parallel.
+    pub async fn get_voice_ice_servers(
+        &self,
+        room_id: Option<&str>,
+        preferred_node: Option<NodeEndpoint>,
+    ) -> Result<Vec<IceServerCredential>, DaemonError> {
+        let prep = self.prepare_poll_call_signals(room_id.map(str::to_string), preferred_node)?;
+        let active_nodes: Vec<_> = prep
+            .nodes
+            .iter()
+            .filter(|n| !prep.node_client.is_in_backoff(n))
+            .cloned()
+            .collect();
+        let target_nodes = if active_nodes.is_empty() {
+            prep.nodes
+        } else {
+            active_nodes
+        };
+        let futs = target_nodes.into_iter().map(|n| {
+            let c = prep.node_client.clone();
+            let rid = prep.room_id.clone();
+            let id_copy = IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+            async move {
+                let res = tokio::time::timeout(
+                    Duration::from_millis(1800),
+                    c.get_voice_ice_servers(&n, &id_copy, rid.as_deref(), None),
+                )
+                .await;
+                if res.is_err() {
+                    c.note_timeout_for_node(&n);
+                }
+                res
+            }
+        });
+        let mut servers = Vec::new();
+        let mut seen = BTreeSet::new();
+        for res in join_all(futs).await {
+            if let Ok(Ok(list)) = res {
+                for entry in list {
+                    let key = entry.urls.join(",");
+                    if !key.is_empty() && seen.insert(key) {
+                        servers.push(entry);
+                    }
+                }
+            }
+        }
+        Ok(servers)
+    }
+
     pub async fn poll_call_signals(
         &mut self,
         room_id: Option<&str>,

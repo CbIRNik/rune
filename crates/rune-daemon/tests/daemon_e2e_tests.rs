@@ -1961,3 +1961,149 @@ async fn lww_tombstones_prevent_vault_resurrection_and_multidevice_dm_decrypts()
     node_a_task.abort();
     node_b_task.abort();
 }
+
+#[tokio::test]
+async fn readding_deleted_friend_preserves_new_dm_and_delete_account_ignores_dead_node() {
+    let node_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+    let (node_a, _st_a, node_a_task) = spawn_node(&node_dir, 512 * 1024).await;
+
+    let mut alice = new_daemon(&daemons_dir, "alice-readd").await;
+    let mut bob = new_daemon(&daemons_dir, "bob-readd").await;
+
+    let _alice_acc = alice
+        .create_account("Alice", "alice-pw", false, SeedWordCount::Words12, "Mac")
+        .await
+        .unwrap();
+    let bob_acc = bob
+        .create_account("Bob", "bob-pw", false, SeedWordCount::Words12, "Linux")
+        .await
+        .unwrap();
+
+    alice.add_known_node(node_a.clone()).await.unwrap();
+    bob.add_known_node(node_a.clone()).await.unwrap();
+    {
+        let s = alice.profiles_mut().active_session_mut().unwrap();
+        s.social_graph.vault_config = VaultConfig {
+            mode: VaultSyncMode::Manual,
+            manual_nodes: vec![node_a.clone()],
+            auto_replica_count: 1,
+        };
+    }
+
+    let bob_rune = bob.generate_contact_rune(vec![node_a.clone()]).unwrap();
+    alice.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    alice.remove_friend(&bob_acc.rune_id).await.unwrap();
+    // Immediately re-add Bob in the same second and create a DM chat.
+    alice.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    let new_chat = alice
+        .create_dm_chat(&bob_acc.rune_id, PrivacyLevel::Common, Some("Fresh".into()))
+        .await
+        .unwrap();
+    alice.sync_vault_according_to_config().await.unwrap();
+    assert!(
+        alice
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .dm_chats
+            .contains_key(&new_chat.chat_id),
+        "new DM chat created right after re-adding a removed friend must survive vault sync"
+    );
+
+    // Delete account everywhere with a blackhole/unreachable node alongside healthy node_a.
+    // Must complete promptly in parallel (< 4s) and remove the local profile.
+    let mut dead_node = node_a.clone();
+    dead_node.node_id = rune_proto::NodeId(rune_proto::PublicKeyBytes([0xee; 32]));
+    dead_node.api_url = Some("http://192.0.2.1:8445".into());
+    dead_node.relay_url = None;
+    dead_node.direct_addrs.clear();
+    let started = std::time::Instant::now();
+    alice
+        .delete_account_everywhere("alice-pw", &[dead_node, node_a.clone()])
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "delete_account_everywhere must not hang on dead nodes (took {:?})",
+        started.elapsed()
+    );
+    assert!(alice.profiles().active_session().is_none());
+    assert!(alice.list_visible_profiles().await.unwrap().is_empty());
+
+    bob.lock_profile().await;
+    node_a_task.abort();
+}
+
+#[tokio::test]
+async fn daemon_fetches_embedded_turn_ice_credentials_from_node() {
+    let node_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+
+    let cfg = NodeConfig::public_preset(node_dir.path().to_path_buf(), None);
+    let kp = NodeKeyPair::load_or_generate(&cfg.key_path()).unwrap();
+    let node_id = kp.node_id();
+    let storage = NodeStorage::open(&cfg.db_path(), &cfg.blobs_dir())
+        .await
+        .unwrap();
+    let turn_srv = rune_node::turn::EmbeddedTurnServer::start_custom(
+        "127.0.0.1:0",
+        "127.0.0.1".into(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        "rune".into(),
+        52000,
+        52100,
+        8,
+        3600,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let turn_port = turn_srv.bound_addr().port();
+    let svc = NodeService::new(cfg, kp, storage).with_turn_runtime(turn_srv.runtime_info());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let node_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(svc)).await;
+    });
+
+    let node_ep = NodeEndpoint {
+        node_id,
+        relay_url: None,
+        api_url: Some(format!("http://{addr}")),
+        direct_addrs: vec![],
+    };
+
+    let mut alice = new_daemon(&daemons_dir, "alice-turn").await;
+    alice
+        .create_account("Alice", "pw", false, SeedWordCount::Words12, "Mac")
+        .await
+        .unwrap();
+    alice.add_known_node(node_ep.clone()).await.unwrap();
+
+    let servers = alice
+        .get_voice_ice_servers(None, Some(node_ep))
+        .await
+        .unwrap();
+    assert!(
+        servers
+            .iter()
+            .any(|s| s.urls.contains(&format!("stun:127.0.0.1:{turn_port}"))),
+        "expected STUN server from embedded TURN node, got {servers:?}"
+    );
+    assert!(
+        servers.iter().any(|s| {
+            s.urls
+                .contains(&format!("turn:127.0.0.1:{turn_port}?transport=udp"))
+                && s.username.is_some()
+                && s.credential.is_some()
+        }),
+        "expected authenticated TURN server from embedded TURN node, got {servers:?}"
+    );
+
+    alice.lock_profile().await;
+    turn_srv.close().await.unwrap();
+    node_task.abort();
+}

@@ -426,6 +426,9 @@ export const App: React.FC = () => {
     logged: boolean;
   } | null>(null);
   const voiceRtcRef = useRef<VoiceRtcManager | null>(null);
+  const nodeIceServersRef = useRef<RTCIceServer[]>([]);
+  const nodeIceExpiresAtRef = useRef<number>(0);
+  const nodeIceRoomKeyRef = useRef<string | null>(null);
   const joinVoiceRoomKeyRef = useRef<
     (roomKey: string, initialPeerIds?: string[], callId?: string) => Promise<void>
   >(async () => {});
@@ -738,6 +741,66 @@ export const App: React.FC = () => {
   const pendingDmMetaRef = useRef<Map<string, { peerRuneId: string; chatType: PrivacyLevel }>>(
     new Map(),
   );
+  const hydrateSeqRef = useRef(0);
+  const recentlyDeletedDmIdsRef = useRef<Map<string, number>>(new Map());
+  const recentlyDeletedFriendIdsRef = useRef<Map<string, number>>(new Map());
+  const recentWsMsgIdsRef = useRef<Map<string, number>>(new Map());
+
+  const mergeHydratedMessages = useCallback(
+    (prevList: ChatMessage[] | undefined, hydratedList: ChatMessage[]): ChatMessage[] => {
+      if (!prevList || prevList.length === 0) return hydratedList;
+      const now = Date.now();
+      const hydratedIds = new Set(hydratedList.map((m) => m.id));
+      const extras: ChatMessage[] = [];
+      for (const m of prevList) {
+        if (hydratedIds.has(m.id)) continue;
+        if (m.deliveryState === 'sending' || m.deliveryState === 'failed') {
+          const alreadyPersisted =
+            m.deliveryState === 'sending' &&
+            hydratedList.some(
+              (h) =>
+                h.senderId === 'me' &&
+                h.body === m.body &&
+                Boolean(h.attachment) === Boolean(m.attachment) &&
+                Boolean(h.voiceNote) === Boolean(m.voiceNote),
+            );
+          if (!alreadyPersisted) extras.push(m);
+          continue;
+        }
+        if (m.privacyLevel === 'super_secret') {
+          extras.push(m);
+          continue;
+        }
+        const wsTs = recentWsMsgIdsRef.current.get(m.id);
+        if (wsTs && now - wsTs < 15_000) {
+          extras.push(m);
+        }
+      }
+      return extras.length > 0 ? [...hydratedList, ...extras] : hydratedList;
+    },
+    [],
+  );
+
+  const migratePendingDmScope = useCallback((tempId: string, realId: string) => {
+    if (!tempId || !realId || tempId === realId) return;
+    for (const meta of pendingSendPayloadsRef.current.values()) {
+      if (meta.scopeKey === tempId) meta.scopeKey = realId;
+      if (meta.dmId === tempId) meta.dmId = realId;
+    }
+    setMessagesByScope((prev) => {
+      const tempMsgs = prev[tempId];
+      if (!tempMsgs || tempMsgs.length === 0) return prev;
+      const existingReal = prev[realId] ?? [];
+      const seen = new Set(existingReal.map((m) => m.id));
+      const moved = tempMsgs
+        .filter((m) => !seen.has(m.id))
+        .map((m) => ({ ...m, scopeId: realId }));
+      const next = { ...prev, [realId]: [...existingReal, ...moved] };
+      delete next[tempId];
+      return next;
+    });
+    setActiveDmId((prev) => (prev === tempId ? realId : prev));
+  }, []);
   const COMMUNITY_PUBLIC_NODE_ID =
     '9934cdcfb62b07666e16eaa3d3d1c8f8d9772111520d93d870583f9f8cc80f41';
   const COMMUNITY_PUBLIC_NODE_URL = 'http://77.239.127.114:8445';
@@ -801,6 +864,10 @@ export const App: React.FC = () => {
       localCameraStreamRef.current = null;
     }
     voiceRtcRef.current?.leaveRoom();
+    voiceRtcRef.current?.setNodeIceServers([]);
+    nodeIceServersRef.current = [];
+    nodeIceExpiresAtRef.current = 0;
+    nodeIceRoomKeyRef.current = null;
     for (const url of resolvedMediaCacheRef.current.values()) {
       URL.revokeObjectURL(url);
     }
@@ -813,6 +880,11 @@ export const App: React.FC = () => {
     hydratedProfileIdRef.current = null;
     markedReadMsgIdsRef.current.clear();
     pendingDmCreateRef.current.clear();
+    pendingDmMetaRef.current.clear();
+    recentlyDeletedDmIdsRef.current.clear();
+    recentlyDeletedFriendIdsRef.current.clear();
+    recentWsMsgIdsRef.current.clear();
+    hydrateSeqRef.current += 1;
     pendingDmMetaRef.current.clear();
     activeDmCallMetaRef.current = null;
     nodesRef.current = [];
@@ -1042,7 +1114,10 @@ export const App: React.FC = () => {
   /** Fetches the full unlocked workspace state from `rune-daemon` and updates React state. */
   const hydrateFromDaemon = useCallback(async () => {
     if (!daemonClient.isConnected()) return;
+    const myHydrateSeq = ++hydrateSeqRef.current;
     const events = await daemonClient.sendCommand({ type: 'get_workspace_snapshot' });
+    // Drop stale snapshots if a newer hydrate or profile reset occurred while this request was in flight!
+    if (myHydrateSeq !== hydrateSeqRef.current) return;
     const snapEv = events.find((e) => e.type === 'workspace_snapshot');
     if (!snapEv || snapEv.type !== 'workspace_snapshot') return;
 
@@ -1100,24 +1175,39 @@ export const App: React.FC = () => {
         ),
       }));
     });
-    const contactsWithPresence = hydrated.contacts.map((c) => {
-      const isOn = Boolean((c.runeId && liveOnline.has(c.runeId)) || liveOnline.has(c.id));
-      return {
-        ...c,
-        status: isOn ? ('online' as const) : ('offline' as const),
-        devices: c.devices.map((d, idx) =>
-          idx === 0 ? { ...d, activeNow: isOn, lastSeen: isOn ? onLabel : offLabel } : d,
-        ),
-      };
-    });
+    const nowMs = Date.now();
+    for (const [id, until] of recentlyDeletedFriendIdsRef.current.entries()) {
+      if (until <= nowMs) recentlyDeletedFriendIdsRef.current.delete(id);
+    }
+    for (const [id, until] of recentlyDeletedDmIdsRef.current.entries()) {
+      if (until <= nowMs) recentlyDeletedDmIdsRef.current.delete(id);
+    }
+    const contactsWithPresence = hydrated.contacts
+      .filter((c) => !recentlyDeletedFriendIdsRef.current.has(c.runeId || c.id))
+      .map((c) => {
+        const isOn = Boolean((c.runeId && liveOnline.has(c.runeId)) || liveOnline.has(c.id));
+        return {
+          ...c,
+          status: isOn ? ('online' as const) : ('offline' as const),
+          devices: c.devices.map((d, idx) =>
+            idx === 0 ? { ...d, activeNow: isOn, lastSeen: isOn ? onLabel : offLabel } : d,
+          ),
+        };
+      });
     setContacts(contactsWithPresence);
     setDmChats((prev) => {
-      const nextHydrated = hydrated.dmChats.map((chat) => {
-        const isOn = Boolean(
-          (chat.peerRuneId && liveOnline.has(chat.peerRuneId)) || liveOnline.has(chat.peerId),
-        );
-        return { ...chat, peerStatus: isOn ? ('online' as const) : ('offline' as const) };
-      });
+      const nextHydrated = hydrated.dmChats
+        .filter(
+          (chat) =>
+            !recentlyDeletedDmIdsRef.current.has(chat.id) &&
+            !recentlyDeletedFriendIdsRef.current.has(chat.peerRuneId || chat.peerId),
+        )
+        .map((chat) => {
+          const isOn = Boolean(
+            (chat.peerRuneId && liveOnline.has(chat.peerRuneId)) || liveOnline.has(chat.peerId),
+          );
+          return { ...chat, peerStatus: isOn ? ('online' as const) : ('offline' as const) };
+        });
       const pendingKeep = prev.filter(
         (c) => c.id.startsWith('pending-dm-') && pendingDmCreateRef.current.has(c.id),
       );
@@ -1341,7 +1431,14 @@ export const App: React.FC = () => {
       return next;
     });
     setActiveDmId((prev) => {
-      if (prev && hydrated.dmChats.some((c) => c.id === prev)) return prev;
+      if (!prev) return null;
+      if (pendingDmCreateRef.current.has(prev)) return prev;
+      if (
+        !recentlyDeletedDmIdsRef.current.has(prev) &&
+        hydrated.dmChats.some((c) => c.id === prev)
+      ) {
+        return prev;
+      }
       return null;
     });
     setActiveGroupId((prev) => {
@@ -1494,7 +1591,10 @@ export const App: React.FC = () => {
             contactsRef.current,
             guildsRef.current,
           );
-          setMessagesByScope((prev) => ({ ...prev, [uiScopeKey]: mapped }));
+          setMessagesByScope((prev) => ({
+            ...prev,
+            [uiScopeKey]: mergeHydratedMessages(prev[uiScopeKey], mapped),
+          }));
         }
       })
       .catch(() => {
@@ -1596,11 +1696,11 @@ export const App: React.FC = () => {
       if (cancelled) return;
       const valid = results.filter((r): r is { scopeKey: string; mapped: ChatMessage[] } => r !== null);
       if (valid.length === 0) return;
-      // Single batched state update instead of 24 cascading full-tree re-renders on unlock!
+      // Single batched state update preserving in-flight optimistic & recent WS messages!
       setMessagesByScope((prev) => {
         const next = { ...prev };
         for (const item of valid) {
-          next[item.scopeKey] = item.mapped;
+          next[item.scopeKey] = mergeHydratedMessages(prev[item.scopeKey], item.mapped);
         }
         return next;
       });
@@ -2045,11 +2145,75 @@ export const App: React.FC = () => {
     });
     voiceRtcRef.current = rtc;
     rtc.setMediaSettings(mediaSettingsRef.current);
+    rtc.setNodeIceServers(nodeIceServersRef.current);
     return () => {
       rtc.leaveRoom();
       voiceRtcRef.current = null;
     };
   }, [emitDmCallLog, locale, notify, toWireVoiceRoomId]);
+
+  const ensureVoiceIceServers = useCallback(
+    async (roomId?: string, forceRefresh = false): Promise<void> => {
+      if (!daemonClient.isConnected()) return;
+      const roomKey = roomId ?? null;
+      const hasTurn = nodeIceServersRef.current.some((s) => {
+        const list = Array.isArray(s.urls) ? s.urls : [s.urls];
+        return list.some((u) => {
+          const l = String(u).toLowerCase();
+          return l.startsWith('turn:') || l.startsWith('turns:');
+        });
+      });
+      if (
+        !forceRefresh &&
+        hasTurn &&
+        Date.now() < nodeIceExpiresAtRef.current &&
+        (roomKey === null || nodeIceRoomKeyRef.current === roomKey || !roomKey.startsWith('voice:guild:'))
+      ) {
+        return;
+      }
+      try {
+        const evs = await Promise.race([
+          daemonClient.sendCommand(
+            { type: 'get_voice_ice_servers', room_id: roomKey, node: null },
+            { silent: true },
+          ),
+          new Promise<never[]>((resolve) => window.setTimeout(() => resolve([]), 1500)),
+        ]);
+        const iceEv = evs.find((e) => e.type === 'voice_ice_servers');
+        if (iceEv && iceEv.type === 'voice_ice_servers') {
+          const mapped: RTCIceServer[] = iceEv.servers
+            .filter((s) => Array.isArray(s.urls) && s.urls.length > 0)
+            .map((s) => ({
+              urls: s.urls.length === 1 ? s.urls[0] : s.urls,
+              ...(s.username ? { username: s.username } : {}),
+              ...(s.credential ? { credential: s.credential } : {}),
+            }));
+          if (mapped.length > 0) {
+            nodeIceServersRef.current = mapped;
+            nodeIceRoomKeyRef.current = roomKey;
+            const turnTtls = iceEv.servers
+              .map((s) => s.ttl_secs ?? 0)
+              .filter((ttl) => ttl > 0);
+            const minTtl = turnTtls.length > 0 ? Math.min(...turnTtls) : 3600;
+            // Refresh well before expiry (at least 5 minutes early, minimum 60s cache).
+            nodeIceExpiresAtRef.current =
+              Date.now() + Math.max(60, minTtl - 300) * 1000;
+            voiceRtcRef.current?.setNodeIceServers(mapped);
+          }
+        }
+      } catch {
+        // Older nodes without `/v1/voice/ice` gracefully fall back to STUN/manual TURN.
+      }
+    },
+    [],
+  );
+
+  // Prefetch ephemeral embedded TURN credentials from connected nodes right after unlock
+  // or whenever the node list updates, so clicking Call adds 0 ms waiting latency.
+  useEffect(() => {
+    if (daemonStatus !== 'connected' || locked) return;
+    void ensureVoiceIceServers(undefined, true);
+  }, [daemonStatus, locked, nodes.length, ensureVoiceIceServers]);
 
   const applyGuildVoiceStates = useCallback((guildId: string, states: VoiceStateWire[]) => {
     const selfId = currentUserRef.current.runeId;
@@ -2856,6 +3020,7 @@ export const App: React.FC = () => {
           break;
         }
         case 'friend_added': {
+          recentlyDeletedFriendIdsRef.current.delete(ev.rune_id);
           const alreadyKnown = contactsRef.current.some(
             (c) => c.id === ev.rune_id || c.runeId === ev.rune_id,
           );
@@ -2960,6 +3125,11 @@ export const App: React.FC = () => {
             attachment: rich.attachment,
           };
           let isBrandNew = false;
+          recentWsMsgIdsRef.current.set(msg.id, Date.now());
+          if (recentWsMsgIdsRef.current.size > 400) {
+            const oldestKey = recentWsMsgIdsRef.current.keys().next().value;
+            if (oldestKey) recentWsMsgIdsRef.current.delete(oldestKey);
+          }
           setMessagesByScope((prev) => {
             const list = prev[uiKey] ?? [];
             if (list.some((m) => m.id === msg.id)) return prev;
@@ -3155,8 +3325,7 @@ export const App: React.FC = () => {
             ];
           });
           if (matchedTempId) {
-            const tid = matchedTempId;
-            setActiveDmId((prev) => (prev === tid ? ev.chat_id : prev));
+            migratePendingDmScope(matchedTempId, ev.chat_id);
           }
           break;
         }
@@ -3573,6 +3742,10 @@ export const App: React.FC = () => {
       joinedVoiceChannelIdRef.current = roomKey;
       setJoinedVoiceChannelId(roomKey);
       playVoiceSound('join');
+      await ensureVoiceIceServers(wireRoom);
+      if (voiceLifecycleEpochRef.current !== myEpoch) {
+        return;
+      }
       const micRes = await voiceRtcRef.current?.joinRoom(wireRoom, currentUserRef.current.runeId, {
         muted: micMuted,
         deafened,
@@ -3634,7 +3807,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [deafened, locale, micMuted, notify, toWireVoiceRoomId],
+    [deafened, ensureVoiceIceServers, locale, micMuted, notify, toWireVoiceRoomId],
   );
 
   useEffect(() => {
@@ -5670,6 +5843,11 @@ export const App: React.FC = () => {
             const pending = pendingDmCreateRef.current.get(meta.dmId);
             if (pending) {
               resolvedChatId = await pending;
+              if (resolvedChatId && isUuid(resolvedChatId)) {
+                migratePendingDmScope(meta.dmId, resolvedChatId);
+                meta.dmId = resolvedChatId;
+                meta.scopeKey = resolvedChatId;
+              }
             }
           }
           evs = await daemonClient.sendCommand(
@@ -6722,6 +6900,7 @@ export const App: React.FC = () => {
     if (daemonClient.isConnected() && cleaned.startsWith('rune://')) {
       const evs = await daemonClient.sendCommand({ type: 'import_rune_link', link: cleaned });
       if (!evs.some((e) => e.type === 'error')) {
+        recentlyDeletedFriendIdsRef.current.clear();
         await hydrateFromDaemon();
         notify(t('toastContactAdded'));
         return contactsRef.current[0] ?? null;
@@ -6758,12 +6937,14 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteDmChat = (chat: DirectChat) => {
+    recentlyDeletedDmIdsRef.current.set(chat.id, Date.now() + 8000);
     if (daemonClient.isConnected() && chat.peerRuneId && isHex64(chat.peerRuneId)) {
       const peerRune = chat.peerRuneId;
       const pendingCreate = pendingDmCreateRef.current.get(chat.id);
       if (pendingCreate) {
         void pendingCreate.then((resolvedId) => {
           if (resolvedId && isUuid(resolvedId)) {
+            recentlyDeletedDmIdsRef.current.set(resolvedId, Date.now() + 8000);
             void daemonClient.sendCommand({
               type: 'delete_dm_chat',
               peer: peerRune,
@@ -6870,7 +7051,7 @@ export const App: React.FC = () => {
                 }
                 return [{ ...optimisticChat, id: realId, title: created.title ?? optimisticChat.title }, ...prev];
               });
-              setActiveDmId((prev) => (prev === tempId ? realId : prev));
+              migratePendingDmScope(tempId, realId);
               notify(`${t('toastDmCreated')}: ${contact.petname || contact.displayName}`);
               return realId;
             }
@@ -8285,6 +8466,7 @@ export const App: React.FC = () => {
           notify(t('toastBlocked'));
         }}
         onRemoveFriend={(peerId) => {
+          recentlyDeletedFriendIdsRef.current.set(peerId, Date.now() + 8000);
           if (daemonClient.isConnected() && isHex64(peerId)) {
             void daemonClient.sendCommand({ type: 'remove_friend', peer: peerId });
           }
@@ -8293,6 +8475,9 @@ export const App: React.FC = () => {
               .filter((c) => c.peerId === peerId || c.peerRuneId === peerId)
               .map((c) => c.id),
           );
+          for (const rid of removedIds) {
+            recentlyDeletedDmIdsRef.current.set(rid, Date.now() + 8000);
+          }
           setContacts((prev) => prev.filter((c) => c.id !== peerId && c.runeId !== peerId));
           setDmChats((prev) => prev.filter((c) => c.peerId !== peerId && c.peerRuneId !== peerId));
           setMessagesByScope((prev) => {
@@ -8779,21 +8964,50 @@ export const App: React.FC = () => {
             notify(t('toastWipePolicySaved'));
           }}
           onDeleteAccount={async (deleteEverywhere, confirmPassword) => {
-            if (daemonClient.isConnected()) {
-              const evs = await daemonClient.sendCommand({
-                type: 'delete_account',
-                delete_everywhere: deleteEverywhere,
-                delete_guild_messages: deleteEverywhere,
-                confirm_password: confirmPassword,
-              });
-              if (evs.some((e) => e.type === 'error')) return;
-              resetSessionState();
-              await refreshLocalProfiles();
-            } else {
-              resetSessionState();
+            try {
+              if (daemonClient.isConnected()) {
+                const evs = await daemonClient.sendCommand(
+                  {
+                    type: 'delete_account',
+                    delete_everywhere: deleteEverywhere,
+                    delete_guild_messages: deleteEverywhere,
+                    confirm_password: confirmPassword,
+                  },
+                  { silent: true, timeoutMs: 12_000 },
+                );
+                const err = evs.find((e) => e.type === 'error');
+                if (err && err.type === 'error') {
+                  const errMsg =
+                    err.code === 'invalid_password'
+                      ? locale === 'en'
+                        ? 'Incorrect device password'
+                        : 'Неверный пароль устройства'
+                      : err.message ||
+                        (locale === 'en' ? 'Failed to delete account' : 'Не удалось удалить аккаунт');
+                  notify(errMsg);
+                  return { ok: false, error: errMsg };
+                }
+                setProfileOverlaySection(null);
+                resetSessionState();
+                setLocked(true);
+                await refreshLocalProfiles();
+              } else {
+                setProfileOverlaySection(null);
+                resetSessionState();
+                setLocked(true);
+              }
+              notify(deleteEverywhere ? t('toastDeletedEverywhere') : t('toastDeletedLocal'));
+              return { ok: true };
+            } catch (e) {
+              const errMsg =
+                e instanceof Error
+                  ? e.message
+                  : locale === 'en'
+                    ? 'Account deletion failed'
+                    : 'Ошибка при удалении аккаунта';
+              notify(errMsg);
+              return { ok: false, error: errMsg };
             }
-            setLocked(true);
-            notify(deleteEverywhere ? t('toastDeletedEverywhere') : t('toastDeletedLocal'));
           }}
           onConnectDaemon={(cfg) => handleConnectDaemon(cfg, false)}
           onDisconnectDaemon={handleDisconnectDaemon}

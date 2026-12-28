@@ -13,7 +13,7 @@ use crate::{
     ids::{ChannelId, ChatId, GroupId, GuildId, MessageId, NodeEndpoint, NodeId, RoleId, RuneId},
     message::{ForwardMeta, LinkPreview, MentionTarget, ReceiptStatus, VoiceMessageMeta},
     privacy::{PrivacyLevel, WipePolicy},
-    voice::VoiceState,
+    voice::{IceServerCredential, VoiceState},
 };
 
 /// IPC contract version exchanged on handshake between GUI (`apps/web`, `apps/desktop`) and `rune-daemon`.
@@ -523,6 +523,13 @@ pub enum ClientCommand {
         #[serde(default)]
         node: Option<NodeEndpoint>,
     },
+    /// Fetches ephemeral STUN/TURN ICE server credentials from connected `rune-node`s.
+    GetVoiceIceServers {
+        #[serde(default)]
+        room_id: Option<String>,
+        #[serde(default)]
+        node: Option<NodeEndpoint>,
+    },
     SendGuildMessage {
         guild_id: GuildId,
         channel_id: ChannelId,
@@ -747,6 +754,9 @@ pub enum DaemonEvent {
     CallSignals {
         room_id: Option<String>,
         signals: Vec<CallSignalPacket>,
+    },
+    VoiceIceServers {
+        servers: Vec<IceServerCredential>,
     },
     GuildWelcomeReceived {
         sender: RuneId,

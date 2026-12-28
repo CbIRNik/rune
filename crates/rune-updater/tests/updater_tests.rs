@@ -27,6 +27,12 @@ fn semver_ordering_and_anti_downgrade_checks() {
     assert!(SemVer::parse("v0.1.2").unwrap() > SemVer::parse("0.1.1").unwrap());
     assert!(SemVer::parse("1.0.0").unwrap() > SemVer::parse("1.0.0-rc.1").unwrap());
     assert!(SemVer::parse("0.1.2-beta.2").unwrap() > SemVer::parse("0.1.2-beta.1").unwrap());
+    assert!(SemVer::parse("0.1.24-canary.1").unwrap().is_prerelease());
+    assert!(!SemVer::parse("0.1.24").unwrap().is_prerelease());
+    assert!(SemVer::parse("0.1.24-canary.1").unwrap() > SemVer::parse("0.1.23").unwrap());
+    assert!(SemVer::parse("0.1.24-canary.10").unwrap() > SemVer::parse("0.1.24-canary.2").unwrap());
+    assert!(SemVer::parse("0.1.24").unwrap() > SemVer::parse("0.1.24-canary.10").unwrap());
+    assert!(SemVer::parse("0.1.24-canary.2").unwrap() > SemVer::parse("0.1.24-canary.1").unwrap());
     assert!(SemVer::parse("not-a-ver").is_err());
 }
 

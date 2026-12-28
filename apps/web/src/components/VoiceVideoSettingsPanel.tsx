@@ -730,15 +730,14 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                 {locale === 'en'
-                  ? 'Forces all WebRTC voice/video media through your TURN server so call peers never see your real IP.'
-                  : 'Пускает весь медиатрафик WebRTC строго через ваш TURN-сервер, чтобы участники звонка не видели ваш реальный IP.'}
+                  ? 'Forces all WebRTC voice/video media through built-in rune-node TURN (or your custom TURN above) so call peers never see your real IP.'
+                  : 'Пускает весь медиатрафик WebRTC через встроенный TURN подключённой ноды (или ваш TURN выше), чтобы участники звонка не видели ваш реальный IP.'}
               </div>
             </div>
             <button
               type="button"
               className={settings.forceTurnRelay ? 'btn-primary' : 'btn-ghost'}
               style={{ height: 30, fontSize: 12, flexShrink: 0 }}
-              disabled={!turnUrl.trim() && !settings.turnServerUrl}
               onClick={() => onChange({ forceTurnRelay: !settings.forceTurnRelay })}
             >
               {settings.forceTurnRelay ? t('on') : t('off')}

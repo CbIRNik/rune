@@ -23,14 +23,20 @@ jobs:
     outputs:
       tag: ${{ steps.vars.outputs.tag }}
       version: ${{ steps.vars.outputs.version }}
+      is_canary: ${{ steps.vars.outputs.is_canary }}
     steps:
       - id: vars
         shell: bash
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"
+          IS_CANARY="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_CANARY="true"
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_canary=${IS_CANARY}" >> "$GITHUB_OUTPUT"
 
   build-web:
     needs: meta
@@ -267,38 +273,53 @@ jobs:
           sha256sum -- *.dmg *.deb *.tar.gz *.zip *.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Sign latest.json manifest (when RUNE_RELEASE_SIGNING_KEY secret is configured)
+      - name: Sign release manifest (when RUNE_RELEASE_SIGNING_KEY secret is configured)
         env:
           RUNE_RELEASE_SIGNING_KEY: ${{ secrets.RUNE_RELEASE_SIGNING_KEY }}
           TAG: ${{ needs.meta.outputs.tag }}
           VER: ${{ needs.meta.outputs.version }}
+          IS_CANARY: ${{ needs.meta.outputs.is_canary }}
         run: |
           if [ -z "$RUNE_RELEASE_SIGNING_KEY" ]; then
-            echo "RUNE_RELEASE_SIGNING_KEY secret not set — sign latest.json offline via 'rune sign-release' (ARCHITECTURE.md §11.2)."
+            echo "RUNE_RELEASE_SIGNING_KEY secret not set — sign manifest offline via 'rune sign-release' (ARCHITECTURE.md §11.2)."
             exit 0
           fi
           mkdir -p /tmp/rune-signer
           tar -xzf "release-assets/Rune-${VER}-linux-x86_64.tar.gz" -C /tmp/rune-signer
           SIGNER_BIN="$(find /tmp/rune-signer -maxdepth 2 -type f -name rune | head -n 1)"
           chmod +x "$SIGNER_BIN"
+          MANIFEST_NAME="latest.json"
+          if [ "$IS_CANARY" = "true" ]; then
+            MANIFEST_NAME="canary.json"
+          fi
           "$SIGNER_BIN" sign-release \
             --version "$VER" \
             --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
             --artifacts-dir release-assets \
             --changelog "Rune ${TAG} — hybrid GitHub + P2P auto-update release" \
-            --out release-assets/latest.json
-          cat release-assets/latest.json | head -n 30
+            --out "release-assets/${MANIFEST_NAME}"
+          head -n 30 "release-assets/${MANIFEST_NAME}"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.meta.outputs.tag }}
           VER: ${{ needs.meta.outputs.version }}
+          IS_CANARY: ${{ needs.meta.outputs.is_canary }}
         run: |
-          cat > release-notes.md << EOF
-          ## Rune ${TAG}
+          TITLE="Rune ${TAG}"
+          PRERELEASE_FLAG=""
+          HEADER_NOTE="Релиз децентрализованного E2EE-мессенджера **Rune**."
+          if [ "$IS_CANARY" = "true" ]; then
+            TITLE="Rune ${TAG} (Canary)"
+            PRERELEASE_FLAG="--prerelease"
+            HEADER_NOTE="Тестовая **Canary**-сборка децентрализованного E2EE-мессенджера **Rune**. Не затрагивает стабильный канал \`latest.json\`."
+          fi
 
-          Первый мультиплатформенный релиз децентрализованного E2EE-мессенджера **Rune**.
+          cat > release-notes.md << EOF
+          ## ${TITLE}
+
+          ${HEADER_NOTE}
 
           ### Файлы релиза
           - **macOS (Universal — Apple Silicon + Intel):** \`Rune-${VER}-macos-universal.dmg\`
@@ -311,19 +332,26 @@ jobs:
           - **Android (ARM64 APK — без Google Play):** \`Rune-${VER}-android-arm64.apk\`
           - **Universal (Cross-Platform Web UI + Runner):** \`Rune-${VER}-universal.tar.gz\` / \`Rune-${VER}-universal.zip\`
           - **Контрольные суммы:** \`SHA256SUMS.txt\`
-
-          ### Основные возможности
-          - Аккаунты по BIP-39 сид-фразе («Перворуна») без почты и телефонов, персональные 3D-кристаллы (\`WebGL2\`) и руны устройств.
-          - 4 уровня приватности ЛС (\`Common\`, \`Shadow\`, \`Secret\`, \`Super Secret\`), OpenMLS гильдии и групповые чаты.
-          - Встроенные \`rune-daemon\` (Argon2id + SQLite WAL + \`iroh\` P2P) и локальная \`rune-node\` сразу из коробки.
-          - Захват экрана с настройкой качества, адаптивные голосовые пресеты, RU/EN интерфейс.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --notes-file release-notes.md
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md $PRERELEASE_FLAG
           else
             gh release create "$TAG" release-assets/* \
-              --title "Rune ${TAG}" \
-              --notes-file release-notes.md
+              --title "$TITLE" \
+              --notes-file release-notes.md \
+              $PRERELEASE_FLAG
+          fi
+
+          if [ "$IS_CANARY" = "true" ] && [ -f release-assets/canary.json ]; then
+            if gh release view canary >/dev/null 2>&1; then
+              gh release upload canary release-assets/canary.json --clobber
+              gh release edit canary --title "Rune Canary Channel (${TAG})" --prerelease
+            else
+              gh release create canary release-assets/canary.json \
+                --title "Rune Canary Channel (${TAG})" \
+                --notes "Rolling pointer for opted-in Canary testers (currently ${TAG})." \
+                --prerelease
+            fi
           fi

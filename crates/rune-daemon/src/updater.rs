@@ -602,12 +602,18 @@ async fn execute_check_for_updates_inner(ctx: UpdateExecutionContext) -> CheckUp
         }
     }
 
-    // Select the highest valid SemVer manifest across all sources
+    // Select the highest valid SemVer manifest across all sources.
+    // Stable channel (`custom_manifest_url == None`) strictly ignores pre-release / Canary manifests
+    // even if received from local cache, P2P peers, or node mirrors.
+    let allow_prerelease = ctx.settings.custom_manifest_url.is_some();
     let mut best: Option<(SemVer, ReleaseManifest, UpdateDeliveryChannel, String)> = None;
     for (manifest, ch, kid) in candidates {
         let Ok(ver) = manifest.parsed_version() else {
             continue;
         };
+        if ver.is_prerelease() && !allow_prerelease {
+            continue;
+        }
         let is_better = match &best {
             None => true,
             Some((best_ver, _, _, _)) => ver > *best_ver,
@@ -640,11 +646,12 @@ async fn execute_check_for_updates_inner(ctx: UpdateExecutionContext) -> CheckUp
         };
     };
 
-    // Persist verified manifest into our local cache, and gossip asynchronously in the background
+    // Persist verified manifest into our local cache, and gossip stable releases asynchronously.
+    // Never gossip pre-release (Canary) manifests to shared rune-node mirrors so Stable users stay isolated.
     let _ = ctx
         .cache
         .save_verified_manifest(&manifest, &ctx.trusted_keys);
-    if !ctx.nodes.is_empty() {
+    if !best_ver.is_prerelease() && !ctx.nodes.is_empty() {
         let bg_nodes = ctx.nodes.clone();
         let bg_client = ctx.node_client.clone();
         let bg_manifest = manifest.clone();

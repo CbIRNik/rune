@@ -83,6 +83,29 @@ shasum -a 256 -c SHA256SUMS.txt
 
 ## Multi-call CLI и Self-Hosted нода
 
+### Установка серверной ноды в 1 команду (Linux VPS)
+
+Скрипт [install-rune-node.sh](scripts/install-rune-node.sh) сам скачает подписанный бинарник `rune-node`, настроит `/etc/rune-node/node.toml`, откроет нужные порты в `ufw` / `firewalld` / `iptables` (не затрагивая существующие правила), поднимет `systemd`-сервис со встроенным **STUN/TURN-релеем** (отдельный `coturn` не нужен) и включит автообновление:
+
+```bash
+# Публичная нода (HTTP/WS + iroh QUIC + встроенный STUN/TURN)
+curl -fsSL https://raw.githubusercontent.com/CbIRNik/rune/main/scripts/install-rune-node.sh | sudo bash -s -- --public
+
+# Приватная нода (например, в Tailscale или для своей гильдии)
+curl -fsSL https://raw.githubusercontent.com/CbIRNik/rune/main/scripts/install-rune-node.sh | sudo bash -s -- --private --owner <RUNE_ID_HEX>
+```
+
+Используемые порты ноды (скрипт открывает автоматически, если на сервере включён фаервол):
+
+| Порт | Протокол | Назначение |
+| --- | --- | --- |
+| `8445` | `TCP` | HTTP/WS API (`node.listen_http`) |
+| `3340` | `UDP` | Прямой `iroh` QUIC транспорт (`node.listen_quic`) |
+| `3478` | `UDP` | Встроенный STUN/TURN для WebRTC-звонков (`turn.listen_udp`) |
+| `49152–50151` | `UDP` | Диапазон медиа-ретрансляции TURN (`turn.min_port..=max_port`) |
+
+### Multi-call CLI
+
 Бинарник `rune` работает в трёх режимах:
 
 ```bash
@@ -93,7 +116,7 @@ rune node run --config ./node.toml
 sudo rune-node update     # Обновление серверной ноды 1 командой (Ed25519 + BLAKE3 + бэкап SQLite)
 ```
 
-После `rune node init` генерируется ссылка `rune://node/...`, которую можно добавить в **Подключённые ноды** (иконка сервера в левой панели) по ссылке или прямому адресу `http://<ip>:8445`. Для автоматического обновления ноды включите `auto_update = true` в `node.toml` или используйте `rune-node-update.timer`.
+После установки генерируется ссылка `rune://node/...`, которую можно добавить в **Подключённые ноды** (иконка сервера в левой панели) по ссылке или прямому адресу `http://<ip>:8445`. Для автоматического обновления ноды используется `rune-node-update.timer` (или `auto_update = true` в `node.toml`).
 
 ---
 

@@ -1279,24 +1279,53 @@ async fn dispatch_command_inner(
                 let eng = engine.lock().await;
                 eng.prepare_send_call_signal(room_id, target, signal_json, node)?
             };
-            let futs = prep.nodes.into_iter().map(|n| {
-                let c = prep.node_client.clone();
-                let rid = prep.room_id.clone();
-                let sig = prep.signal_json.clone();
-                let id_copy = rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
-                async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(3),
-                        c.post_call_signal(&n, &id_copy, &rid, &prep.target, &sig),
-                    )
-                    .await
-                }
-            });
+            let active_nodes: Vec<_> = prep
+                .nodes
+                .iter()
+                .filter(|n| !prep.node_client.is_in_backoff(n))
+                .cloned()
+                .collect();
+            let target_nodes = if active_nodes.is_empty() {
+                prep.nodes
+            } else {
+                active_nodes
+            };
+            let mut in_flight: futures_util::stream::FuturesUnordered<_> = target_nodes
+                .into_iter()
+                .map(|n| {
+                    let c = prep.node_client.clone();
+                    let rid = prep.room_id.clone();
+                    let sig = prep.signal_json.clone();
+                    let id_copy =
+                        rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                    async move {
+                        let res = tokio::time::timeout(
+                            Duration::from_millis(1800),
+                            c.post_call_signal(&n, &id_copy, &rid, &prep.target, &sig),
+                        )
+                        .await;
+                        if res.is_err() {
+                            c.note_timeout_for_node(&n);
+                        }
+                        res
+                    }
+                })
+                .collect();
             let mut delivered_any = false;
             let mut last_err = None;
-            for res in futures_util::future::join_all(futs).await {
+            while let Some(res) = in_flight.next().await {
                 match res {
-                    Ok(Ok(())) => delivered_any = true,
+                    Ok(Ok(())) => {
+                        delivered_any = true;
+                        // Return immediately once the first healthy node accepts the signal;
+                        // drain secondary replicas in background so dead nodes NEVER stall calls!
+                        if !in_flight.is_empty() {
+                            tokio::spawn(async move {
+                                while in_flight.next().await.is_some() {}
+                            });
+                        }
+                        break;
+                    }
                     Ok(Err(e)) => last_err = Some(e),
                     Err(_) => {}
                 }
@@ -1315,16 +1344,31 @@ async fn dispatch_command_inner(
                 let eng = engine.lock().await;
                 eng.prepare_poll_call_signals(room_id.clone(), node)?
             };
-            let futs = prep.nodes.into_iter().map(|n| {
+            let active_nodes: Vec<_> = prep
+                .nodes
+                .iter()
+                .filter(|n| !prep.node_client.is_in_backoff(n))
+                .cloned()
+                .collect();
+            let target_nodes = if active_nodes.is_empty() {
+                prep.nodes
+            } else {
+                active_nodes
+            };
+            let futs = target_nodes.into_iter().map(|n| {
                 let c = prep.node_client.clone();
                 let rid = prep.room_id.clone();
                 let id_copy = rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
                 async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(3),
+                    let res = tokio::time::timeout(
+                        Duration::from_millis(1800),
                         c.poll_call_signals(&n, &id_copy, rid.as_deref()),
                     )
-                    .await
+                    .await;
+                    if res.is_err() {
+                        c.note_timeout_for_node(&n);
+                    }
+                    res
                 }
             });
             let mut signals = Vec::new();
@@ -1341,21 +1385,83 @@ async fn dispatch_command_inner(
             }
             Ok(vec![DaemonEvent::CallSignals { room_id, signals }])
         }
+        ClientCommand::GetVoiceIceServers { room_id, node } => {
+            let prep = {
+                let eng = engine.lock().await;
+                eng.prepare_poll_call_signals(room_id, node)?
+            };
+            let active_nodes: Vec<_> = prep
+                .nodes
+                .iter()
+                .filter(|n| !prep.node_client.is_in_backoff(n))
+                .cloned()
+                .collect();
+            let target_nodes = if active_nodes.is_empty() {
+                prep.nodes
+            } else {
+                active_nodes
+            };
+            let futs = target_nodes.into_iter().map(|n| {
+                let c = prep.node_client.clone();
+                let rid = prep.room_id.clone();
+                let id_copy =
+                    rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                async move {
+                    let res = tokio::time::timeout(
+                        Duration::from_millis(1800),
+                        c.get_voice_ice_servers(&n, &id_copy, rid.as_deref(), None),
+                    )
+                    .await;
+                    if res.is_err() {
+                        c.note_timeout_for_node(&n);
+                    }
+                    res
+                }
+            });
+            let mut servers = Vec::new();
+            let mut seen = HashSet::new();
+            for res in futures_util::future::join_all(futs).await {
+                if let Ok(Ok(list)) = res {
+                    for entry in list {
+                        let key = entry.urls.join(",");
+                        if !key.is_empty() && seen.insert(key) {
+                            servers.push(entry);
+                        }
+                    }
+                }
+            }
+            Ok(vec![DaemonEvent::VoiceIceServers { servers }])
+        }
         ClientCommand::SyncRoomVoiceStates { room_id, node } => {
             let prep = {
                 let eng = engine.lock().await;
                 eng.prepare_sync_room_voice_states(room_id.clone(), node)?
             };
-            let futs = prep.nodes.into_iter().map(|n| {
+            let active_nodes: Vec<_> = prep
+                .nodes
+                .iter()
+                .filter(|n| !prep.node_client.is_in_backoff(n))
+                .cloned()
+                .collect();
+            let target_nodes = if active_nodes.is_empty() {
+                prep.nodes
+            } else {
+                active_nodes
+            };
+            let futs = target_nodes.into_iter().map(|n| {
                 let c = prep.node_client.clone();
                 let rid = prep.room_id.clone();
                 let id_copy = rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
                 async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(3),
+                    let res = tokio::time::timeout(
+                        Duration::from_millis(1800),
                         c.get_room_voice_states(&n, &id_copy, &rid),
                     )
-                    .await
+                    .await;
+                    if res.is_err() {
+                        c.note_timeout_for_node(&n);
+                    }
+                    res
                 }
             });
             let mut by_user: HashMap<rune_proto::RuneId, rune_proto::VoiceState> = HashMap::new();
@@ -2434,6 +2540,12 @@ async fn dispatch_locked_command(
         ClientCommand::PollCallSignals { room_id, node } => {
             let signals = eng.poll_call_signals(room_id.as_deref(), node).await?;
             Ok(vec![DaemonEvent::CallSignals { room_id, signals }])
+        }
+        ClientCommand::GetVoiceIceServers { room_id, node } => {
+            let servers = eng
+                .get_voice_ice_servers(room_id.as_deref(), node)
+                .await?;
+            Ok(vec![DaemonEvent::VoiceIceServers { servers }])
         }
         ClientCommand::SendGuildMessage {
             guild_id,

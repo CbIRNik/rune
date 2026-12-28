@@ -710,54 +710,96 @@ impl PluginManager {
         binary_path: &Path,
         safe_url: &str,
     ) -> Result<ExtractedYoutubeAudio, DaemonError> {
-        let mut cmd = self.build_isolated_command(binary_path);
         // On macOS WKWebView (WebKit/CoreAudio), M4A/AAC routes cleanly through
         // `MediaElementAudioSourceNode` -> WebRTC, whereas WebM/Opus can bypass Web Audio
         // and stream silence to remote listeners.
         #[cfg(target_os = "macos")]
-        let format_selector = "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=webm]/bestaudio/best";
+        let format_selector =
+            "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio[ext=webm]/bestaudio/best";
         #[cfg(not(target_os = "macos"))]
         let format_selector = "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best";
 
-        cmd.args([
-            "--no-playlist",
-            "--no-warnings",
-            "--no-cache-dir",
-            "--ignore-config",
-            "--dump-single-json",
-            "-f",
-            format_selector,
-            "--",
-            safe_url,
-        ]);
+        // Optional user-provided Netscape cookies file inside the plugin directory
+        // (`<plugins_dir>/youtube-ytdlp/cookies.txt`) for IPs/VPNs gated by YouTube sign-in.
+        let cookies_path = self.ytdlp_dir().join("cookies.txt");
+        let has_cookies = cookies_path.is_file();
 
-        let output = tokio::time::timeout(
-            Duration::from_secs(YTDLP_RESOLVE_TIMEOUT_SECS),
-            cmd.output(),
-        )
-        .await
-        .map_err(|_| {
-            DaemonError::Network("Таймаут резолва YouTube-ссылки (yt-dlp > 20 с)".into())
-        })?
-        .map_err(DaemonError::Io)?;
+        // Try mobile/TV player clients first (`android_vr`, `ios`, `tv`) which avoid the desktop
+        // web PO-token / bot-check gate on most residential and VPN IPs, falling back to
+        // `mweb`/`web_safari` if a specific video restricts those clients.
+        let client_profiles = [
+            "youtube:player_client=android_vr,ios,tv",
+            "youtube:player_client=mweb,web_safari,web_embedded",
+        ];
 
-        if !output.status.success() {
+        let mut last_stderr = String::new();
+        for (attempt_idx, extractor_args) in client_profiles.iter().enumerate() {
+            let mut cmd = self.build_isolated_command(binary_path);
+            cmd.args([
+                "--no-playlist",
+                "--no-warnings",
+                "--no-cache-dir",
+                "--ignore-config",
+                "--dump-single-json",
+                "--extractor-args",
+                extractor_args,
+                "-f",
+                format_selector,
+            ]);
+            if has_cookies {
+                cmd.arg("--cookies").arg(&cookies_path);
+            }
+            cmd.arg("--").arg(safe_url);
+
+            let per_attempt_secs = if attempt_idx == 0 {
+                YTDLP_RESOLVE_TIMEOUT_SECS.min(16)
+            } else {
+                12
+            };
+            let output = match tokio::time::timeout(
+                Duration::from_secs(per_attempt_secs),
+                cmd.output(),
+            )
+            .await
+            {
+                Ok(Ok(out)) => out,
+                Ok(Err(io_err)) => return Err(DaemonError::Io(io_err)),
+                Err(_) => {
+                    last_stderr = "yt-dlp timed out".into();
+                    continue;
+                }
+            };
+
+            if output.status.success() {
+                let json: serde_json::Value =
+                    serde_json::from_slice(&output.stdout).map_err(|e| {
+                        DaemonError::InvalidState(format!("invalid JSON output from yt-dlp: {e}"))
+                    })?;
+                if let Ok(extracted) = extract_audio_from_ytdlp_json(&json) {
+                    return Ok(extracted);
+                }
+            }
+
             let stderr = String::from_utf8_lossy(&output.stderr);
             let brief = stderr
                 .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("yt-dlp exited with non-zero status");
-            return Err(DaemonError::Network(format!(
-                "yt-dlp error: {}",
-                truncate_chars(brief.trim(), 240)
-            )));
+            last_stderr = brief.trim().to_string();
         }
 
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| {
-            DaemonError::InvalidState(format!("invalid JSON output from yt-dlp: {e}"))
-        })?;
-        extract_audio_from_ytdlp_json(&json)
+        let lower = last_stderr.to_ascii_lowercase();
+        if lower.contains("not a bot") || lower.contains("sign in to confirm") {
+            return Err(DaemonError::Network(format!(
+                "YouTube временно ограничил этот IP/VPN (требует вход). Попробуйте сменить VPN/сеть или положите Netscape cookies.txt в {}",
+                cookies_path.display()
+            )));
+        }
+        Err(DaemonError::Network(format!(
+            "yt-dlp error: {}",
+            truncate_chars(&last_stderr, 240)
+        )))
     }
 }
 

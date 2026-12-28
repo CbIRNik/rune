@@ -10,8 +10,8 @@ use reqwest::{Client, StatusCode, header::HeaderMap, redirect};
 use rune_core::{CoreError, keys::IdentityKeyPair, traits::Transport};
 use rune_proto::{
     AccountTombstone, BlobId, CallSignalPacket, Envelope, EnvelopeDelete, ExploreGuildEntry,
-    GuildConfig, GuildId, Hash32, KnockRequest, MessageId, NodeAccessTicket, NodeEndpoint, NodeId,
-    ProfileVaultBlob, PublicKeyBytes, RuneId, UserProfileCard, VoiceState,
+    GuildConfig, GuildId, Hash32, IceServerCredential, KnockRequest, MessageId, NodeAccessTicket,
+    NodeEndpoint, NodeId, ProfileVaultBlob, PublicKeyBytes, RuneId, UserProfileCard, VoiceState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,10 @@ pub struct RemoteNodeInfo {
     pub max_guilds: u32,
     #[serde(default)]
     pub mirror_releases: bool,
+    #[serde(default)]
+    pub turn_enabled: bool,
+    #[serde(default)]
+    pub turn_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -108,8 +112,8 @@ impl Default for NodeHttpClient {
 impl NodeHttpClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .connect_timeout(Duration::from_millis(2500))
-            .timeout(Duration::from_secs(8))
+            .connect_timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_secs(6))
             .pool_max_idle_per_host(8)
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
@@ -131,30 +135,31 @@ impl NodeHttpClient {
         }
     }
 
-    fn check_backoff(&self, base: &str) -> Result<(), DaemonError> {
+    /// Returns `true` if `node`'s base URL is currently in exponential cooldown after a recent
+    /// connect failure or timeout (lets hot-path callers skip dead/blackholed IPs in 0 ms).
+    pub fn is_in_backoff(&self, node: &NodeEndpoint) -> bool {
+        let Ok(base) = Self::base_url(node) else {
+            return true;
+        };
         let now = Instant::now();
-        // Keep failure count so the next immediate failure continues escalating; cleared on success.
-        if let Ok(map) = self.unreachable_until.lock()
-            && let Some(&st) = map.get(base)
-            && now < st.until
-        {
-            return Err(DaemonError::Network(
-                "node temporarily unreachable (cooldown)".into(),
-            ));
-        }
-        Ok(())
+        self.unreachable_until
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&base).copied())
+            .is_some_and(|st| now < st.until)
     }
 
-    fn note_reachable(&self, base: &str) {
+    /// Records an external caller timeout (`tokio::time::timeout`) against `node` so an
+    /// unreachable IP (e.g. a private Tailnet node when VPN is off) immediately enters cooldown.
+    pub fn note_timeout_for_node(&self, node: &NodeEndpoint) {
+        let Ok(base) = Self::base_url(node) else {
+            return;
+        };
+        self.record_failure(&base);
+    }
+
+    fn record_failure(&self, base: &str) {
         if let Ok(mut map) = self.unreachable_until.lock() {
-            map.remove(base);
-        }
-    }
-
-    fn note_transport_err(&self, base: &str, err: &reqwest::Error) -> DaemonError {
-        if (err.is_connect() || err.is_timeout())
-            && let Ok(mut map) = self.unreachable_until.lock()
-        {
             if map.len() >= MAX_BACKOFF_ENTRIES && !map.contains_key(base) {
                 let now = Instant::now();
                 map.retain(|_, s| s.until > now);
@@ -180,6 +185,32 @@ impl NodeHttpClient {
                     until: Instant::now() + Duration::from_secs(secs),
                 },
             );
+        }
+    }
+
+    fn check_backoff(&self, base: &str) -> Result<(), DaemonError> {
+        let now = Instant::now();
+        // Keep failure count so the next immediate failure continues escalating; cleared on success.
+        if let Ok(map) = self.unreachable_until.lock()
+            && let Some(&st) = map.get(base)
+            && now < st.until
+        {
+            return Err(DaemonError::Network(
+                "node temporarily unreachable (cooldown)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn note_reachable(&self, base: &str) {
+        if let Ok(mut map) = self.unreachable_until.lock() {
+            map.remove(base);
+        }
+    }
+
+    fn note_transport_err(&self, base: &str, err: &reqwest::Error) -> DaemonError {
+        if err.is_connect() || err.is_timeout() {
+            self.record_failure(base);
         }
         DaemonError::Network(err.to_string())
     }
@@ -749,6 +780,49 @@ impl NodeHttpClient {
             &path_and_query,
             &[],
             None,
+            true,
+        )?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
+        let resp = Self::check_status(resp).await?;
+        resp.json()
+            .await
+            .map_err(|e| DaemonError::Network(e.to_string()))
+    }
+
+    /// Fetches short-lived STUN/TURN ICE server credentials from a `rune-node`'s embedded TURN server.
+    pub async fn get_voice_ice_servers(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        room_id: Option<&str>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<Vec<IceServerCredential>, DaemonError> {
+        let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
+        let path = "/v1/voice/ice";
+        let mut url = reqwest::Url::parse(&format!("{base}{path}"))
+            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        if let Some(rid) = room_id {
+            url.query_pairs_mut().append_pair("room_id", rid);
+        }
+        let path_and_query = match url.query() {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_string(),
+        };
+        let headers = Self::signed_headers_with_query(
+            identity,
+            "GET",
+            path,
+            &path_and_query,
+            &[],
+            ticket,
             true,
         )?;
         let resp = self

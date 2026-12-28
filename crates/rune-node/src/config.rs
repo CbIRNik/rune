@@ -194,6 +194,56 @@ impl Default for RelaySection {
     }
 }
 
+/// Embedded pure-Rust RFC 5389/5766/8489 STUN + TURN WebRTC media relay configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnSection {
+    /// Enable embedded STUN/TURN media relay when `relay.mode != off` and a public host/IP is known.
+    pub enabled: bool,
+    /// UDP bind address for STUN/TURN signaling and media framing (default: `"0.0.0.0:3478"`).
+    pub listen_udp: String,
+    /// Optional explicit IP advertised in `XOR-RELAYED-ADDRESS`.
+    /// When omitted, automatically inferred/resolved from `node.public_api_url`.
+    pub public_ip: Option<String>,
+    /// Optional public hostname or IP advertised in `stun:`/`turn:` URIs returned by `/v1/voice/ice`.
+    /// Defaults to `public_ip` or the host extracted from `node.public_api_url`.
+    pub public_host: Option<String>,
+    /// Optional public UDP port advertised in `stun:`/`turn:` URIs (defaults to the bound port of `listen_udp`).
+    pub public_port: Option<u16>,
+    /// STUN/TURN authentication realm (RFC 8489).
+    pub realm: String,
+    /// Minimum UDP port for allocated TURN peer relays.
+    pub min_port: u16,
+    /// Maximum UDP port (inclusive) for allocated TURN peer relays.
+    pub max_port: u16,
+    /// Maximum concurrent TURN allocations permitted on this node.
+    pub max_allocations: u32,
+    /// Lifetime in seconds for ephemeral HMAC-SHA1 TURN credentials issued via `/v1/voice/ice`.
+    pub credential_ttl_secs: u64,
+    /// Whether TURN may relay packets to RFC1918 / Tailscale (`100.64.0.0/10`) private peer IPs.
+    /// Defaults to `false` on public nodes (anti-SSRF) and `true` on private nodes (LAN/Tailscale).
+    /// Loopback (`127.0.0.0/8`, `::1`) and link-local addresses are ALWAYS blocked.
+    pub allow_private_peers: Option<bool>,
+}
+
+impl Default for TurnSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_udp: "0.0.0.0:3478".into(),
+            public_ip: None,
+            public_host: None,
+            public_port: None,
+            realm: "rune".into(),
+            min_port: 49152,
+            max_port: 50151,
+            max_allocations: 256,
+            credential_ttl_secs: 43200,
+            allow_private_peers: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StorageSection {
@@ -238,6 +288,7 @@ pub struct NodeConfig {
     pub limits: LimitsSection,
     pub relay: RelaySection,
     pub storage: StorageSection,
+    pub turn: TurnSection,
 }
 
 impl NodeConfig {
@@ -295,6 +346,28 @@ impl NodeConfig {
                 "storage.pow_difficulty must be <= 28".into(),
             ));
         }
+        if self.turn.enabled {
+            if self.turn.min_port == 0 || self.turn.max_port < self.turn.min_port {
+                return Err(NodeError::Config(
+                    "turn.min_port/max_port must define a valid non-zero port range".into(),
+                ));
+            }
+            if self.turn.max_allocations == 0 {
+                return Err(NodeError::Config(
+                    "turn.max_allocations must be at least 1".into(),
+                ));
+            }
+            if self.turn.credential_ttl_secs < 60 {
+                return Err(NodeError::Config(
+                    "turn.credential_ttl_secs must be at least 60".into(),
+                ));
+            }
+            if self.turn.realm.trim().is_empty() || self.turn.realm.chars().count() >= 128 {
+                return Err(NodeError::Config(
+                    "turn.realm must be 1..128 characters".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -342,6 +415,12 @@ impl NodeConfig {
             || matches!(self.storage.mode, StorageMode::Public)
     }
 
+    pub fn effective_turn_allow_private_peers(&self) -> bool {
+        self.turn
+            .allow_private_peers
+            .unwrap_or(!self.is_public_node())
+    }
+
     pub fn to_endpoint(&self, node_id: NodeId) -> NodeEndpoint {
         let advertised_quic = advertise_quic_addr(
             &self.node.listen_quic,
@@ -356,30 +435,43 @@ impl NodeConfig {
     }
 }
 
+/// Extracts the host (unbracketed IPv4/IPv6 or domain name) from an HTTP(S) URL.
+pub(crate) fn extract_host_from_url(raw_url: &str) -> Option<String> {
+    let stripped = raw_url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw_url.trim().strip_prefix("http://"))
+        .unwrap_or(raw_url.trim());
+    let authority = stripped.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let clean = host.trim();
+    if clean.is_empty() || clean == "0.0.0.0" || clean == "::" {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
 /// Replaces wildcard bind hosts (`0.0.0.0:<port>` / `[::]:<port>`) with the public host
 /// parsed from `public_api_url` so exported `rune://node/...` links carry a reachable QUIC address.
 fn advertise_quic_addr(listen_quic: &str, public_api_url: Option<&str>) -> String {
     let port = listen_quic
         .strip_prefix("0.0.0.0:")
         .or_else(|| listen_quic.strip_prefix("[::]:"));
-    if let (Some(port_str), Some(api)) = (port, public_api_url) {
-        let stripped = api
-            .trim()
-            .strip_prefix("https://")
-            .or_else(|| api.trim().strip_prefix("http://"))
-            .unwrap_or(api.trim());
-        let authority = stripped.split('/').next().unwrap_or("");
-        let host = if authority.starts_with('[') {
-            authority
-                .find(']')
-                .map(|i| &authority[..=i])
-                .unwrap_or("")
-        } else {
-            authority.split(':').next().unwrap_or("")
-        };
-        if !host.is_empty() && host != "0.0.0.0" {
-            return format!("{host}:{port_str}");
+    if let (Some(port_str), Some(api)) = (port, public_api_url)
+        && let Some(host) = extract_host_from_url(api)
+    {
+        if host.contains(':') {
+            return format!("[{host}]:{port_str}");
         }
+        return format!("{host}:{port_str}");
     }
     listen_quic.to_string()
 }

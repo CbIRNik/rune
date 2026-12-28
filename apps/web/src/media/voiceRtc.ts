@@ -265,9 +265,6 @@ interface PeerSlot {
 const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun.nextcloud.com:443' },
-  { urls: 'stun:stun.stunprotocol.org:3478' },
 ];
 
 const AUDIO_SINK_ID = 'rune-rtc-audio-sink';
@@ -431,6 +428,7 @@ export class VoiceRtcManager {
   private onMusicStateFn?: (senderId: string, state: MusicRoomState | null) => void;
   private onMusicVolumeFn?: (senderId: string, volume: number) => void;
   private onMusicCommandFn?: (senderId: string, cmd: MusicControlCommand) => void;
+  private nodeIceServers: RTCIceServer[] = [];
 
   constructor(opts: {
     sendSignal: (roomId: string, targetPeerId: string, signalJson: string) => void;
@@ -462,6 +460,10 @@ export class VoiceRtcManager {
     return this.roomId;
   }
 
+  public setNodeIceServers(servers: RTCIceServer[]): void {
+    this.nodeIceServers = servers;
+  }
+
   public setMediaSettings(next: MediaDeviceSettings): void {
     const prev = this.mediaSettings;
     this.mediaSettings = { ...next };
@@ -491,13 +493,25 @@ export class VoiceRtcManager {
     const turnUrl = this.mediaSettings.turnServerUrl?.trim();
     const forceRelay = Boolean(this.mediaSettings.forceTurnRelay);
     const iceServers: RTCIceServer[] = [];
-    // When IP-protection (`forceTurnRelay`) is active, NEVER query third-party public STUN servers
-    // and NEVER silently fail open to `iceTransportPolicy: 'all'` when TURN is unconfigured!
-    if (!forceRelay) {
-      iceServers.push(...DEFAULT_STUN_SERVERS);
-    }
+    const seenUrls = new Set<string>();
+    const pushServer = (entry: RTCIceServer) => {
+      const key = Array.isArray(entry.urls) ? entry.urls.join(',') : String(entry.urls);
+      if (!key || seenUrls.has(key)) return;
+      seenUrls.add(key);
+      iceServers.push(entry);
+    };
+
+    const isTurnEntry = (entry: RTCIceServer): boolean => {
+      const list = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+      return list.some((u) => {
+        const lower = String(u).toLowerCase();
+        return lower.startsWith('turn:') || lower.startsWith('turns:');
+      });
+    };
+
+    // 1. User-configured manual TURN override (highest priority if provided).
     if (turnUrl) {
-      iceServers.push({
+      pushServer({
         urls: turnUrl,
         ...(this.mediaSettings.turnUsername?.trim()
           ? { username: this.mediaSettings.turnUsername.trim() }
@@ -506,14 +520,32 @@ export class VoiceRtcManager {
           ? { credential: this.mediaSettings.turnCredential.trim() }
           : {}),
       });
-    } else if (forceRelay) {
+    }
+
+    // 2. Embedded STUN/TURN servers automatically provisioned by connected `rune-node`s.
+    for (const nodeIce of this.nodeIceServers) {
+      if (!forceRelay || isTurnEntry(nodeIce)) {
+        pushServer(nodeIce);
+      }
+    }
+
+    // 3. Public fallback STUN servers ONLY when IP-protection (`forceTurnRelay`) is disabled.
+    // When `forceTurnRelay` is active, NEVER query third-party STUN servers and NEVER fail open!
+    if (!forceRelay) {
+      for (const stun of DEFAULT_STUN_SERVERS) {
+        pushServer(stun);
+      }
+    }
+
+    const filteredServers = forceRelay ? iceServers.filter(isTurnEntry) : iceServers;
+    if (forceRelay && filteredServers.length === 0) {
       this.micError =
-        'Защита IP активна: укажите TURN-сервер в настройках медиа (прямое P2P заблокировано)';
+        'Защита IP активна: нет доступного TURN-сервера (подключите ноду с TURN или укажите свой в настройках медиа)';
     }
     return {
-      iceServers: forceRelay ? iceServers.filter((s) => String(s.urls).startsWith('turn')) : iceServers,
+      iceServers: filteredServers,
       iceTransportPolicy: forceRelay ? 'relay' : 'all',
-      iceCandidatePoolSize: forceRelay && !turnUrl ? 0 : 4,
+      iceCandidatePoolSize: forceRelay && filteredServers.length === 0 ? 0 : 4,
     };
   }
 

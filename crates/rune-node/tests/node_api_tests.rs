@@ -1252,3 +1252,239 @@ async fn audit_security_v2_anti_replay_vault_conflict_and_private_voice_authz() 
 
     priv_handle.abort();
 }
+
+#[tokio::test]
+async fn stable_node_rejects_canary_manifest_mirroring() {
+    use ed25519_dalek::SigningKey;
+    use rune_updater::manifest::{ReleaseManifest, TrustedReleaseKey};
+    use std::collections::BTreeMap;
+
+    let sk = SigningKey::from_bytes(&[0x42; 32]);
+    let vk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let trusted_key = TrustedReleaseKey::from_hex("canary-test-key", &vk_hex).unwrap();
+
+    let mut canary_manifest = ReleaseManifest {
+        version: "0.1.24-canary.1".into(),
+        min_protocol_version: 1,
+        published_at: "2026-12-28T16:00:00Z".into(),
+        changelog: "Canary build".into(),
+        artifacts: BTreeMap::new(),
+        signing_key_id: None,
+        signature_ed25519: String::new(),
+    };
+    canary_manifest
+        .sign(&sk, Some(trusted_key.key_id.clone()))
+        .unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = NodeConfig::public_preset(tmp.path().join("stable-node"), None);
+    cfg.node.mirror_releases = true;
+    cfg.node.update_manifest_url = None;
+    let storage = NodeStorage::open(&cfg.db_path(), &cfg.blobs_dir())
+        .await
+        .unwrap();
+    let svc = NodeService::new(cfg, NodeKeyPair::generate(), storage)
+        .with_trusted_release_keys(vec![trusted_key]);
+
+    let err = svc.put_release_manifest(canary_manifest).unwrap_err();
+    assert!(
+        err.to_string().contains("pre-release/canary"),
+        "expected stable node to refuse canary manifest, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn embedded_turn_stun_auth_relay_and_anti_ssrf_e2e() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+    use turn::client::{Client as TurnClient, ClientConfig as TurnClientConfig};
+    use webrtc_util::Conn;
+
+    let tmp = TempDir::new().unwrap();
+    let owner = IdentityKeyPair::from_secret_bytes([0x11; 32]);
+    let outsider = IdentityKeyPair::from_secret_bytes([0x22; 32]);
+
+    let mut cfg = NodeConfig::private_preset(tmp.path().join("turn-node"), Some(owner.rune_id()));
+    let storage = NodeStorage::open(&cfg.db_path(), &cfg.blobs_dir())
+        .await
+        .unwrap();
+
+    // 1. Start embedded TURN with loopback relay enabled ONLY for localhost media-relay E2E test.
+    let turn_srv = rune_node::turn::EmbeddedTurnServer::start_custom(
+        "127.0.0.1:0",
+        "127.0.0.1".into(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "rune".into(),
+        51000,
+        51200,
+        16,
+        3600,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    let turn_port = turn_srv.bound_addr().port();
+
+    let svc = NodeService::new(cfg.clone(), NodeKeyPair::generate(), storage)
+        .with_turn_runtime(turn_srv.runtime_info());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(svc)).await;
+    });
+
+    let http = Client::new();
+
+    // 2. `/v1/info` advertises embedded TURN availability and port.
+    let info: NodeInfoResponse = http
+        .get(format!("{base}/v1/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(info.turn_enabled);
+    assert_eq!(info.turn_port, Some(turn_port));
+
+    // 3. Unauthenticated request to `/v1/voice/ice` is rejected (401),
+    //    and outsider without NodeAccessTicket on private node is rejected (403).
+    let unauth = http.get(format!("{base}/v1/voice/ice")).send().await.unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let forbidden = http
+        .get(format!("{base}/v1/voice/ice"))
+        .headers(signed_headers(&outsider, "GET", "/v1/voice/ice", &[], None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 4. Owner fetches real ephemeral STUN + TURN credentials via `/v1/voice/ice`.
+    let ice_resp = http
+        .get(format!("{base}/v1/voice/ice"))
+        .headers(signed_headers(&owner, "GET", "/v1/voice/ice", &[], None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ice_resp.status(), StatusCode::OK);
+    let servers: Vec<rune_proto::IceServerCredential> = ice_resp.json().await.unwrap();
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0].urls, vec![format!("stun:127.0.0.1:{turn_port}")]);
+    let turn_entry = &servers[1];
+    assert_eq!(
+        turn_entry.urls,
+        vec![format!("turn:127.0.0.1:{turn_port}?transport=udp")]
+    );
+    let username = turn_entry.username.clone().unwrap();
+    let password = turn_entry.credential.clone().unwrap();
+    assert!(turn_entry.ttl_secs >= 60);
+
+    // 5. Real STUN Binding + TURN Allocate + UDP media relay end-to-end!
+    let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let turn_addr = format!("127.0.0.1:{turn_port}");
+    let turn_client = TurnClient::new(TurnClientConfig {
+        stun_serv_addr: turn_addr.clone(),
+        turn_serv_addr: turn_addr.clone(),
+        username: username.clone(),
+        password: password.clone(),
+        realm: "rune".into(),
+        software: "rune-test".into(),
+        rto_in_ms: 0,
+        conn: client_sock,
+        vnet: None,
+    })
+    .await
+    .unwrap();
+    turn_client.listen().await.unwrap();
+
+    // STUN binding succeeds
+    let mapped = turn_client.send_binding_request().await.unwrap();
+    assert_eq!(mapped.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+    // TURN allocation succeeds inside configured port range
+    let relay_conn = turn_client.allocate().await.unwrap();
+    let relayed_addr = relay_conn.local_addr().unwrap();
+    assert!((51000..=51200).contains(&relayed_addr.port()));
+
+    // Relay a real UDP datagram from TURN client -> peer socket
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+    relay_conn
+        .send_to(b"hello-through-rune-turn", peer_addr)
+        .await
+        .unwrap();
+    let mut recv_buf = [0u8; 64];
+    let (n, from_addr) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        peer_sock.recv_from(&mut recv_buf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&recv_buf[..n], b"hello-through-rune-turn");
+    assert_eq!(from_addr.port(), relayed_addr.port());
+
+    turn_client.close().await.unwrap();
+    turn_srv.close().await.unwrap();
+
+    // 6. Production anti-SSRF mode (`allow_loopback = false`): relaying to 127.0.0.1 MUST be blocked!
+    let strict_turn = rune_node::turn::EmbeddedTurnServer::start_custom(
+        "127.0.0.1:0",
+        "127.0.0.1".into(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "rune".into(),
+        51201,
+        51400,
+        8,
+        3600,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let strict_port = strict_turn.bound_addr().port();
+    let strict_creds = strict_turn
+        .runtime_info()
+        .issue_ice_servers("node".into())
+        .unwrap();
+    let strict_user = strict_creds[1].username.clone().unwrap();
+    let strict_pass = strict_creds[1].credential.clone().unwrap();
+
+    let c2_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let strict_addr = format!("127.0.0.1:{strict_port}");
+    let c2 = TurnClient::new(TurnClientConfig {
+        stun_serv_addr: strict_addr.clone(),
+        turn_serv_addr: strict_addr,
+        username: strict_user,
+        password: strict_pass,
+        realm: "rune".into(),
+        software: "rune-ssrf-test".into(),
+        rto_in_ms: 0,
+        conn: c2_sock,
+        vnet: None,
+    })
+    .await
+    .unwrap();
+    c2.listen().await.unwrap();
+    let strict_relay = c2.allocate().await.unwrap();
+    let victim_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let victim_addr = victim_sock.local_addr().unwrap();
+    let _ = strict_relay.send_to(b"ssrf-probe", victim_addr).await;
+    let recv_res = tokio::time::timeout(
+        std::time::Duration::from_millis(350),
+        victim_sock.recv_from(&mut recv_buf),
+    )
+    .await;
+    assert!(
+        recv_res.is_err(),
+        "anti-SSRF filter MUST drop TURN packets targeted at loopback 127.0.0.1"
+    );
+
+    c2.close().await.unwrap();
+    strict_turn.close().await.unwrap();
+    cfg.turn.enabled = false;
+    handle.abort();
+}

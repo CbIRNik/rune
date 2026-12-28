@@ -11,9 +11,13 @@ use sha2::{Digest, Sha256};
 
 use crate::{error::UpdaterError, semver::SemVer};
 
-/// Default HTTPS URL for the signed `latest.json` release manifest on GitHub Releases.
+/// Default HTTPS URL for the signed `latest.json` stable release manifest on GitHub Releases.
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/CbIRNik/rune/releases/latest/download/latest.json";
+
+/// Opt-in HTTPS URL for the signed `canary.json` pre-release test manifest on GitHub Releases.
+pub const CANARY_MANIFEST_URL: &str =
+    "https://github.com/CbIRNik/rune/releases/download/canary/canary.json";
 
 /// Default chunk size (256 KiB) for streaming per-chunk BLAKE3 verification over P2P & HTTP mirrors.
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;

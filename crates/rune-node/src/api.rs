@@ -100,6 +100,7 @@ pub fn build_router(service: NodeService) -> Router {
         .route("/v1/voice/peers", get(get_room_voice_peers))
         .route("/v1/voice/signal", post(post_call_signal))
         .route("/v1/voice/signal/poll", get(poll_call_signals))
+        .route("/v1/voice/ice", get(get_voice_ice_servers))
         .route(
             "/v1/guilds/{guild_id}/knock",
             post(submit_knock_request).get(list_knock_requests),
@@ -775,6 +776,23 @@ async fn poll_call_signals(
         .await
     {
         Ok(list) => Ok(Json(list)),
+        Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
+    }
+}
+
+async fn get_voice_ice_servers(
+    State(service): State<NodeService>,
+    Query(q): Query<PollCallSignalQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = unix_now();
+    let requester = extract_required_auth(&headers, "GET", "/v1/voice/ice", &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    match service
+        .issue_voice_ice_servers(&requester, q.room_id.as_deref(), ticket.as_ref(), now)
+        .await
+    {
+        Ok(servers) => Ok(Json(servers)),
         Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
     }
 }

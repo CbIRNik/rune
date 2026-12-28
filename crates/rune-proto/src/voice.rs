@@ -66,3 +66,20 @@ impl VoiceState {
         Ok(out)
     }
 }
+
+/// WebRTC ICE server entry (STUN or ephemeral HMAC-authenticated TURN) issued by a `rune-node`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IceServerCredential {
+    /// One or more `stun:` / `turn:` URIs (e.g. `stun:77.239.127.114:3478`, `turn:77.239.127.114:3478?transport=udp`).
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    /// Remaining credential validity in seconds (`0` for unauthenticated STUN-only entries).
+    #[serde(default)]
+    pub ttl_secs: u64,
+    /// Source `NodeId` hex that issued this ICE server (for routing/diagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+}

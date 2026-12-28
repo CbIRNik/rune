@@ -286,6 +286,14 @@ export interface CallSignalPacketWire {
   created_at: number;
 }
 
+export interface IceServerCredentialWire {
+  urls: string[];
+  username?: string | null;
+  credential?: string | null;
+  ttl_secs?: number;
+  node_id?: string | null;
+}
+
 export interface PluginStatusWire {
   id: string;
   name: string;
@@ -561,6 +569,7 @@ export type ClientCommand =
       node?: NodeEndpointWire | null;
     }
   | { type: 'poll_call_signals'; room_id?: string | null; node?: NodeEndpointWire | null }
+  | { type: 'get_voice_ice_servers'; room_id?: string | null; node?: NodeEndpointWire | null }
   | {
       type: 'send_guild_message';
       guild_id: string;
@@ -674,6 +683,7 @@ export type DaemonEvent =
   | { type: 'guild_voice_states'; guild_id: string; states: VoiceStateWire[] }
   | { type: 'room_voice_states'; room_id: string; states: VoiceStateWire[] }
   | { type: 'call_signals'; room_id: string | null; signals: CallSignalPacketWire[] }
+  | { type: 'voice_ice_servers'; servers: IceServerCredentialWire[] }
   | {
       type: 'guild_welcome_received';
       sender: string;
@@ -1112,6 +1122,7 @@ export class RuneDaemonClient {
               : cmd.type === 'sync_mailbox' ||
                   cmd.type === 'poll_ephemeral_relay' ||
                   cmd.type === 'poll_call_signals' ||
+                  cmd.type === 'get_voice_ice_servers' ||
                   cmd.type === 'sync_guild_voice_states' ||
                   cmd.type === 'sync_room_voice_states' ||
                   cmd.type === 'query_peer_presence' ||

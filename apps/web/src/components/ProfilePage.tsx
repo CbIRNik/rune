@@ -137,7 +137,10 @@ interface ProfilePageProps {
   onConfigureSecretPin: (pin: string) => void;
   onChangeLocalPassword: (oldPass: string, newPass: string) => Promise<void>;
   onSaveWipePolicy: (policy: WipePolicyConfig, duressPassword?: string) => Promise<void>;
-  onDeleteAccount: (deleteEverywhere: boolean, confirmPassword: string) => Promise<void>;
+  onDeleteAccount: (
+    deleteEverywhere: boolean,
+    confirmPassword: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
   onConnectDaemon: (config: DaemonConnectionConfig) => Promise<void>;
   onDisconnectDaemon: () => void;
   onAddNodeLink?: (link: string) => Promise<void>;
@@ -238,11 +241,15 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   }, [section]);
 
   // Settings state (unified inside Profile)
+  const CANARY_MANIFEST_URL =
+    'https://github.com/CbIRNik/rune/releases/download/canary/canary.json';
+  const isCanaryChannel =
+    (updateSettings.customManifestUrl ?? '').trim() === CANARY_MANIFEST_URL;
   const [customManifestInput, setCustomManifestInput] = useState(
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.23';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.24';
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -256,6 +263,8 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   const [duressInput, setDuressInput] = useState(profile.duressPassword ?? '');
   const [deleteMode, setDeleteMode] = useState<'none' | 'local' | 'everywhere'>('none');
   const [deleteConfirmPass, setDeleteConfirmPass] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [ipcUrl, setIpcUrl] = useState(daemonConfig.baseUrl || DEFAULT_DAEMON_URL);
   const [ipcToken, setIpcToken] = useState(daemonConfig.token);
   const [ipcBusy, setIpcBusy] = useState(false);
@@ -1742,7 +1751,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       type="button"
                       className="btn-danger"
                       style={{ height: 36, padding: '0 14px', fontSize: 13 }}
-                      onClick={() => setDeleteMode('everywhere')}
+                      onClick={() => {
+                        setDeleteAccountError(null);
+                        setDeleteMode('everywhere');
+                      }}
                     >
                       <Trash2 size={14} />
                       <span>{t('deleteEverywhereBtn')}</span>
@@ -1751,7 +1763,10 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       type="button"
                       className="btn-ghost"
                       style={{ height: 36, padding: '0 14px', fontSize: 13 }}
-                      onClick={() => setDeleteMode('local')}
+                      onClick={() => {
+                        setDeleteAccountError(null);
+                        setDeleteMode('local');
+                      }}
                     >
                       <Trash2 size={14} />
                       <span>{t('deleteLocalBtn')}</span>
@@ -1762,22 +1777,42 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     <div style={{ fontSize: 12.8, color: '#e08b84', lineHeight: 1.45 }}>
                       {deleteMode === 'everywhere' ? t('deleteEverywhereWarn') : t('deleteLocalWarn')}
                     </div>
+                    {deleteAccountError && (
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          color: '#ff8a80',
+                          background: 'rgba(181, 80, 74, 0.14)',
+                          border: '1px solid rgba(181, 80, 74, 0.35)',
+                          borderRadius: 8,
+                          padding: '7px 10px',
+                        }}
+                      >
+                        {deleteAccountError}
+                      </div>
+                    )}
                     <div className="security-inline-grid">
                       <input
                         type="password"
                         className="field-input"
                         style={{ height: 36, fontSize: 13 }}
                         value={deleteConfirmPass}
-                        onChange={(e) => setDeleteConfirmPass(e.target.value)}
+                        disabled={deletingAccount}
+                        onChange={(e) => {
+                          setDeleteAccountError(null);
+                          setDeleteConfirmPass(e.target.value);
+                        }}
                         placeholder={t('confirmDevicePassPlaceholder')}
                       />
                       <button
                         type="button"
                         className="btn-ghost"
                         style={{ height: 36 }}
+                        disabled={deletingAccount}
                         onClick={() => {
                           setDeleteMode('none');
                           setDeleteConfirmPass('');
+                          setDeleteAccountError(null);
                         }}
                       >
                         {t('cancel')}
@@ -1786,14 +1821,36 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                         type="button"
                         className="btn-danger"
                         style={{ height: 36 }}
-                        disabled={!deleteConfirmPass.trim()}
-                        onClick={() => {
-                          void onDeleteAccount(deleteMode === 'everywhere', deleteConfirmPass);
-                          setDeleteMode('none');
-                          setDeleteConfirmPass('');
+                        disabled={deletingAccount || !deleteConfirmPass.trim()}
+                        onClick={async () => {
+                          setDeletingAccount(true);
+                          setDeleteAccountError(null);
+                          try {
+                            const res = await onDeleteAccount(
+                              deleteMode === 'everywhere',
+                              deleteConfirmPass,
+                            );
+                            if (res.ok) {
+                              setDeleteMode('none');
+                              setDeleteConfirmPass('');
+                            } else {
+                              setDeleteAccountError(
+                                res.error ||
+                                  (locale === 'en'
+                                    ? 'Failed to delete account'
+                                    : 'Не удалось удалить аккаунт'),
+                              );
+                            }
+                          } finally {
+                            setDeletingAccount(false);
+                          }
                         }}
                       >
-                        {t('confirm')}
+                        {deletingAccount
+                          ? locale === 'en'
+                            ? 'Deleting…'
+                            : 'Удаление…'
+                          : t('confirm')}
                       </button>
                     </div>
                   </div>
@@ -2110,6 +2167,63 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                     )}
                   </div>
                 )}
+              </div>
+
+              <div className="security-block" style={{ marginBottom: 14 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-strong)' }}>
+                      {locale === 'en' ? 'Release channel' : 'Канал релизов'}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                      {locale === 'en'
+                        ? 'Canary receives pre-release test builds without affecting Stable users'
+                        : 'Canary получает тестовые предрелизы, не затрагивая стабильный канал'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className={!isCanaryChannel ? 'btn-primary' : 'btn-ghost'}
+                      style={{ height: 30, fontSize: 12, padding: '0 12px' }}
+                      disabled={updateBusy !== 'idle'}
+                      onClick={async () => {
+                        setCustomManifestInput('');
+                        await onSaveUpdateSettings({
+                          ...updateSettings,
+                          customManifestUrl: null,
+                        });
+                        await onCheckForUpdates();
+                      }}
+                    >
+                      {locale === 'en' ? 'Stable' : 'Стабильный'}
+                    </button>
+                    <button
+                      type="button"
+                      className={isCanaryChannel ? 'btn-primary' : 'btn-ghost'}
+                      style={{ height: 30, fontSize: 12, padding: '0 12px' }}
+                      disabled={updateBusy !== 'idle'}
+                      onClick={async () => {
+                        setCustomManifestInput(CANARY_MANIFEST_URL);
+                        await onSaveUpdateSettings({
+                          ...updateSettings,
+                          customManifestUrl: CANARY_MANIFEST_URL,
+                        });
+                        await onCheckForUpdates();
+                      }}
+                    >
+                      Canary
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {advancedMode && (
