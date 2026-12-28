@@ -218,7 +218,10 @@ interface PeerSlot {
   screenSenders: RTCRtpSender[];
   screenVideoSender: RTCRtpSender | null;
   screenAudioSender: RTCRtpSender | null;
+  musicTransceiver: RTCRtpTransceiver | null;
   musicSender: RTCRtpSender | null;
+  musicSenderNegotiatedWithTrack: boolean;
+  lastMusicListenSeq: number;
   watchingMyScreen: boolean;
   listeningMyMusic: boolean;
   remoteScreenAnnounced: boolean;
@@ -243,6 +246,9 @@ interface PeerSlot {
   analyserSource: MediaStreamAudioSourceNode | null;
   musicAnalyser: AnalyserNode | null;
   musicAnalyserSource: MediaStreamAudioSourceNode | null;
+  musicAnalyserCloneTrack: MediaStreamTrack | null;
+  musicFallbackSource: MediaStreamAudioSourceNode | null;
+  musicFallbackGain: GainNode | null;
   speaking: boolean;
 }
 
@@ -719,8 +725,18 @@ export class VoiceRtcManager {
       const shouldHearMusic =
         !this.deafened && !this.musicMuted && this.listenedMusicHostId === slot.peerId;
       slot.musicAudioEl.muted = !shouldHearMusic;
+      if (slot.musicFallbackGain) {
+        slot.musicFallbackGain.gain.value = shouldHearMusic
+          ? Math.max(0, Math.min(1, this.musicVolume / 100))
+          : 0;
+      }
       if (shouldHearMusic && slot.musicAudioEl.srcObject && slot.musicAudioEl.paused) {
-        void slot.musicAudioEl.play().catch(() => {});
+        void slot.musicAudioEl
+          .play()
+          .then(() => {
+            this.teardownMusicWebAudioFallback(slot);
+          })
+          .catch(() => {});
       }
     }
   }
@@ -770,8 +786,14 @@ export class VoiceRtcManager {
     for (const slot of this.peers.values()) {
       slot.audioEl.muted = deafened;
       slot.screenAudioEl.muted = deafened || !this.watchedRemoteStreams.has(slot.peerId);
-      slot.musicAudioEl.muted =
-        deafened || this.musicMuted || this.listenedMusicHostId !== slot.peerId;
+      const shouldHearMusic =
+        !deafened && !this.musicMuted && this.listenedMusicHostId === slot.peerId;
+      slot.musicAudioEl.muted = !shouldHearMusic;
+      if (slot.musicFallbackGain) {
+        slot.musicFallbackGain.gain.value = shouldHearMusic
+          ? Math.max(0, Math.min(1, this.musicVolume / 100))
+          : 0;
+      }
     }
     this.unlockAudioPlayback();
   }
@@ -845,11 +867,20 @@ export class VoiceRtcManager {
     this.musicMuted = muted;
     const gain = this.musicVolume / 100;
     for (const slot of this.peers.values()) {
+      const shouldHear =
+        !this.deafened && !this.musicMuted && this.listenedMusicHostId === slot.peerId;
       slot.musicAudioEl.volume = gain;
-      slot.musicAudioEl.muted =
-        this.deafened || this.musicMuted || this.listenedMusicHostId !== slot.peerId;
-      if (!slot.musicAudioEl.muted && slot.musicAudioEl.srcObject && slot.musicAudioEl.paused) {
-        void slot.musicAudioEl.play().catch(() => {});
+      slot.musicAudioEl.muted = !shouldHear;
+      if (slot.musicFallbackGain) {
+        slot.musicFallbackGain.gain.value = shouldHear ? gain : 0;
+      }
+      if (shouldHear && slot.musicAudioEl.srcObject && slot.musicAudioEl.paused) {
+        void slot.musicAudioEl
+          .play()
+          .then(() => {
+            this.teardownMusicWebAudioFallback(slot);
+          })
+          .catch(() => {});
       }
     }
   }
@@ -861,7 +892,7 @@ export class VoiceRtcManager {
       getAndroidBridge()?.setAudioMode?.(stream || this.listenedMusicHostId ? 'music' : 'voice');
     }
     for (const slot of this.peers.values()) {
-      if (slot.listeningMyMusic || slot.musicSender) {
+      if (slot.listeningMyMusic || slot.musicSender?.track) {
         this.syncMusicTrackForSlot(slot, true);
         this.sendLocalTrackMeta(slot);
       }
@@ -1319,9 +1350,20 @@ export class VoiceRtcManager {
     }
 
     if (parsed.kind === 'music_listen') {
+      const incomingSeq = parsed.seq ?? 0;
+      if (incomingSeq > 0 && incomingSeq <= slot.lastMusicListenSeq) {
+        return;
+      }
+      if (incomingSeq > 0) slot.lastMusicListenSeq = incomingSeq;
+      const prevListening = slot.listeningMyMusic;
       slot.listeningMyMusic = parsed.listening;
-      this.syncMusicTrackForSlot(slot, true);
-      this.sendLocalTrackMeta(slot);
+      const needsSync =
+        prevListening !== parsed.listening ||
+        (parsed.listening && Boolean(this.musicStream) && !slot.musicSender?.track);
+      if (needsSync) {
+        this.syncMusicTrackForSlot(slot, true);
+        this.sendLocalTrackMeta(slot);
+      }
       return;
     }
 
@@ -1425,10 +1467,19 @@ export class VoiceRtcManager {
         await pc.setRemoteDescription(new RTCSessionDescription(parsed.sdp));
         await this.flushPendingIce(slot);
 
+        // Adopt dedicated persistent music transceiver (m-line 1) before creating Answer!
+        this.adoptRemoteMusicTransceiver(slot);
+
         if (isOffer) {
           this.applyCodecPreferences(pc);
           const answer = await pc.createAnswer();
-          const useStereo = Boolean(this.musicStream || slot.remoteMeta?.hasMusicAudio);
+          const useStereo = Boolean(
+            this.musicStream ||
+              this.listenedMusicHostId === slot.peerId ||
+              slot.listeningMyMusic ||
+              slot.remoteMeta?.hasMusicAudio ||
+              slot.musicTransceiver,
+          );
           const patchedAnswer: RTCSessionDescriptionInit = answer.sdp
             ? { type: answer.type, sdp: enhanceSdpForStereoMusic(answer.sdp, useStereo) }
             : answer;
@@ -1544,7 +1595,117 @@ export class VoiceRtcManager {
     this.sendSignalFn(this.roomId, slot.peerId, JSON.stringify(env));
   }
 
+  private adoptRemoteMusicTransceiver(slot: PeerSlot): void {
+    const trs = slot.pc.getTransceivers();
+    const audioTrs = trs.filter(
+      (tr) =>
+        tr.sender.track?.kind === 'audio' ||
+        tr.receiver.track?.kind === 'audio',
+    );
+    if (audioTrs.length < 2) return;
+
+    const micTr =
+      audioTrs.find((tr) => slot.micSender && tr.sender === slot.micSender) ?? audioTrs[0];
+    const screenAudioTr = audioTrs.find(
+      (tr) => slot.screenAudioSender && tr.sender === slot.screenAudioSender,
+    );
+
+    const existing =
+      slot.musicTransceiver && slot.musicTransceiver.currentDirection !== 'stopped'
+        ? slot.musicTransceiver
+        : null;
+    const picked =
+      existing ??
+      audioTrs.find(
+        (tr) =>
+          tr !== micTr &&
+          tr !== screenAudioTr &&
+          tr.currentDirection !== 'stopped' &&
+          ((slot.remoteMeta?.musicAudioMid && tr.mid === slot.remoteMeta.musicAudioMid) ||
+            tr.mid !== slot.remoteMeta?.screenAudioMid),
+      ) ??
+      null;
+
+    if (!picked) return;
+    slot.musicTransceiver = picked;
+    slot.musicSender = picked.sender;
+    if (picked.direction !== 'sendrecv' && picked.currentDirection !== 'stopped') {
+      try {
+        picked.direction = 'sendrecv';
+      } catch {
+        // Ignore if browser locks transceiver direction in current state.
+      }
+    }
+    if (slot.listeningMyMusic && this.musicStream && !picked.sender.track) {
+      const liveMusic = this.musicStream.getAudioTracks().find((t) => t.readyState === 'live');
+      if (liveMusic) {
+        void picked.sender.replaceTrack(liveMusic).catch(() => {});
+        this.applyMusicEncoderParams(picked.sender);
+      }
+    }
+  }
+
+  private teardownMusicWebAudioFallback(slot: PeerSlot): void {
+    try {
+      slot.musicFallbackSource?.disconnect();
+    } catch {
+      // Ignore.
+    }
+    try {
+      slot.musicFallbackGain?.disconnect();
+    } catch {
+      // Ignore.
+    }
+    slot.musicFallbackSource = null;
+    slot.musicFallbackGain = null;
+  }
+
+  private teardownMusicAnalyser(slot: PeerSlot): void {
+    try {
+      slot.musicAnalyserSource?.disconnect();
+    } catch {
+      // Ignore.
+    }
+    try {
+      slot.musicAnalyserCloneTrack?.stop();
+    } catch {
+      // Ignore.
+    }
+    slot.musicAnalyserSource = null;
+    slot.musicAnalyser = null;
+    slot.musicAnalyserCloneTrack = null;
+  }
+
+  /** Fallback WebAudio output used automatically if `<audio>.play()` is blocked by WebView autoplay policy. */
+  private startMusicWebAudioFallback(slot: PeerSlot, stream: MediaStream): void {
+    const ctx = this.ensureAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    this.teardownMusicWebAudioFallback(slot);
+    try {
+      // Keep `<audio>` muted + playing so Chromium decodes remote WebRTC frames (crbug.com/933677)
+      slot.musicAudioEl.muted = true;
+      void slot.musicAudioEl.play().catch(() => {});
+
+      const src = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      const shouldHear =
+        !this.deafened && !this.musicMuted && this.listenedMusicHostId === slot.peerId;
+      gain.gain.value = shouldHear ? Math.max(0, Math.min(1, this.musicVolume / 100)) : 0;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      slot.musicFallbackSource = src;
+      slot.musicFallbackGain = gain;
+    } catch {
+      // Ignore if AudioContext cannot attach remote stream.
+    }
+  }
+
   private isTransceiverReceiving(pc: RTCPeerConnection, trackId: string, mid: string | null): boolean {
+    // Never prune newly arriving tracks mid-offer/answer before `setLocalDescription(answer)`!
+    if (pc.signalingState !== 'stable') return true;
     const trs = pc.getTransceivers();
     for (const tr of trs) {
       if (tr.receiver.track?.id === trackId || (mid && tr.mid === mid)) {
@@ -1641,6 +1802,26 @@ export class VoiceRtcManager {
     const meta = slot.remoteMeta;
     const isWatchingScreen = this.watchedRemoteStreams.has(slot.peerId);
 
+    // Harvest ALL live remote audio receiver tracks directly from transceivers so no track is
+    // ever lost across renegotiations or WebKit `currentDirection` transitions!
+    for (const tr of slot.pc.getTransceivers()) {
+      const rxTrack = tr.receiver.track;
+      if (!rxTrack || rxTrack.kind !== 'audio' || rxTrack.readyState !== 'live') continue;
+      const cur = tr.currentDirection;
+      if (
+        slot.pc.signalingState === 'stable' &&
+        (cur === 'inactive' || cur === 'sendonly' || cur === 'stopped')
+      ) {
+        continue;
+      }
+      const prevEntry = slot.remoteAudioTracks.get(rxTrack.id);
+      slot.remoteAudioTracks.set(rxTrack.id, {
+        track: rxTrack,
+        streamId: prevEntry?.streamId ?? null,
+        mid: tr.mid ?? prevEntry?.mid ?? null,
+      });
+    }
+
     for (const [tid, entry] of Array.from(slot.remoteAudioTracks.entries())) {
       if (
         entry.track.readyState === 'ended' ||
@@ -1654,29 +1835,32 @@ export class VoiceRtcManager {
     let screenAudioTrack: MediaStreamTrack | null = null;
     let musicAudioTrack: MediaStreamTrack | null = null;
     const entries = Array.from(slot.remoteAudioTracks.values());
+    const dedicatedMusicMid = slot.musicTransceiver?.mid ?? null;
+    const dedicatedMusicRxId = slot.musicTransceiver?.receiver.track?.id ?? null;
 
-    if (meta) {
-      for (const { track, streamId, mid } of entries) {
-        const isMusicAudio =
-          meta.hasMusicAudio &&
-          ((meta.musicAudioMid && mid && mid === meta.musicAudioMid) ||
-            (meta.musicAudioTrackId && track.id === meta.musicAudioTrackId));
-        const isScreenAudio =
-          meta.hasScreenAudio &&
-          ((meta.screenAudioMid && mid && mid === meta.screenAudioMid) ||
-            (meta.screenAudioTrackId && track.id === meta.screenAudioTrackId) ||
-            (meta.screenStreamId && streamId && streamId === meta.screenStreamId));
-        const isMic =
-          (meta.micMid && mid && mid === meta.micMid) ||
-          (meta.micTrackId && track.id === meta.micTrackId);
+    for (const { track, streamId, mid } of entries) {
+      const isMusicByMeta =
+        Boolean(meta?.hasMusicAudio) &&
+        ((meta?.musicAudioMid && mid && mid === meta.musicAudioMid) ||
+          (meta?.musicAudioTrackId && track.id === meta.musicAudioTrackId));
+      const isMusicByDedicated =
+        (dedicatedMusicMid && mid && mid === dedicatedMusicMid) ||
+        (dedicatedMusicRxId && track.id === dedicatedMusicRxId);
+      const isScreenAudio =
+        Boolean(meta?.hasScreenAudio) &&
+        ((meta?.screenAudioMid && mid && mid === meta.screenAudioMid) ||
+          (meta?.screenAudioTrackId && track.id === meta.screenAudioTrackId) ||
+          (meta?.screenStreamId && streamId && streamId === meta.screenStreamId));
+      const isMic =
+        (meta?.micMid && mid && mid === meta.micMid) ||
+        (meta?.micTrackId && track.id === meta.micTrackId);
 
-        if (isMusicAudio && !musicAudioTrack) {
-          musicAudioTrack = track;
-        } else if (isScreenAudio && !screenAudioTrack) {
-          screenAudioTrack = track;
-        } else if (isMic && !micTrack) {
-          micTrack = track;
-        }
+      if ((isMusicByMeta || isMusicByDedicated) && !isScreenAudio && !musicAudioTrack) {
+        musicAudioTrack = track;
+      } else if (isScreenAudio && !screenAudioTrack) {
+        screenAudioTrack = track;
+      } else if (isMic && !micTrack) {
+        micTrack = track;
       }
     }
 
@@ -1685,13 +1869,15 @@ export class VoiceRtcManager {
       if (track === micTrack || track === screenAudioTrack || track === musicAudioTrack) continue;
       if (!micTrack) {
         micTrack = track;
-      } else if (!musicAudioTrack && meta?.hasMusicAudio) {
+      } else if (!musicAudioTrack && (meta?.hasMusicAudio || this.listenedMusicHostId === slot.peerId)) {
         musicAudioTrack = track;
       } else if (
         !screenAudioTrack &&
         (meta?.hasScreenAudio || meta?.hasScreen || slot.remoteScreenAnnounced)
       ) {
         screenAudioTrack = track;
+      } else if (!musicAudioTrack) {
+        musicAudioTrack = track;
       }
     }
 
@@ -1753,9 +1939,10 @@ export class VoiceRtcManager {
       }
     }
 
-    // 3. Bind dedicated stereo music audio track ONLY when user explicitly opted in to listen!
+    // 3. Bind dedicated stereo music audio track (always pre-bound so clicking "Listen" unmutes
+    //    synchronously inside the user gesture with zero autoplay failure!)
     const isListeningMusic = this.listenedMusicHostId === slot.peerId;
-    if (musicAudioTrack && isListeningMusic && (!meta || meta.hasMusicAudio)) {
+    if (musicAudioTrack) {
       const alreadyBound = slot.musicAudioStream
         ?.getAudioTracks()
         .some((t) => t.id === musicAudioTrack!.id);
@@ -1763,6 +1950,7 @@ export class VoiceRtcManager {
         const freshMusic = new MediaStream([musicAudioTrack]);
         slot.musicAudioStream = freshMusic;
         slot.musicAudioEl.srcObject = freshMusic;
+        applySinkId(slot.musicAudioEl, this.mediaSettings.audioOutputId);
 
         const retryPlay = () => {
           if (
@@ -1771,35 +1959,75 @@ export class VoiceRtcManager {
             !this.musicMuted
           ) {
             slot.musicAudioEl.muted = false;
-            void slot.musicAudioEl.play().catch(() => {});
+            slot.musicAudioEl.volume = Math.max(0, Math.min(1, this.musicVolume / 100));
+            void slot.musicAudioEl
+              .play()
+              .then(() => {
+                this.teardownMusicWebAudioFallback(slot);
+              })
+              .catch(() => {
+                this.startMusicWebAudioFallback(slot, freshMusic);
+              });
           }
         };
         musicAudioTrack.addEventListener('unmute', retryPlay);
+      }
 
-        const ctx = this.ensureAudioContext();
-        if (ctx) {
-          if (ctx.state === 'suspended') {
-            void ctx.resume().catch(() => {});
+      if (isListeningMusic) {
+        const shouldHear = !this.deafened && !this.musicMuted;
+        const targetVol = Math.max(0, Math.min(1, this.musicVolume / 100));
+        slot.musicAudioEl.volume = targetVol;
+        applySinkId(slot.musicAudioEl, this.mediaSettings.audioOutputId);
+
+        if (shouldHear) {
+          if (slot.musicFallbackGain) {
+            slot.musicFallbackGain.gain.value = targetVol;
+          } else {
+            slot.musicAudioEl.muted = false;
+            const curStream = slot.musicAudioStream!;
+            void slot.musicAudioEl
+              .play()
+              .then(() => {
+                this.teardownMusicWebAudioFallback(slot);
+              })
+              .catch(() => {
+                // If WebView blocks `<audio>.play()` outside user gesture, play via unlocked AudioContext!
+                this.startMusicWebAudioFallback(slot, curStream);
+              });
           }
-          try {
-            slot.musicAnalyserSource?.disconnect();
-            const src = ctx.createMediaStreamSource(freshMusic);
-            const an = ctx.createAnalyser();
-            an.fftSize = 128;
-            an.smoothingTimeConstant = 0.78;
-            src.connect(an);
-            slot.musicAnalyserSource = src;
-            slot.musicAnalyser = an;
-          } catch {
-            // Playback via `<audio>` still works even if analyser fails.
+        } else {
+          slot.musicAudioEl.muted = true;
+          if (slot.musicFallbackGain) slot.musicFallbackGain.gain.value = 0;
+        }
+
+        // Attach FFT equalizer using a CLONED track so WebAudio never interferes with `<audio>` on WebKit!
+        if (!slot.musicAnalyser) {
+          const ctx = this.ensureAudioContext();
+          if (ctx) {
+            if (ctx.state === 'suspended') {
+              void ctx.resume().catch(() => {});
+            }
+            try {
+              const cloned = musicAudioTrack.clone();
+              const anStream = new MediaStream([cloned]);
+              const src = ctx.createMediaStreamSource(anStream);
+              const an = ctx.createAnalyser();
+              an.fftSize = 128;
+              an.smoothingTimeConstant = 0.78;
+              src.connect(an);
+              slot.musicAnalyserCloneTrack = cloned;
+              slot.musicAnalyserSource = src;
+              slot.musicAnalyser = an;
+            } catch {
+              // Playback via `<audio>` still works cleanly even if clone/analyser fails.
+            }
           }
         }
-      }
-      slot.musicAudioEl.muted = this.deafened || this.musicMuted;
-      slot.musicAudioEl.volume = Math.max(0, Math.min(1, this.musicVolume / 100));
-      applySinkId(slot.musicAudioEl, this.mediaSettings.audioOutputId);
-      if (!slot.musicAudioEl.muted) {
-        void slot.musicAudioEl.play().catch(() => {});
+      } else {
+        // Keep `srcObject` attached & muted so next "Listen" click unmutes in 0ms!
+        slot.musicAudioEl.muted = true;
+        this.teardownMusicWebAudioFallback(slot);
+        this.teardownMusicAnalyser(slot);
       }
     } else {
       slot.musicAudioStream = null;
@@ -1807,13 +2035,8 @@ export class VoiceRtcManager {
       if (slot.musicAudioEl.srcObject) {
         slot.musicAudioEl.srcObject = null;
       }
-      try {
-        slot.musicAnalyserSource?.disconnect();
-      } catch {
-        // Ignore.
-      }
-      slot.musicAnalyserSource = null;
-      slot.musicAnalyser = null;
+      this.teardownMusicWebAudioFallback(slot);
+      this.teardownMusicAnalyser(slot);
     }
   }
 
@@ -1915,7 +2138,10 @@ export class VoiceRtcManager {
       screenSenders: [],
       screenVideoSender: null,
       screenAudioSender: null,
+      musicTransceiver: null,
       musicSender: null,
+      musicSenderNegotiatedWithTrack: false,
+      lastMusicListenSeq: 0,
       watchingMyScreen: false,
       listeningMyMusic: false,
       remoteScreenAnnounced: false,
@@ -1934,12 +2160,15 @@ export class VoiceRtcManager {
       analyserSource: null,
       musicAnalyser: null,
       musicAnalyserSource: null,
+      musicAnalyserCloneTrack: null,
+      musicFallbackSource: null,
+      musicFallbackGain: null,
       speaking: false,
     };
 
     this.peers.set(peerId, slot);
 
-    // 1. Attach local microphone audio track (or recvonly transceiver if listen-only)
+    // 1. Attach local microphone audio track (m-line 0, or recvonly transceiver if listen-only)
     if (this.micStream) {
       const micTrack = this.micStream.getAudioTracks()[0];
       if (micTrack) {
@@ -1949,7 +2178,19 @@ export class VoiceRtcManager {
       pc.addTransceiver('audio', { direction: 'recvonly' });
     }
 
-    // 2. Attach active local camera & music tracks (screen tracks are opt-in on `stream_watch`)
+    // 2. Pre-allocate persistent stereo music audio transceiver (m-line 1) on the impolite peer
+    //    so both sides establish a bidirectional music slot at call join with zero m-line churn!
+    if (!slot.polite) {
+      try {
+        const musicTr = pc.addTransceiver('audio', { direction: 'sendrecv' });
+        slot.musicTransceiver = musicTr;
+        slot.musicSender = musicTr.sender;
+      } catch {
+        // Fallback: dynamically created in `syncMusicTrackForSlot` if needed.
+      }
+    }
+
+    // 3. Attach active local camera & music tracks (screen tracks are opt-in on `stream_watch`)
     this.syncCameraTrackForSlot(slot, false);
     this.syncMusicTrackForSlot(slot, false);
     this.applyCodecPreferences(pc);
@@ -2237,40 +2478,80 @@ export class VoiceRtcManager {
 
   private syncMusicTrackForSlot(slot: PeerSlot, negotiate: boolean): void {
     slot.suppressNegotiationNeeded = true;
+    let shouldNegotiate = false;
+    let replacePromise: Promise<void> | null = null;
     try {
       const nextTrack =
         slot.listeningMyMusic
           ? (this.musicStream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null)
           : null;
 
-      if (slot.musicSender && nextTrack) {
-        void slot.musicSender.replaceTrack(nextTrack).catch(() => {});
-        this.applyMusicEncoderParams(slot.musicSender);
-      } else {
-        if (slot.musicSender) {
+      if (nextTrack) nextTrack.enabled = true;
+
+      if (slot.musicTransceiver && slot.musicTransceiver.currentDirection !== 'stopped') {
+        slot.musicSender = slot.musicTransceiver.sender;
+        if (slot.musicTransceiver.direction !== 'sendrecv') {
           try {
-            slot.pc.removeTrack(slot.musicSender);
+            slot.musicTransceiver.direction = 'sendrecv';
           } catch {
-            // Ignore already-removed sender.
-          }
-          slot.musicSender = null;
-        }
-        if (nextTrack && this.musicStream) {
-          try {
-            slot.musicSender = slot.pc.addTrack(nextTrack, this.musicStream);
-            this.applyMusicEncoderParams(slot.musicSender);
-          } catch {
-            // Ignore duplicate track.
+            // Ignore direction lock.
           }
         }
+        replacePromise = slot.musicSender.replaceTrack(nextTrack).catch(() => {});
+        if (nextTrack) {
+          const curDir = slot.musicTransceiver.currentDirection;
+          if (
+            negotiate &&
+            (!slot.musicSenderNegotiatedWithTrack ||
+              !slot.musicTransceiver.mid ||
+              (curDir !== 'sendrecv' && curDir !== 'sendonly'))
+          ) {
+            slot.musicSenderNegotiatedWithTrack = true;
+            shouldNegotiate = true;
+          }
+        }
+      } else if (slot.musicSender && nextTrack) {
+        replacePromise = slot.musicSender.replaceTrack(nextTrack).catch(() => {});
+        if (negotiate && !slot.musicSenderNegotiatedWithTrack) {
+          slot.musicSenderNegotiatedWithTrack = true;
+          shouldNegotiate = true;
+        }
+      } else if (nextTrack && this.musicStream) {
+        try {
+          const tr = slot.pc.addTransceiver(nextTrack, {
+            direction: 'sendrecv',
+            streams: [this.musicStream],
+          });
+          slot.musicTransceiver = tr;
+          slot.musicSender = tr.sender;
+          slot.musicSenderNegotiatedWithTrack = true;
+          this.applyMusicEncoderParams(tr.sender);
+          if (negotiate) shouldNegotiate = true;
+        } catch {
+          // Ignore duplicate track.
+        }
+      } else if (slot.musicSender && !nextTrack) {
+        replacePromise = slot.musicSender.replaceTrack(null).catch(() => {});
       }
     } finally {
       slot.suppressNegotiationNeeded = false;
     }
 
-    if (negotiate) {
-      this.applyCodecPreferences(slot.pc);
-      this.requestNegotiation(slot);
+    const finalize = () => {
+      if (!this.roomId || this.peers.get(slot.peerId) !== slot) return;
+      if (slot.musicSender?.track) {
+        this.applyMusicEncoderParams(slot.musicSender);
+      }
+      if (shouldNegotiate) {
+        this.applyCodecPreferences(slot.pc);
+        this.requestNegotiation(slot);
+      }
+    };
+
+    if (replacePromise) {
+      void replacePromise.then(finalize);
+    } else {
+      finalize();
     }
   }
 
@@ -2310,7 +2591,13 @@ export class VoiceRtcManager {
         slot.needsRenegotiation = true;
         return;
       }
-      const useStereo = Boolean(this.musicStream || slot.remoteMeta?.hasMusicAudio);
+      const useStereo = Boolean(
+        this.musicStream ||
+          this.listenedMusicHostId === slot.peerId ||
+          slot.listeningMyMusic ||
+          slot.remoteMeta?.hasMusicAudio ||
+          slot.musicTransceiver,
+      );
       const patchedOffer: RTCSessionDescriptionInit = offer.sdp
         ? { type: offer.type, sdp: enhanceSdpForStereoMusic(offer.sdp, useStereo) }
         : offer;
@@ -2353,11 +2640,8 @@ export class VoiceRtcManager {
     } catch {
       // Ignore cleanup error.
     }
-    try {
-      slot.musicAnalyserSource?.disconnect();
-    } catch {
-      // Ignore cleanup error.
-    }
+    this.teardownMusicAnalyser(slot);
+    this.teardownMusicWebAudioFallback(slot);
     try {
       slot.audioEl.pause();
       slot.audioEl.srcObject = null;

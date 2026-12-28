@@ -41,23 +41,23 @@ export const GuildRail: React.FC<GuildRailProps> = ({
 
   return (
     <nav className="guild-rail" aria-label={t('serversAria')}>
-      <div className="rail-slot">
-        {mode !== 'guild' && <span className="rail-bar" />}
-        {mode === 'guild' && dmUnreadTotal > 0 && <span className="rail-dot" />}
-        <button
-          type="button"
-          className={`rail-circle-btn ${mode !== 'guild' ? 'active' : ''}`}
-          onClick={onSelectDmMode}
-          title={t('dmAndGroupsTitle')}
-        >
-          <RuneBrandMark size={25} />
-          {dmUnreadTotal > 0 && (
-            <span className="rail-unread-badge">{dmUnreadTotal}</span>
-          )}
-        </button>
+      <div className="rail-top">
+        <div className="rail-slot">
+          {mode !== 'guild' && <span className="rail-bar" />}
+          {mode === 'guild' && dmUnreadTotal > 0 && <span className="rail-dot" />}
+          <button
+            type="button"
+            className={`rail-circle-btn ${mode !== 'guild' ? 'active' : ''}`}
+            onClick={onSelectDmMode}
+            title={t('dmAndGroupsTitle')}
+          >
+            <RuneBrandMark size={25} />
+            {dmUnreadTotal > 0 && (
+              <span className="rail-unread-badge">{dmUnreadTotal}</span>
+            )}
+          </button>
+        </div>
       </div>
-
-      <div className="rail-sep" />
 
       <div className="rail-list">
         {guilds.map((guild) => {

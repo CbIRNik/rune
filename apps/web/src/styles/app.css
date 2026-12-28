@@ -17,9 +17,23 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 14px 0 0;
+  padding: 0;
   background: var(--bg-canvas);
   border-right: 1px solid var(--border);
+}
+
+.rail-top {
+  height: 56px;
+  width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-bottom: 1px solid var(--border);
+}
+
+.rail-top .rail-slot {
+  margin-bottom: 0;
 }
 
 .rail-slot {
@@ -141,7 +155,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 6px 0;
+  padding: 12px 0 6px;
   overflow-y: auto;
 }
 
@@ -5247,13 +5261,13 @@
 }
 
 .voice-full-topbar {
-  height: 54px;
+  height: 56px;
   padding: 0 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 
@@ -6786,7 +6800,7 @@
     display: flex;
     width: 64px;
     min-width: 64px;
-    padding: 12px 0 0;
+    padding: 0;
     flex-shrink: 0;
   }
 
@@ -6825,9 +6839,9 @@
 
   /* Sidebar ergonomics on phones */
   .sidebar-head {
+    height: 56px;
     min-height: 56px;
-    height: auto;
-    padding: 10px 14px;
+    padding: 0 14px;
   }
 
   .sidebar-title {
@@ -6902,7 +6916,8 @@
   }
 
   .members-head {
-    min-height: 54px;
+    height: 56px;
+    min-height: 56px;
     padding: 0 12px 0 16px;
     font-size: 15px;
   }
@@ -6923,9 +6938,9 @@
 
   /* Chat Hall & Composer readability */
   .chat-topbar {
+    height: 56px;
     min-height: 56px;
-    height: auto;
-    padding: 8px 10px;
+    padding: 0 10px;
     gap: 6px;
   }
 
@@ -7107,10 +7122,10 @@
 
   /* Fullscreen Voice Room Stage on phones */
   .voice-full-topbar {
-    padding: 8px 10px;
-    height: auto;
-    min-height: 52px;
-    flex-wrap: wrap;
+    padding: 0 10px;
+    height: 56px;
+    min-height: 56px;
+    flex-wrap: nowrap;
     gap: 6px;
   }
 
@@ -7422,6 +7437,7 @@
   }
 
   .profile-btn-wrap {
+    flex: 0 0 auto;
     width: 100%;
     min-width: 0;
   }

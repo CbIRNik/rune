@@ -4135,6 +4135,7 @@ export const App: React.FC = () => {
   const handleAddLocalAudioFiles = useCallback(
     async (files: File[]) => {
       if (files.length === 0) return;
+      ensureHostMusicPlayer().prime();
       setMusicError(null);
       for (const file of files) {
         const blobUrl = URL.createObjectURL(file);
@@ -4155,6 +4156,8 @@ export const App: React.FC = () => {
 
   const resolveAndEnqueueYoutubeOnHost = useCallback(
     async (rawUrl: string, requesterName?: string) => {
+      // Prime & unlock AudioContext synchronously inside the user click gesture before async yt-dlp resolve!
+      ensureHostMusicPlayer().prime();
       setMusicError(null);
       const pendingId = `pending-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
       let optimisticTitle = rawUrl.trim();

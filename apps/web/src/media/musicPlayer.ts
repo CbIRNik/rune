@@ -93,7 +93,9 @@ export class RuneMusicPlayer {
     if (!AudioCtx) return null;
 
     try {
-      const ctx = new AudioCtx({ sampleRate: 48000 });
+      // Use native hardware sample rate so macOS Bluetooth/AirPods & Android audio HAL
+      // never glitch when feeding `MediaStreamAudioDestinationNode` into WebRTC Opus.
+      const ctx = new AudioCtx();
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 128;
       analyser.smoothingTimeConstant = 0.78;
@@ -108,6 +110,9 @@ export class RuneMusicPlayer {
 
       const rtcDest = ctx.createMediaStreamDestination();
       rtcDest.channelCount = 2;
+      for (const tr of rtcDest.stream.getAudioTracks()) {
+        tr.enabled = true;
+      }
 
       rtcMixBus.connect(analyser);
       rtcMixBus.connect(localGain);
@@ -230,6 +235,14 @@ export class RuneMusicPlayer {
     } else if (this.fallbackAudioEl) {
       this.fallbackAudioEl.volume = targetGain;
       this.fallbackAudioEl.muted = muted || deafened;
+    }
+  }
+
+  /** Creates and resumes the WebAudio graph synchronously inside a user click gesture. */
+  public prime(): void {
+    const ctx = this.ensureAudioContext();
+    if (ctx && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
     }
   }
 
