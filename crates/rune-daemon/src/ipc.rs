@@ -125,6 +125,7 @@ impl IpcState {
             .unwrap_or((None, None, None));
         let audio_proxy_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(12))
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
                     return attempt.error("too many redirects");

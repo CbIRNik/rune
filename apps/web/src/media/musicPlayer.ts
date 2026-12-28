@@ -1,26 +1,31 @@
 /**
  * Host-side stereo Hi-Fi Audio Share engine for Rune voice rooms.
  *
- * Primary playback path (bulletproof across macOS WKWebView, Windows WebView2, Linux WebKitGTK,
- * Chrome, Firefox & Android WebView):
- *   Fetches the local blob or same-origin YouTube proxy track -> `audioCtx.decodeAudioData()` ->
- *   `AudioBufferSourceNode` routed simultaneously into:
- *     1. `analyser` (real-time FFT equalizer bars)
- *     2. `localGain -> audioCtx.destination` (host's personal monitoring volume & mute)
- *     3. `rtcGain -> MediaStreamAudioDestinationNode` (100% real 48kHz stereo PCM -> WebRTC!)
- *
- * Why `AudioBufferSourceNode` instead of `MediaElementAudioSourceNode`?
- *   Apple `WKWebView` (macOS) and several WebViews route `<audio>` directly to hardware AVPlayer
- *   while feeding pure digital silence (0.000 PCM) into `MediaStreamAudioDestinationNode`!
- *   Decoding to `AudioBuffer` guarantees genuine stereo PCM samples reach every remote listener.
- *
- * A continuous -100 dB silent keepalive oscillator feeds `rtcDestination` so the outbound WebRTC
- * `MediaStreamTrack` stays live & smoothly clocked across track changes, seeks, and pauses.
- * For very large streams (>48 MB) or unsupported codecs, transparently falls back to `<audio>`.
+ * Architecture:
+ * - Primary playback path (bulletproof across macOS WKWebView, Windows WebView2, Linux WebKitGTK,
+ *   Chrome, Firefox & Android WebView):
+ *     Fetches local blob or same-origin YouTube proxy track -> `audioCtx.decodeAudioData()` ->
+ *     `AudioBufferSourceNode` routed simultaneously into:
+ *       1. `analyser` (real-time FFT equalizer bars)
+ *       2. `localGain -> audioCtx.destination` (host's personal monitoring volume & mute)
+ *       3. `rtcMixBus -> MediaStreamAudioDestinationNode` (100% real stereo PCM -> WebRTC!)
+ * - Priority LRU `AudioBuffer` cache (`decodedCache`, up to 5 tracks / ~160 MiB PCM):
+ *     * Current track is ALWAYS Priority 0 and pinned in cache.
+ *     * Calling `loadAndPlay` immediately aborts any background preload of a different track, or
+ *       seamlessly promotes an in-flight preload if it's already fetching the requested track!
+ *     * `preloadTrack()` downloads & decodes upcoming queue tracks strictly in the background ONLY
+ *       after the active track is smoothly playing, so switching tracks in the queue is instant!
+ * - Accurate buffering & pause state:
+ *     * Reports `onBufferingChange(true/false)` cleanly; `<audio>` fallback listens to `'playing'`
+ *       (NOT `'play'`) + `'waiting'` so progress bars never advance while audio is still buffering.
+ *     * Pressing Pause while a track is loading records `pendingStartPaused = true` so the track
+ *       finishes caching cleanly without randomly unpausing or resetting real playback progress.
  */
 
 const HOST_AUDIO_SINK_ID = 'rune-music-host-sink';
-const MAX_DECODE_BYTES = 48 * 1024 * 1024; // 48 MiB
+const MAX_DECODE_BYTES = 48 * 1024 * 1024; // 48 MiB compressed input cap for decodeAudioData
+const MAX_CACHED_TRACKS = 5;
+const MAX_CACHED_PCM_BYTES = 160 * 1024 * 1024; // ~160 MiB decoded stereo float32 (~7.5 min x 5)
 
 function ensureHostAudioContainer(): HTMLElement | null {
   if (typeof document === 'undefined' || !document.body) return null;
@@ -42,11 +47,22 @@ function ensureHostAudioContainer(): HTMLElement | null {
   return el;
 }
 
+function estimateBufferPcmBytes(buf: AudioBuffer): number {
+  return buf.length * Math.max(1, buf.numberOfChannels) * 4;
+}
+
 export interface RuneMusicPlayerCallbacks {
   onTimeUpdate?: (positionMs: number, durationSec: number) => void;
   onPlayStateChange?: (playing: boolean) => void;
+  onBufferingChange?: (loading: boolean) => void;
   onEnded?: () => void;
   onError?: (message: string) => void;
+}
+
+interface CachedTrackBuffer {
+  buffer: AudioBuffer;
+  pcmBytes: number;
+  lastUsedAt: number;
 }
 
 export class RuneMusicPlayer {
@@ -58,6 +74,17 @@ export class RuneMusicPlayer {
   private keepaliveOsc: OscillatorNode | null = null;
   private keepaliveGain: GainNode | null = null;
 
+  // Priority LRU decoded AudioBuffer cache (current track always pinned!)
+  private decodedCache = new Map<string, CachedTrackBuffer>();
+  private activeTrackId: string | null = null;
+  private loadingTrack = false;
+  private pendingStartPaused = false;
+
+  // Priority-1 background preloader (immediately aborted whenever Priority-0 load starts for another track!)
+  private preloadTrackId: string | null = null;
+  private preloadAbortCtrl: AbortController | null = null;
+  private preloadPromise: Promise<AudioBuffer | null> | null = null;
+
   // Primary decoded AudioBuffer playback state
   private currentBuffer: AudioBuffer | null = null;
   private bufferSource: AudioBufferSourceNode | null = null;
@@ -66,7 +93,7 @@ export class RuneMusicPlayer {
   private bufferOffsetSec = 0;
   private progressTimer: number | null = null;
 
-  // Streaming fallback (<audio> element) for >48MB mixes / live streams
+  // Streaming fallback (<audio> element) for >48MB mixes / unsupported codecs
   private fallbackAudioEl: HTMLAudioElement | null = null;
   private fallbackSourceNode: MediaElementAudioSourceNode | null = null;
   private usingFallbackEl = false;
@@ -167,22 +194,40 @@ export class RuneMusicPlayer {
       const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
       this.callbacks.onTimeUpdate?.(posMs, dur);
     });
-    audio.addEventListener('play', () => {
-      if (!this.disposed && this.usingFallbackEl) this.callbacks.onPlayStateChange?.(true);
+    // Listen to 'playing' (actual frames flowing!) and 'waiting' (buffering) — NEVER 'play' —
+    // so progress never ticks upward while YouTube is still buffering silent frames!
+    audio.addEventListener('waiting', () => {
+      if (!this.disposed && this.usingFallbackEl) {
+        this.loadingTrack = true;
+        this.callbacks.onBufferingChange?.(true);
+      }
+    });
+    audio.addEventListener('playing', () => {
+      if (!this.disposed && this.usingFallbackEl) {
+        this.loadingTrack = false;
+        this.callbacks.onBufferingChange?.(false);
+        this.callbacks.onPlayStateChange?.(true);
+      }
     });
     audio.addEventListener('pause', () => {
       if (!this.disposed && this.usingFallbackEl && !audio.ended) {
+        this.loadingTrack = false;
+        this.callbacks.onBufferingChange?.(false);
         this.callbacks.onPlayStateChange?.(false);
       }
     });
     audio.addEventListener('ended', () => {
       if (!this.disposed && this.usingFallbackEl) {
+        this.loadingTrack = false;
+        this.callbacks.onBufferingChange?.(false);
         this.callbacks.onPlayStateChange?.(false);
         this.callbacks.onEnded?.();
       }
     });
     audio.addEventListener('error', () => {
       if (this.disposed || !this.usingFallbackEl || !audio.src) return;
+      this.loadingTrack = false;
+      this.callbacks.onBufferingChange?.(false);
       this.callbacks.onError?.('Не удалось воспроизвести аудиотрек');
     });
 
@@ -251,6 +296,114 @@ export class RuneMusicPlayer {
     return this.rtcDestination?.stream ?? null;
   }
 
+  public hasCached(trackId: string): boolean {
+    return this.decodedCache.has(trackId);
+  }
+
+  public isLoading(): boolean {
+    return this.loadingTrack;
+  }
+
+  public isPausedPending(): boolean {
+    return this.pendingStartPaused;
+  }
+
+  public evictCache(trackId: string): void {
+    this.decodedCache.delete(trackId);
+    if (this.preloadTrackId === trackId) {
+      this.cancelPreload();
+    }
+  }
+
+  private putCache(trackId: string, buffer: AudioBuffer): void {
+    const pcmBytes = estimateBufferPcmBytes(buffer);
+    this.decodedCache.set(trackId, {
+      buffer,
+      pcmBytes,
+      lastUsedAt: Date.now(),
+    });
+    this.enforceCacheBudget(trackId);
+  }
+
+  private enforceCacheBudget(justAddedId: string): void {
+    let totalBytes = 0;
+    for (const entry of this.decodedCache.values()) {
+      totalBytes += entry.pcmBytes;
+    }
+    while (
+      this.decodedCache.size > MAX_CACHED_TRACKS ||
+      (totalBytes > MAX_CACHED_PCM_BYTES && this.decodedCache.size > 1)
+    ) {
+      let oldestKey: string | null = null;
+      let oldestTs = Infinity;
+      for (const [key, entry] of this.decodedCache.entries()) {
+        if (key === this.activeTrackId || key === justAddedId) continue;
+        if (entry.lastUsedAt < oldestTs) {
+          oldestTs = entry.lastUsedAt;
+          oldestKey = key;
+        }
+      }
+      if (!oldestKey) break;
+      const evicted = this.decodedCache.get(oldestKey);
+      this.decodedCache.delete(oldestKey);
+      if (evicted) totalBytes -= evicted.pcmBytes;
+    }
+  }
+
+  public cancelPreload(): void {
+    this.preloadAbortCtrl?.abort();
+    this.preloadAbortCtrl = null;
+    this.preloadTrackId = null;
+    this.preloadPromise = null;
+  }
+
+  /**
+   * Priority-1 background preloader for upcoming queue tracks.
+   * Never runs while the active track is still loading, and is immediately aborted (or promoted!)
+   * if the user switches tracks.
+   */
+  public preloadTrack(trackId: string, url: string): void {
+    if (this.disposed || !trackId || !url) return;
+    if (this.decodedCache.has(trackId)) return;
+    if (this.loadingTrack) return; // Active track ALWAYS has strict priority!
+    if (this.preloadTrackId === trackId && this.preloadPromise) return;
+
+    const ctx = this.ensureAudioContext();
+    if (!ctx) return;
+
+    this.cancelPreload();
+    const ctrl = new AbortController();
+    this.preloadTrackId = trackId;
+    this.preloadAbortCtrl = ctrl;
+
+    const task = (async (): Promise<AudioBuffer | null> => {
+      try {
+        const resp = await fetch(url, { signal: ctrl.signal });
+        if (!resp.ok) return null;
+        const contentLenHeader = resp.headers.get('content-length');
+        const contentLen = contentLenHeader ? Number(contentLenHeader) : 0;
+        if (Number.isFinite(contentLen) && contentLen > MAX_DECODE_BYTES) return null;
+        const rawBuf = await resp.arrayBuffer();
+        if (ctrl.signal.aborted || this.disposed) return null;
+        if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_DECODE_BYTES) return null;
+        const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+        if (ctrl.signal.aborted || this.disposed) return null;
+        this.putCache(trackId, decoded);
+        return decoded;
+      } catch {
+        return null;
+      } finally {
+        if (this.preloadAbortCtrl === ctrl) {
+          this.preloadAbortCtrl = null;
+          this.preloadTrackId = null;
+          this.preloadPromise = null;
+        }
+      }
+    })();
+
+    this.preloadPromise = task;
+  }
+
   /** Returns normalized `0..1` real-time frequency bars from the host's live audio graph. */
   public getFrequencyBars(barCount: number): number[] {
     if (!this.analyser || !this.isPlaying()) {
@@ -286,7 +439,7 @@ export class RuneMusicPlayer {
       if (this.disposed || !this.bufferPlaying || !this.currentBuffer) return;
       const posMs = this.getPositionMs();
       this.callbacks.onTimeUpdate?.(posMs, this.currentBuffer.duration);
-    }, 250);
+    }, 300);
   }
 
   private detachBufferSource(): void {
@@ -322,6 +475,7 @@ export class RuneMusicPlayer {
     this.bufferOffsetSec = safeOffset;
     this.bufferStartedAtCtxSec = ctx.currentTime;
     this.bufferPlaying = true;
+    this.loadingTrack = false;
 
     src.onended = () => {
       if (this.disposed || this.loadEpoch !== epoch || this.bufferSource !== src) return;
@@ -335,16 +489,21 @@ export class RuneMusicPlayer {
 
     src.start(0, safeOffset);
     this.startProgressTimer();
+    this.callbacks.onBufferingChange?.(false);
     this.callbacks.onTimeUpdate?.(Math.round(safeOffset * 1000), buf.duration);
     this.callbacks.onPlayStateChange?.(true);
   }
 
   public async loadAndPlay(
     url: string,
-    opts?: { isObjectUrl?: boolean; startPositionSec?: number },
+    opts?: { trackId?: string; isObjectUrl?: boolean; startPositionSec?: number },
   ): Promise<MediaStream | null> {
     const ctx = this.ensureAudioContext();
     const epoch = ++this.loadEpoch;
+    const trackKey = opts?.trackId ?? url;
+    this.activeTrackId = trackKey;
+    this.pendingStartPaused = false;
+
     this.abortCtrl?.abort();
     const abortCtrl = new AbortController();
     this.abortCtrl = abortCtrl;
@@ -352,6 +511,7 @@ export class RuneMusicPlayer {
     this.stopProgressTimer();
     this.detachBufferSource();
     this.bufferPlaying = false;
+    this.bufferOffsetSec = opts?.startPositionSec ?? 0;
     this.currentBuffer = null;
     this.usingFallbackEl = false;
     if (this.fallbackAudioEl) {
@@ -364,7 +524,64 @@ export class RuneMusicPlayer {
       await ctx.resume().catch(() => {});
     }
 
-    // Primary path: fetch bytes & decode directly to WebAudio AudioBuffer (100% WebRTC PCM!)
+    // Priority 0: check if a background preload is already fetching THIS exact track vs another track!
+    let promotedPreload: Promise<AudioBuffer | null> | null = null;
+    if (this.preloadTrackId === trackKey && this.preloadPromise) {
+      promotedPreload = this.preloadPromise;
+    } else {
+      // Immediately cancel any background preload of other tracks so 100% bandwidth serves current!
+      this.cancelPreload();
+    }
+
+    // Fast-path #1: Instant RAM cache hit (< 3 ms, zero network/decode!)
+    const cached = this.decodedCache.get(trackKey);
+    if (cached && ctx && this.rtcMixBus) {
+      cached.lastUsedAt = Date.now();
+      this.currentBuffer = cached.buffer;
+      this.usingFallbackEl = false;
+      if (this.pendingStartPaused) {
+        this.loadingTrack = false;
+        this.callbacks.onBufferingChange?.(false);
+        this.callbacks.onTimeUpdate?.(
+          Math.round((opts?.startPositionSec ?? 0) * 1000),
+          cached.buffer.duration,
+        );
+        this.callbacks.onPlayStateChange?.(false);
+      } else {
+        this.startBufferFromOffset(opts?.startPositionSec ?? 0, epoch);
+      }
+      return this.getOutboundStream();
+    }
+
+    this.loadingTrack = true;
+    this.callbacks.onBufferingChange?.(true);
+
+    // Fast-path #2: Promote in-flight background preload of THIS exact track!
+    if (promotedPreload && ctx && this.rtcMixBus) {
+      const preloadedBuf = await promotedPreload;
+      if (this.disposed || this.loadEpoch !== epoch) return this.getOutboundStream();
+      if (preloadedBuf) {
+        this.currentBuffer = preloadedBuf;
+        this.usingFallbackEl = false;
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => {});
+        }
+        if (this.pendingStartPaused) {
+          this.loadingTrack = false;
+          this.callbacks.onBufferingChange?.(false);
+          this.callbacks.onTimeUpdate?.(
+            Math.round((opts?.startPositionSec ?? 0) * 1000),
+            preloadedBuf.duration,
+          );
+          this.callbacks.onPlayStateChange?.(false);
+        } else {
+          this.startBufferFromOffset(opts?.startPositionSec ?? 0, epoch);
+        }
+        return this.getOutboundStream();
+      }
+    }
+
+    // Primary Priority-0 fetch + decode directly to WebAudio AudioBuffer (100% WebRTC PCM!)
     if (ctx && this.rtcMixBus) {
       try {
         const resp = await fetch(url, { signal: abortCtrl.signal });
@@ -379,12 +596,23 @@ export class RuneMusicPlayer {
           if (rawBuf.byteLength > 0 && rawBuf.byteLength <= MAX_DECODE_BYTES) {
             const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
             if (this.disposed || this.loadEpoch !== epoch) return this.getOutboundStream();
+            this.putCache(trackKey, decoded);
             this.currentBuffer = decoded;
             this.usingFallbackEl = false;
             if (ctx.state === 'suspended') {
               await ctx.resume().catch(() => {});
             }
-            this.startBufferFromOffset(opts?.startPositionSec ?? 0, epoch);
+            if (this.pendingStartPaused) {
+              this.loadingTrack = false;
+              this.callbacks.onBufferingChange?.(false);
+              this.callbacks.onTimeUpdate?.(
+                Math.round((opts?.startPositionSec ?? 0) * 1000),
+                decoded.duration,
+              );
+              this.callbacks.onPlayStateChange?.(false);
+            } else {
+              this.startBufferFromOffset(opts?.startPositionSec ?? 0, epoch);
+            }
             return this.getOutboundStream();
           }
         }
@@ -412,14 +640,25 @@ export class RuneMusicPlayer {
         // Ignore seek-before-metadata.
       }
     }
-    await audio.play();
+    if (!this.pendingStartPaused) {
+      await audio.play();
+    } else {
+      this.loadingTrack = false;
+      this.callbacks.onBufferingChange?.(false);
+      this.callbacks.onPlayStateChange?.(false);
+    }
     return this.getOutboundStream();
   }
 
   public async play(): Promise<void> {
+    this.pendingStartPaused = false;
     const ctx = this.audioCtx;
     if (ctx && ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
+    }
+    if (this.loadingTrack) {
+      this.callbacks.onBufferingChange?.(true);
+      return;
     }
     if (!this.usingFallbackEl && this.currentBuffer) {
       if (this.bufferPlaying) return;
@@ -434,14 +673,19 @@ export class RuneMusicPlayer {
   }
 
   public pause(): void {
-    if (!this.usingFallbackEl && this.currentBuffer) {
-      if (!this.bufferPlaying) return;
-      const curPos = this.getPositionMs() / 1000;
-      this.bufferOffsetSec = Math.max(0, Math.min(this.currentBuffer.duration, curPos));
-      this.bufferPlaying = false;
-      this.detachBufferSource();
-      this.stopProgressTimer();
-      this.callbacks.onPlayStateChange?.(false);
+    this.pendingStartPaused = true;
+    if (!this.usingFallbackEl) {
+      if (this.currentBuffer && this.bufferPlaying) {
+        const curPos = this.getPositionMs() / 1000;
+        this.bufferOffsetSec = Math.max(0, Math.min(this.currentBuffer.duration, curPos));
+        this.bufferPlaying = false;
+        this.detachBufferSource();
+        this.stopProgressTimer();
+        this.callbacks.onPlayStateChange?.(false);
+      } else if (this.loadingTrack) {
+        // User pressed Pause while track is downloading/decoding: keep caching silently in paused state
+        this.callbacks.onPlayStateChange?.(false);
+      }
       return;
     }
     if (this.fallbackAudioEl) {
@@ -498,6 +742,7 @@ export class RuneMusicPlayer {
   }
 
   public isPlaying(): boolean {
+    if (this.loadingTrack) return false;
     if (!this.usingFallbackEl && this.currentBuffer) {
       return this.bufferPlaying;
     }
@@ -505,19 +750,24 @@ export class RuneMusicPlayer {
       this.fallbackAudioEl &&
         !this.fallbackAudioEl.paused &&
         !this.fallbackAudioEl.ended &&
+        this.fallbackAudioEl.readyState >= 3 &&
         this.fallbackAudioEl.src,
     );
   }
 
   public stop(): void {
     this.loadEpoch += 1;
+    this.activeTrackId = null;
+    this.loadingTrack = false;
+    this.pendingStartPaused = false;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.cancelPreload();
     this.stopProgressTimer();
     this.detachBufferSource();
     this.bufferPlaying = false;
-    this.currentBuffer = null;
     this.bufferOffsetSec = 0;
+    this.currentBuffer = null;
     this.usingFallbackEl = false;
     if (this.fallbackAudioEl) {
       this.fallbackAudioEl.pause();
@@ -529,6 +779,7 @@ export class RuneMusicPlayer {
   public dispose(): void {
     this.disposed = true;
     this.stop();
+    this.decodedCache.clear();
     try {
       this.keepaliveOsc?.stop();
       this.keepaliveOsc?.disconnect();

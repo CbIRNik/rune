@@ -584,6 +584,9 @@ export const App: React.FC = () => {
     musicSyncHostVolumeRef.current = musicSyncHostVolume;
   }, [musicSyncHostVolume]);
   const hostMusicVolBroadcastTimerRef = useRef<number | null>(null);
+  const lastHostVolSentAtRef = useRef<number>(0);
+  const hostTrackSwitchEpochRef = useRef<number>(0);
+  const musicPreloadTimerRef = useRef<number | null>(null);
   const [musicAllowEveryonePref, setMusicAllowEveryonePref] = useState<boolean>(false);
   const musicAllowEveryonePrefRef = useRef<boolean>(false);
   useEffect(() => {
@@ -598,6 +601,7 @@ export const App: React.FC = () => {
   const onMusicStateHandlerRef = useRef<
     (senderId: string, state: MusicRoomState | null) => void
   >(() => {});
+  const onMusicVolumeHandlerRef = useRef<(senderId: string, volume: number) => void>(() => {});
   const onMusicCommandHandlerRef = useRef<
     (senderId: string, cmd: MusicControlCommand) => void
   >(() => {});
@@ -2007,6 +2011,9 @@ export const App: React.FC = () => {
       },
       onMusicState: (senderId, nextState) => {
         onMusicStateHandlerRef.current(senderId, nextState);
+      },
+      onMusicVolume: (senderId, vol) => {
+        onMusicVolumeHandlerRef.current(senderId, vol);
       },
       onMusicCommand: (senderId, cmd) => {
         onMusicCommandHandlerRef.current(senderId, cmd);
@@ -3905,6 +3912,11 @@ export const App: React.FC = () => {
 
   const stopLocalMusicBroadcast = useCallback(() => {
     const cur = localMusicStateRef.current;
+    hostTrackSwitchEpochRef.current += 1;
+    if (musicPreloadTimerRef.current !== null) {
+      window.clearTimeout(musicPreloadTimerRef.current);
+      musicPreloadTimerRef.current = null;
+    }
     musicPlayerRef.current?.stop();
     for (const item of hostTrackUrlsRef.current.values()) {
       if (item.isObjectUrl) {
@@ -4011,11 +4023,27 @@ export const App: React.FC = () => {
       onPlayStateChange: (playing) => {
         const cur = localMusicStateRef.current;
         if (!cur || !cur.current) return;
-        if (cur.playing === playing) return;
+        const nowLoading = player.isLoading();
+        if (cur.playing === playing && Boolean(cur.loading) === nowLoading) return;
         const updated: MusicRoomState = {
           ...cur,
           seq: ++musicSeqRef.current,
-          playing,
+          playing: nowLoading ? false : playing,
+          loading: nowLoading,
+          positionMs: player.getPositionMs(),
+          updatedAtMs: Date.now(),
+        };
+        publishHostMusicState(updated);
+      },
+      onBufferingChange: (loading) => {
+        const cur = localMusicStateRef.current;
+        if (!cur || !cur.current) return;
+        if (Boolean(cur.loading) === loading) return;
+        const updated: MusicRoomState = {
+          ...cur,
+          seq: ++musicSeqRef.current,
+          loading,
+          playing: loading ? false : player.isPlaying(),
           positionMs: player.getPositionMs(),
           updatedAtMs: Date.now(),
         };
@@ -4057,6 +4085,33 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  /** Schedules Priority-1 background preloading of the next track(s) ONLY after active track starts smoothly. */
+  const scheduleNextTrackPreload = useCallback((queue: MusicTrackMeta[], currentIndex: number) => {
+    if (musicPreloadTimerRef.current !== null) {
+      window.clearTimeout(musicPreloadTimerRef.current);
+      musicPreloadTimerRef.current = null;
+    }
+    const player = musicPlayerRef.current;
+    if (!player || queue.length <= 1) return;
+    musicPreloadTimerRef.current = window.setTimeout(() => {
+      musicPreloadTimerRef.current = null;
+      if (player.isLoading()) return;
+      const latest = localMusicStateRef.current;
+      const q = latest?.queue ?? queue;
+      const idx = latest ? latest.currentIndex : currentIndex;
+      // Pick the first upcoming non-resolving track that isn't already cached (wraps around queue)
+      for (let offset = 1; offset <= Math.min(2, q.length - 1); offset += 1) {
+        const candidate = q[(idx + offset) % q.length];
+        if (!candidate || candidate.resolving || player.hasCached(candidate.id)) continue;
+        const entry = hostTrackUrlsRef.current.get(candidate.id);
+        if (entry) {
+          player.preloadTrack(candidate.id, entry.playUrl);
+          break;
+        }
+      }
+    }, 750);
+  }, []);
+
   const playHostQueueIndex = useCallback(
     async (index: number, queue: MusicTrackMeta[], allowEveryone: boolean) => {
       if (index < 0 || index >= queue.length) return;
@@ -4072,40 +4127,94 @@ export const App: React.FC = () => {
         return;
       }
       setMusicError(null);
+      if (musicPreloadTimerRef.current !== null) {
+        window.clearTimeout(musicPreloadTimerRef.current);
+        musicPreloadTimerRef.current = null;
+      }
       // If we were listening to a remote peer's stream, unsubscribe cleanly when starting our own!
       if (listenedMusicHostIdRef.current) {
         listenedMusicHostIdRef.current = null;
         setListenedMusicHostId(null);
         voiceRtcRef.current?.listenToMusicHost(null);
       }
+      const switchEpoch = ++hostTrackSwitchEpochRef.current;
       const player = ensureHostMusicPlayer();
+      const isInstantHit = player.hasCached(track.id);
+
+      // Optimistic instant track switch: UI & listeners update in < 30 ms over P2P DataChannel!
+      // While loading (not yet cached), `playing: false, loading: true` prevents fake progress ticking!
+      publishHostMusicState({
+        seq: ++musicSeqRef.current,
+        hostPeerId: currentUserRef.current.runeId,
+        hostDisplayName: currentUserRef.current.displayName,
+        allowEveryoneControl: allowEveryone,
+        hostVolume: musicVolumeRef.current,
+        playing: isInstantHit,
+        loading: !isInstantHit,
+        positionMs: 0,
+        updatedAtMs: Date.now(),
+        current: track,
+        queue,
+        currentIndex: index,
+      });
+
       try {
         const outboundStream = await player.loadAndPlay(entry.playUrl, {
+          trackId: track.id,
           isObjectUrl: entry.isObjectUrl,
         });
+        if (hostTrackSwitchEpochRef.current !== switchEpoch) return;
         voiceRtcRef.current?.setMusicStream(outboundStream);
+        const latest = localMusicStateRef.current;
+        const latestQueue = latest?.queue ?? queue;
+        const latestIdx = latestQueue.findIndex((t) => t.id === track.id);
+        const finalIdx = latestIdx >= 0 ? latestIdx : index;
+        const actualDur = player.getDurationSec();
+        const finalTrack =
+          actualDur > 0 && actualDur !== track.durationSec
+            ? { ...track, durationSec: actualDur }
+            : track;
+        const syncedQueue =
+          finalTrack !== track
+            ? latestQueue.map((t) => (t.id === track.id ? finalTrack : t))
+            : latestQueue;
         const nextState: MusicRoomState = {
           seq: ++musicSeqRef.current,
           hostPeerId: currentUserRef.current.runeId,
           hostDisplayName: currentUserRef.current.displayName,
-          allowEveryoneControl: allowEveryone,
+          allowEveryoneControl: latest?.allowEveryoneControl ?? allowEveryone,
           hostVolume: musicVolumeRef.current,
-          playing: true,
-          positionMs: 0,
+          playing: player.isPlaying(),
+          loading: player.isLoading(),
+          positionMs: player.getPositionMs(),
           updatedAtMs: Date.now(),
-          current: track,
-          queue,
-          currentIndex: index,
+          current: finalTrack,
+          queue: syncedQueue,
+          currentIndex: finalIdx,
         };
         publishHostMusicState(nextState);
+        if (!player.isLoading()) {
+          scheduleNextTrackPreload(syncedQueue, finalIdx);
+        }
       } catch (err) {
+        if (hostTrackSwitchEpochRef.current !== switchEpoch) return;
         const msg =
           err instanceof Error ? err.message : 'Не удалось запустить воспроизведение аудиотрека';
         setMusicError(msg);
         notify(msg);
+        const latest = localMusicStateRef.current;
+        if (latest) {
+          publishHostMusicState({
+            ...latest,
+            seq: ++musicSeqRef.current,
+            playing: false,
+            loading: false,
+            updatedAtMs: Date.now(),
+          });
+        }
       }
     },
-    [ensureHostMusicPlayer, locale, notify, publishHostMusicState],
+    [ensureHostMusicPlayer, locale, notify, publishHostMusicState, scheduleNextTrackPreload],
   );
 
   useEffect(() => {
@@ -4127,9 +4236,10 @@ export const App: React.FC = () => {
           queue: nextQueue,
         };
         publishHostMusicState(updated);
+        scheduleNextTrackPreload(nextQueue, cur.currentIndex);
       }
     },
-    [playHostQueueIndex, publishHostMusicState],
+    [playHostQueueIndex, publishHostMusicState, scheduleNextTrackPreload],
   );
 
   const handleAddLocalAudioFiles = useCallback(
@@ -4244,6 +4354,7 @@ export const App: React.FC = () => {
             updatedAtMs: Date.now(),
             queue: nextQueue,
           });
+          scheduleNextTrackPreload(nextQueue, latest.currentIndex);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Не удалось загрузить трек с YouTube';
@@ -4315,12 +4426,29 @@ export const App: React.FC = () => {
 
       if (cmd.action === 'toggle_play') {
         if (!player || !cur.current) return;
+        if (cur.loading) {
+          if (player.isPausedPending()) {
+            void player.play();
+          } else {
+            player.pause();
+            publishHostMusicState({
+              ...cur,
+              seq: ++musicSeqRef.current,
+              playing: false,
+              loading: false,
+              positionMs: player.getPositionMs(),
+              updatedAtMs: Date.now(),
+            });
+          }
+          return;
+        }
         if (cur.playing) {
           player.pause();
           publishHostMusicState({
             ...cur,
             seq: ++musicSeqRef.current,
             playing: false,
+            loading: false,
             positionMs: player.getPositionMs(),
             updatedAtMs: Date.now(),
           });
@@ -4331,7 +4459,8 @@ export const App: React.FC = () => {
             publishHostMusicState({
               ...latest,
               seq: ++musicSeqRef.current,
-              playing: true,
+              playing: player.isPlaying(),
+              loading: player.isLoading(),
               positionMs: player.getPositionMs(),
               updatedAtMs: Date.now(),
             });
@@ -4397,6 +4526,7 @@ export const App: React.FC = () => {
           }
         }
         hostTrackUrlsRef.current.delete(cmd.trackId);
+        musicPlayerRef.current?.evictCache(cmd.trackId);
         const nextQueue = cur.queue.filter((t) => t.id !== cmd.trackId);
         if (nextQueue.length === 0) {
           stopLocalMusicBroadcast();
@@ -4507,24 +4637,32 @@ export const App: React.FC = () => {
         return;
       }
       if (localMusicStateRef.current) {
-        // Host changed volume -> broadcast `hostVolume` smoothly (throttled ~120ms)
-        if (hostMusicVolBroadcastTimerRef.current !== null) {
-          window.clearTimeout(hostMusicVolBroadcastTimerRef.current);
+        // Host changed volume -> stream lightweight 38 B `music_vol` over P2P DataChannel (~35ms throttle!)
+        localMusicStateRef.current = { ...localMusicStateRef.current, hostVolume: clamped };
+        const now = Date.now();
+        const sendVolNow = () => {
+          lastHostVolSentAtRef.current = Date.now();
+          voiceRtcRef.current?.broadcastMusicVolume(musicVolumeRef.current);
+        };
+        if (now - lastHostVolSentAtRef.current >= 35) {
+          if (hostMusicVolBroadcastTimerRef.current !== null) {
+            window.clearTimeout(hostMusicVolBroadcastTimerRef.current);
+            hostMusicVolBroadcastTimerRef.current = null;
+          }
+          sendVolNow();
+        } else {
+          if (hostMusicVolBroadcastTimerRef.current !== null) {
+            window.clearTimeout(hostMusicVolBroadcastTimerRef.current);
+          }
+          hostMusicVolBroadcastTimerRef.current = window.setTimeout(() => {
+            hostMusicVolBroadcastTimerRef.current = null;
+            if (!localMusicStateRef.current) return;
+            sendVolNow();
+          }, 35);
         }
-        hostMusicVolBroadcastTimerRef.current = window.setTimeout(() => {
-          hostMusicVolBroadcastTimerRef.current = null;
-          const latest = localMusicStateRef.current;
-          if (!latest) return;
-          publishHostMusicState({
-            ...latest,
-            seq: ++musicSeqRef.current,
-            hostVolume: musicVolumeRef.current,
-            updatedAtMs: Date.now(),
-          });
-        }, 120);
       }
     },
-    [musicMuted, publishHostMusicState],
+    [musicMuted],
   );
 
   const handleToggleSyncHostVolume = useCallback(() => {
@@ -4611,6 +4749,27 @@ export const App: React.FC = () => {
         const hv = Math.max(0, Math.min(100, Math.round(normalized.hostVolume)));
         setMusicVolume(hv);
         musicVolumeRef.current = hv;
+        voiceRtcRef.current?.setMusicPlaybackVolume(hv, musicMuted);
+      }
+    };
+    onMusicVolumeHandlerRef.current = (senderId, vol) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(vol)));
+      const prev = remoteMusicSessionsRef.current[senderId];
+      if (prev && prev.hostVolume !== clamped) {
+        const nextSess = { ...prev, hostVolume: clamped };
+        remoteMusicSessionsRef.current = {
+          ...remoteMusicSessionsRef.current,
+          [senderId]: nextSess,
+        };
+        setRemoteMusicSessions((curr) =>
+          curr[senderId] ? { ...curr, [senderId]: { ...curr[senderId], hostVolume: clamped } } : curr,
+        );
+      }
+      if (listenedMusicHostIdRef.current === senderId && musicSyncHostVolumeRef.current) {
+        setMusicVolume(clamped);
+        musicVolumeRef.current = clamped;
+        voiceRtcRef.current?.setMusicPlaybackVolume(clamped, false);
+        if (clamped > 0 && musicMuted) setMusicMuted(false);
       }
     };
     onMusicCommandHandlerRef.current = (senderId, cmd) => {

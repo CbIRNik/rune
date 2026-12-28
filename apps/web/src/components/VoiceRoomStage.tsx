@@ -243,7 +243,7 @@ const LiveMusicEqualizer: React.FC<{
     let active = true;
     const tick = (ts: number) => {
       if (!active) return;
-      if (ts - lastFrameRef.current >= 42) {
+      if (ts - lastFrameRef.current >= 65) {
         lastFrameRef.current = ts;
         const raw = getBars(barCount);
         const energy = raw.reduce((acc, v) => acc + v, 0);
@@ -428,7 +428,9 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   }, [listenedMusicHostId, localMusicState, remoteMusicSessions]);
 
   const anyPlaying = Boolean(
-    viewedSession?.playing || audibleSession?.playing || localMusicState?.playing,
+    (viewedSession?.playing && !viewedSession?.loading) ||
+      (audibleSession?.playing && !audibleSession?.loading) ||
+      (localMusicState?.playing && !localMusicState?.loading),
   );
 
   useEffect(() => {
@@ -440,7 +442,9 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
 
   const computeLivePosSec = (sess: MusicRoomState | null): number => {
     if (!sess?.current) return 0;
-    const elapsedMs = sess.playing ? Math.max(0, musicClockNow - sess.updatedAtMs) : 0;
+    // Never advance the visual clock while the track is still downloading/buffering!
+    const elapsedMs =
+      sess.playing && !sess.loading ? Math.max(0, musicClockNow - sess.updatedAtMs) : 0;
     const rawSec = (sess.positionMs + elapsedMs) / 1000;
     const dur = sess.current.durationSec;
     return dur > 0 ? Math.min(dur, rawSec) : rawSec;
@@ -1769,7 +1773,11 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                   </div>
 
                   <LiveMusicEqualizer
-                    playing={Boolean(viewedSession?.playing && (isViewingSelfStream || isListeningViewedRemote))}
+                    playing={Boolean(
+                      viewedSession?.playing &&
+                        !viewedSession?.loading &&
+                        (isViewingSelfStream || isListeningViewedRemote),
+                    )}
                     barCount={24}
                     variant="panel"
                     getBars={(c) => getMusicEqBars(viewedHostId, c)}
@@ -1787,12 +1795,22 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                         Math.floor(viewedPosSec),
                       )}
                       style={{ '--slider-pct': `${viewedProgressPct}%` } as React.CSSProperties}
-                      disabled={!canControlViewed || viewedTrack.durationSec <= 0}
+                      disabled={
+                        !canControlViewed ||
+                        Boolean(viewedSession?.loading) ||
+                        viewedTrack.durationSec <= 0
+                      }
                       onChange={(e) => onMusicSeek(viewedHostId, Number(e.target.value) * 1000)}
                       aria-label={locale === 'en' ? 'Seek track' : 'Перемотка трека'}
                     />
                     <div className="ytm-seek-times">
-                      <span>{formatTrackTime(viewedPosSec)}</span>
+                      <span>
+                        {viewedSession?.loading
+                          ? locale === 'en'
+                            ? 'Loading…'
+                            : 'Загрузка…'
+                          : formatTrackTime(viewedPosSec)}
+                      </span>
                       <span>
                         {viewedTrack.durationSec > 0
                           ? formatTrackTime(viewedTrack.durationSec)
@@ -1816,16 +1834,26 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                         className="ytm-play-circle"
                         onClick={() => onMusicTogglePlay(viewedHostId)}
                         title={
-                          viewedSession?.playing
+                          viewedSession?.loading
                             ? locale === 'en'
-                              ? 'Pause'
-                              : 'Пауза'
-                            : locale === 'en'
-                              ? 'Play'
-                              : 'Воспроизвести'
+                              ? 'Loading (click to pause)'
+                              : 'Загрузка (нажмите для паузы)'
+                            : viewedSession?.playing
+                              ? locale === 'en'
+                                ? 'Pause'
+                                : 'Пауза'
+                              : locale === 'en'
+                                ? 'Play'
+                                : 'Воспроизвести'
                         }
                       >
-                        {viewedSession?.playing ? <Pause size={17} /> : <Play size={17} />}
+                        {viewedSession?.loading ? (
+                          <Loader2 size={17} className="spin" />
+                        ) : viewedSession?.playing ? (
+                          <Pause size={17} />
+                        ) : (
+                          <Play size={17} />
+                        )}
                       </button>
                       <button
                         type="button"
@@ -2031,7 +2059,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                 )}
               </div>
               <LiveMusicEqualizer
-                playing={Boolean(audibleSession?.playing)}
+                playing={Boolean(audibleSession?.playing && !audibleSession?.loading)}
                 barCount={4}
                 variant="compact"
                 getBars={(c) => getMusicEqBars(audibleHostId, c)}
@@ -2039,10 +2067,13 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
               <div className="ytm-minibar-text">
                 <div className="ytm-minibar-title">{audibleTrack.title}</div>
                 <div className="ytm-minibar-sub">
-                  {audibleTrack.author} · {formatTrackTime(audiblePosSec)}
-                  {audibleTrack.durationSec > 0
-                    ? ` / ${formatTrackTime(audibleTrack.durationSec)}`
-                    : ''}
+                  {audibleSession?.loading
+                    ? `${audibleTrack.author} · ${locale === 'en' ? 'Loading…' : 'Загрузка…'}`
+                    : `${audibleTrack.author} · ${formatTrackTime(audiblePosSec)}${
+                        audibleTrack.durationSec > 0
+                          ? ` / ${formatTrackTime(audibleTrack.durationSec)}`
+                          : ''
+                      }`}
                 </div>
               </div>
             </button>
@@ -2062,16 +2093,26 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                   className="ytm-play-circle small"
                   onClick={() => onMusicTogglePlay(audibleHostId)}
                   title={
-                    audibleSession?.playing
+                    audibleSession?.loading
                       ? locale === 'en'
-                        ? 'Pause'
-                        : 'Пауза'
-                      : locale === 'en'
-                        ? 'Play'
-                        : 'Воспроизвести'
+                        ? 'Loading (click to pause)'
+                        : 'Загрузка (нажмите для паузы)'
+                      : audibleSession?.playing
+                        ? locale === 'en'
+                          ? 'Pause'
+                          : 'Пауза'
+                        : locale === 'en'
+                          ? 'Play'
+                          : 'Воспроизвести'
                   }
                 >
-                  {audibleSession?.playing ? <Pause size={13.5} /> : <Play size={13.5} />}
+                  {audibleSession?.loading ? (
+                    <Loader2 size={13.5} className="spin" />
+                  ) : audibleSession?.playing ? (
+                    <Pause size={13.5} />
+                  ) : (
+                    <Play size={13.5} />
+                  )}
                 </button>
                 {(audibleSession?.queue.length ?? 0) > 1 && (
                   <button
