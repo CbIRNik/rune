@@ -293,6 +293,86 @@ pub struct SocialGraph {
     #[serde(default)]
     pub privacy_settings: UserPrivacySettings,
     pub updated_at: i64,
+    /// LWW-Element-Set deletion tombstones (Unix seconds) so deleted friends, DM chats,
+    /// groups, guilds, unblocked users, and removed nodes are NEVER resurrected during
+    /// multi-device / multi-node vault merges or stale mailbox replays.
+    #[serde(default)]
+    pub deleted_friends: BTreeMap<RuneId, i64>,
+    #[serde(default)]
+    pub deleted_dm_chats: BTreeMap<ChatId, i64>,
+    #[serde(default)]
+    pub deleted_groups: BTreeMap<GroupId, i64>,
+    #[serde(default)]
+    pub deleted_guilds: BTreeMap<GuildId, i64>,
+    #[serde(default)]
+    pub deleted_known_nodes: BTreeMap<NodeId, i64>,
+    #[serde(default)]
+    pub known_node_added_at: BTreeMap<NodeId, i64>,
+    #[serde(default)]
+    pub blocked_at: BTreeMap<RuneId, i64>,
+    #[serde(default)]
+    pub unblocked_at: BTreeMap<RuneId, i64>,
+}
+
+/// Legacy v1 `SocialGraph` layout (without LWW deletion tombstones) for seamless postcard
+/// migration of existing local SQLite profiles, remote vaults, and `.rune-profile` backups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacySocialGraphV1 {
+    pub version: u64,
+    pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub avatar_ref: Option<ExternalBlobRef>,
+    pub friends: BTreeMap<RuneId, FriendRecord>,
+    #[serde(default)]
+    pub dm_chats: BTreeMap<ChatId, DmChatRecord>,
+    #[serde(default)]
+    pub groups: BTreeMap<GroupId, GroupMembershipRecord>,
+    pub guilds: BTreeMap<GuildId, GuildMembershipRecord>,
+    #[serde(default)]
+    pub blocked_users: BTreeSet<RuneId>,
+    pub known_nodes: Vec<NodeEndpoint>,
+    pub vault_config: VaultConfig,
+    #[serde(default)]
+    pub privacy_settings: UserPrivacySettings,
+    pub updated_at: i64,
+}
+
+impl From<LegacySocialGraphV1> for SocialGraph {
+    fn from(v1: LegacySocialGraphV1) -> Self {
+        let mut known_node_added_at = BTreeMap::new();
+        for n in &v1.known_nodes {
+            known_node_added_at.insert(n.node_id, v1.updated_at.min(1));
+        }
+        let mut blocked_at = BTreeMap::new();
+        for b in &v1.blocked_users {
+            blocked_at.insert(*b, v1.updated_at.min(1));
+        }
+        Self {
+            version: v1.version,
+            display_name: v1.display_name,
+            bio: v1.bio,
+            avatar_ref: v1.avatar_ref,
+            friends: v1.friends,
+            dm_chats: v1.dm_chats,
+            groups: v1.groups,
+            guilds: v1.guilds,
+            blocked_users: v1.blocked_users,
+            known_nodes: v1.known_nodes,
+            vault_config: v1.vault_config,
+            privacy_settings: v1.privacy_settings,
+            updated_at: v1.updated_at,
+            deleted_friends: BTreeMap::new(),
+            deleted_dm_chats: BTreeMap::new(),
+            deleted_groups: BTreeMap::new(),
+            deleted_guilds: BTreeMap::new(),
+            deleted_known_nodes: BTreeMap::new(),
+            known_node_added_at,
+            blocked_at,
+            unblocked_at: BTreeMap::new(),
+        }
+    }
 }
 
 impl SocialGraph {
@@ -311,6 +391,24 @@ impl SocialGraph {
             vault_config: VaultConfig::default(),
             privacy_settings: UserPrivacySettings::default(),
             updated_at: now,
+            deleted_friends: BTreeMap::new(),
+            deleted_dm_chats: BTreeMap::new(),
+            deleted_groups: BTreeMap::new(),
+            deleted_guilds: BTreeMap::new(),
+            deleted_known_nodes: BTreeMap::new(),
+            known_node_added_at: BTreeMap::new(),
+            blocked_at: BTreeMap::new(),
+            unblocked_at: BTreeMap::new(),
+        }
+    }
+
+    /// Decodes a `postcard`-serialized `SocialGraph`, seamlessly upgrading legacy v1 blobs.
+    pub fn from_postcard_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
+        match postcard::from_bytes::<Self>(bytes) {
+            Ok(g) => Ok(g),
+            Err(v2_err) => postcard::from_bytes::<LegacySocialGraphV1>(bytes)
+                .map(Self::from)
+                .map_err(|_| ProtoError::Serialization(v2_err.to_string())),
         }
     }
 }

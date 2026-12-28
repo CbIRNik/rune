@@ -953,13 +953,46 @@ pub fn validate_youtube_url(raw: &str) -> Result<String, DaemonError> {
     Ok(parsed.to_string())
 }
 
-/// Validates an upstream media stream URL against loopback/private-network SSRF targets.
+pub fn is_forbidden_upstream_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_cgnat = a == 100 && (b & 0b1100_0000) == 64; // 100.64.0.0/10 (Tailscale / carrier-grade NAT)
+            let is_benchmark = a == 198 && (b == 18 || b == 19); // 198.18.0.0/15
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_benchmark
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_upstream_ip(IpAddr::V4(mapped_v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Validates an upstream media stream URL against loopback/private-network/CGNAT SSRF targets.
 pub fn validate_safe_upstream_audio_url(raw: &str) -> Result<reqwest::Url, DaemonError> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|_| DaemonError::InvalidState("invalid upstream audio stream URL".into()))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(DaemonError::InvalidState(
             "upstream audio stream URL must use http or https".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DaemonError::InvalidState(
+            "upstream audio stream URL must not contain userinfo".into(),
         ));
     }
     let host = parsed
@@ -969,37 +1002,67 @@ pub fn validate_safe_upstream_audio_url(raw: &str) -> Result<reqwest::Url, Daemo
     if host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
+        || host.ends_with(".internal")
         || host == "0.0.0.0"
     {
         return Err(DaemonError::InvalidState(
             "refusing to proxy loopback/local audio URL".into(),
         ));
     }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_forbidden_upstream_ip(ip)
+    {
+        return Err(DaemonError::InvalidState(
+            "refusing to proxy private/loopback/CGNAT IP audio URL".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Resolves DNS for an upstream audio URL and verifies EVERY returned IP is globally routable,
+/// returning a pinned `SocketAddr` so reqwest cannot fall victim to DNS rebinding.
+pub async fn resolve_and_pin_safe_upstream_audio_url(
+    raw: &str,
+) -> Result<(reqwest::Url, std::net::SocketAddr), DaemonError> {
+    let parsed = validate_safe_upstream_audio_url(raw)?;
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).to_string())
+        .ok_or_else(|| DaemonError::InvalidState("upstream audio URL missing host".into()))?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
     if let Ok(ip) = host.parse::<IpAddr>() {
-        let forbidden = match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-            }
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local()
-            }
-        };
-        if forbidden {
+        if is_forbidden_upstream_ip(ip) {
             return Err(DaemonError::InvalidState(
-                "refusing to proxy private/loopback IP audio URL".into(),
+                "refusing to proxy private/loopback/CGNAT IP audio URL".into(),
+            ));
+        }
+        return Ok((parsed, std::net::SocketAddr::new(ip, port)));
+    }
+
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| DaemonError::Network(format!("upstream DNS lookup failed: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(DaemonError::Network(
+            "upstream audio host resolved to zero addresses".into(),
+        ));
+    }
+    for addr in &addrs {
+        if is_forbidden_upstream_ip(addr.ip()) {
+            return Err(DaemonError::InvalidState(
+                "refusing to proxy upstream host resolving to private/loopback/CGNAT IP".into(),
             ));
         }
     }
-    Ok(parsed)
+    // Prefer IPv4 if available to avoid flaky dual-stack stalls, otherwise first resolved address.
+    let chosen = addrs
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4())
+        .unwrap_or(addrs[0]);
+    Ok((parsed, chosen))
 }
 
 /// Parses an official `yt-dlp` `SHA2-256SUMS` file and returns the 64-char lowercase hex digest

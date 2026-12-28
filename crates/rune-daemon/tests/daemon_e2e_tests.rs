@@ -1756,3 +1756,208 @@ async fn mutual_friend_handshake_multi_node_replication_dedup_and_crdt_vault_mer
     node_b_task.abort();
     node_c_task.abort();
 }
+
+#[tokio::test]
+async fn lww_tombstones_prevent_vault_resurrection_and_multidevice_dm_decrypts() {
+    let node_a_dir = TempDir::new().unwrap();
+    let node_b_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+
+    let (node_a, _st_a, node_a_task) = spawn_node(&node_a_dir, 512 * 1024).await;
+    let (node_b, _st_b, node_b_task) = spawn_node(&node_b_dir, 512 * 1024).await;
+
+    let mut alice = new_daemon(&daemons_dir, "alice-lww").await;
+    let mut bob_dev1 = new_daemon(&daemons_dir, "bob-dev1").await;
+
+    let alice_acc = alice
+        .create_account("Alice", "alice-pw", false, SeedWordCount::Words12, "Alice Mac")
+        .await
+        .unwrap();
+    let bob_acc = bob_dev1
+        .create_account("Bob", "bob-pw", false, SeedWordCount::Words12, "Bob Mac")
+        .await
+        .unwrap();
+
+    alice.add_known_node(node_a.clone()).await.unwrap();
+    alice.add_known_node(node_b.clone()).await.unwrap();
+    bob_dev1.add_known_node(node_a.clone()).await.unwrap();
+
+    let vault_cfg = VaultConfig {
+        mode: VaultSyncMode::Manual,
+        manual_nodes: vec![node_a.clone()],
+        auto_replica_count: 1,
+    };
+    {
+        let s = alice.profiles_mut().active_session_mut().unwrap();
+        s.social_graph.vault_config = vault_cfg.clone();
+    }
+
+    let bob_rune = bob_dev1.generate_contact_rune(vec![node_a.clone()]).unwrap();
+    alice.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    let dm_chan = ChannelId(uuid::Uuid::nil());
+    let chat = alice
+        .create_dm_chat(&bob_acc.rune_id, PrivacyLevel::Common, Some("Secretless".into()))
+        .await
+        .unwrap();
+
+    // Sync initial vault containing Bob + DM chat + Node B.
+    assert!(alice.sync_vault_according_to_config().await.unwrap() >= 1);
+
+    // 1. Delete DM chat locally, then run sync_vault -> MUST NOT resurrect from remote vault!
+    alice
+        .delete_dm_chat(&bob_acc.rune_id, Some(chat.chat_id))
+        .await
+        .unwrap();
+    alice.sync_vault_according_to_config().await.unwrap();
+    assert!(
+        !alice
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .dm_chats
+            .contains_key(&chat.chat_id),
+        "deleted DM chat must NEVER resurrect after sync_vault"
+    );
+
+    // 2. Remove friend Bob & remove Node B, then sync_vault -> NEITHER may resurrect!
+    alice.remove_friend(&bob_acc.rune_id).await.unwrap();
+    alice.remove_known_node(node_b.node_id).await.unwrap();
+    alice.sync_vault_according_to_config().await.unwrap();
+    {
+        let sg = &alice.profiles().active_session().unwrap().social_graph;
+        assert!(
+            !sg.friends.contains_key(&bob_acc.rune_id),
+            "removed friend must NEVER resurrect after sync_vault"
+        );
+        assert!(
+            !sg.known_nodes.iter().any(|n| n.node_id == node_b.node_id),
+            "removed node must NEVER resurrect after sync_vault"
+        );
+    }
+
+    // 3. Verify Alice's Device 2 restoring from the synced vault ALSO sees Bob & chat deleted!
+    let mut alice_dev2 = new_daemon(&daemons_dir, "alice-lww-dev2").await;
+    alice_dev2
+        .recover_from_seed(
+            &alice_acc.mnemonic,
+            "Alice",
+            "alice-pw2",
+            false,
+            "Alice Phone",
+            Some(&node_a),
+        )
+        .await
+        .unwrap();
+    {
+        let sg2 = &alice_dev2.profiles().active_session().unwrap().social_graph;
+        assert!(!sg2.friends.contains_key(&bob_acc.rune_id));
+        assert!(!sg2.dm_chats.contains_key(&chat.chat_id));
+    }
+
+    // 4. Explicitly re-adding Bob later MUST cleanly beat the older tombstone!
+    alice.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    alice.sync_vault_according_to_config().await.unwrap();
+    assert!(
+        alice
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .friends
+            .contains_key(&bob_acc.rune_id),
+        "explicitly re-adding a previously removed friend must beat older tombstone"
+    );
+
+    // 5. Multi-device DM sealing: Bob signs in on Device 2 (different X25519 key!) and publishes profile.
+    bob_dev1
+        .update_profile("Bob".into(), "dev1".into(), vec![node_a.clone()])
+        .await
+        .unwrap();
+    let mut bob_dev2 = new_daemon(&daemons_dir, "bob-dev2").await;
+    bob_dev2
+        .recover_from_seed(
+            &bob_acc.mnemonic,
+            "Bob",
+            "bob-pw2",
+            false,
+            "Bob Android",
+            Some(&node_a),
+        )
+        .await
+        .unwrap();
+    bob_dev2.add_known_node(node_a.clone()).await.unwrap();
+    bob_dev2
+        .update_profile("Bob".into(), "dev2".into(), vec![node_a.clone()])
+        .await
+        .unwrap();
+    let _ = bob_dev2.sync_mailbox(&node_a, 0, dm_chan).await.unwrap();
+    // Ensure Bob Dev2 has Alice as friend (via FriendHello or explicit add)
+    let alice_rune = alice.generate_contact_rune(vec![node_a.clone()]).unwrap();
+    bob_dev2
+        .add_friend_from_rune(&alice_rune, None)
+        .await
+        .unwrap();
+
+    // Alice refreshes Bob's UserProfileCard (contains Device 2's fresh X25519 key!) and sends Common + Shadow DMs.
+    let _ = alice.fetch_user_profile(&node_a, &bob_acc.rune_id).await.unwrap();
+    let chat2 = alice
+        .create_dm_chat(&bob_acc.rune_id, PrivacyLevel::Common, Some("MultiDev".into()))
+        .await
+        .unwrap();
+    alice
+        .send_direct_message_full(
+            &bob_acc.rune_id,
+            Some(chat2.chat_id),
+            dm_chan,
+            PrivacyLevel::Common,
+            "Hello Bob Device 2 (Common)!",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (dev2_common, _) = bob_dev2.sync_mailbox(&node_a, 0, dm_chan).await.unwrap();
+    assert!(
+        dev2_common
+            .iter()
+            .any(|m| m.body == "Hello Bob Device 2 (Common)!"),
+        "Bob's 2nd device (with fresh X25519 key) MUST decrypt Alice's Common DM!"
+    );
+
+    // Shadow DM over RAM-only ephemeral relay MUST also decrypt on Bob Device 2!
+    let _ = bob_dev2.poll_ephemeral_relay(&node_a, dm_chan).await.unwrap();
+    alice
+        .send_direct_message_full(
+            &bob_acc.rune_id,
+            Some(chat2.chat_id),
+            dm_chan,
+            PrivacyLevel::Shadow,
+            "Hello Bob Device 2 (Shadow)!",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let dev2_shadow = bob_dev2.poll_ephemeral_relay(&node_a, dm_chan).await.unwrap();
+    assert!(
+        dev2_shadow
+            .iter()
+            .any(|m| m.body == "Hello Bob Device 2 (Shadow)!"),
+        "Bob's 2nd device MUST decrypt Alice's Shadow DM!"
+    );
+
+    alice.lock_profile().await;
+    alice_dev2.lock_profile().await;
+    bob_dev1.lock_profile().await;
+    bob_dev2.lock_profile().await;
+    node_a_task.abort();
+    node_b_task.abort();
+}

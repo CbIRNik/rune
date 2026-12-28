@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Cleartext permitted for loopback rune-daemon (127.0.0.1) and self-hosted Tailnet/LAN nodes -->
-    <base-config cleartextTrafficPermitted="true">
+    <!-- Deny global cleartext traffic from Android WebView/JVM; permit HTTP strictly for loopback rune-daemon -->
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
 </network-security-config>

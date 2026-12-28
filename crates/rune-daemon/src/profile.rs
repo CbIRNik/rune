@@ -512,9 +512,7 @@ impl ProfileManager {
                 {
                     Some((gn, gct)) => {
                         let raw = Zeroizing::new(dek.decrypt(&gn, &gct, AAD_SOCIAL_GRAPH)?);
-                        postcard::from_bytes(&raw).map_err(|e| {
-                            DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
-                        })?
+                        SocialGraph::from_postcard_bytes(&raw).map_err(DaemonError::Proto)?
                     }
                     None => SocialGraph::new(row.display_name.clone(), row.created_at),
                 };
@@ -1589,10 +1587,12 @@ impl LocalMessageReader {
         channel_id: &ChannelId,
         include_secret: bool,
         now: i64,
+        limit: Option<u32>,
+        before_ts: Option<i64>,
     ) -> Result<Vec<rune_proto::HydratedMessage>, DaemonError> {
         let rows = self
             .storage
-            .list_messages(self.profile_id, scope_id, channel_id)
+            .list_messages_page(self.profile_id, scope_id, channel_id, limit, before_ts)
             .await?;
         let mut msgs = Vec::with_capacity(rows.len());
         for r in rows {

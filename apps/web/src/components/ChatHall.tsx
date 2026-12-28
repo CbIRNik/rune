@@ -339,8 +339,35 @@ function renderFormattedBody(text: string): React.ReactNode {
   });
 }
 
+const SAFE_RASTER_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif);base64,/i;
+
+function sanitizeExternalHttpUrl(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject malformed or non-HTTP(S) URLs (e.g. javascript:, data:, file:)
+  }
+  return null;
+}
+
+function sanitizeImageSrcUrl(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('blob:')) return trimmed;
+  if (SAFE_RASTER_IMAGE_DATA_URL_RE.test(trimmed)) return trimmed;
+  return null;
+}
+
 function isImageAttachment(att: MessageAttachment): boolean {
-  if (att.mimeType && att.mimeType.toLowerCase().startsWith('image/')) return true;
+  if (att.mimeType) {
+    const m = att.mimeType.toLowerCase();
+    // Explicitly exclude SVG from inline image rendering (prevents embedded script/XSS vectors).
+    if (m.startsWith('image/') && !m.includes('svg')) return true;
+  }
   return /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(att.filename);
 }
 
@@ -351,14 +378,16 @@ const ImageAttachmentCard: React.FC<{
   onResolveUrl: ChatHallProps['onResolveAttachmentUrl'];
   onDownload: () => void;
   onPreview: (url: string, filename: string) => void;
-}> = ({ attachment, senderId, blurred, onResolveUrl, onDownload, onPreview }) => {
+}> = React.memo(({ attachment, senderId, blurred, onResolveUrl, onDownload, onPreview }) => {
   const { locale } = useI18n();
-  const [resolvedUrl, setResolvedUrl] = useState<string | null>(attachment.dataUrl ?? null);
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(
+    sanitizeImageSrcUrl(attachment.dataUrl),
+  );
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     if (attachment.dataUrl) {
-      setResolvedUrl(attachment.dataUrl);
+      setResolvedUrl(sanitizeImageSrcUrl(attachment.dataUrl));
       return;
     }
     if (!attachment.blobRefJson) return;
@@ -366,7 +395,7 @@ const ImageAttachmentCard: React.FC<{
     setLoading(true);
     void onResolveUrl(attachment, senderId)
       .then((url) => {
-        if (!cancelled && url) setResolvedUrl(url);
+        if (!cancelled && url) setResolvedUrl(sanitizeImageSrcUrl(url));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -431,7 +460,7 @@ const ImageAttachmentCard: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 const VoiceNoteCard: React.FC<{
   note: VoiceNote;
@@ -871,7 +900,7 @@ const VoiceNoteCard: React.FC<{
   );
 };
 
-export const ChatHall: React.FC<ChatHallProps> = ({
+export const ChatHall: React.FC<ChatHallProps> = React.memo(({
   mode,
   currentUser,
   channel,
@@ -2661,11 +2690,11 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                         </div>
                       )}
 
-                      {msg.linkPreview && !isBlurredRoom && (
+                      {msg.linkPreview && !isBlurredRoom && sanitizeExternalHttpUrl(msg.linkPreview.url) && (
                         <a
-                          href={msg.linkPreview.url}
+                          href={sanitizeExternalHttpUrl(msg.linkPreview.url)!}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="link-preview-card"
                         >
                           <div className="link-preview-site">
@@ -3223,7 +3252,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
         </>
       )}
 
-      {lightboxImage && (
+      {lightboxImage && sanitizeImageSrcUrl(lightboxImage.url) && (
         <div
           className="image-lightbox-overlay"
           onClick={() => setLightboxImage(null)}
@@ -3233,7 +3262,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
               <span>{lightboxImage.filename}</span>
               <div style={{ display: 'flex', gap: 6 }}>
                 <a
-                  href={lightboxImage.url}
+                  href={sanitizeImageSrcUrl(lightboxImage.url)!}
                   download={lightboxImage.filename}
                   className="icon-btn"
                   style={{ width: 28, height: 28 }}
@@ -3251,7 +3280,7 @@ export const ChatHall: React.FC<ChatHallProps> = ({
                 </button>
               </div>
             </div>
-            <img src={lightboxImage.url} alt={lightboxImage.filename} className="image-lightbox-img" />
+            <img src={sanitizeImageSrcUrl(lightboxImage.url)!} alt={lightboxImage.filename} className="image-lightbox-img" />
           </div>
         </div>
       )}
@@ -3259,4 +3288,4 @@ export const ChatHall: React.FC<ChatHallProps> = ({
       <ContextMenu menu={msgContextMenu} onClose={() => setMsgContextMenu(null)} />
     </main>
   );
-};
+});

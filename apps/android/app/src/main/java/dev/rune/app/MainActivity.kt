@@ -174,14 +174,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Immediately notify WebView to kick WebRTC ICE reconnect & WS/presence reconcile on resume.
+        webView?.evaluateJavascript(
+            "window.dispatchEvent(new Event('online'));",
+            null,
+        )
+    }
+
     override fun onDestroy() {
         val boot = daemonBootstrap
         if (isFinishing && boot != null) {
-            // Fire quick best-effort voice leave on explicit Activity finish (never on config change).
-            Thread {
+            // Wait up to 1.2s for clean voice leave on explicit Activity finish (never on config change).
+            val t = Thread {
                 postLocalDaemon(boot, "/v1/voice/leave-active", "{}")
-            }.start()
+            }
+            t.start()
+            try {
+                t.join(1200)
+            } catch (_: InterruptedException) {
+                // Ignore.
+            }
         }
+        RuneDaemonService.setMediaCallActive(this, false)
         pluginExecutor.shutdownNow()
         bioExecutor.shutdownNow()
         bootExecutor.shutdownNow()
@@ -243,21 +259,36 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             volumeControlStream = AudioManager.STREAM_MUSIC
-            am.mode = AudioManager.MODE_NORMAL
-            @Suppress("DEPRECATION")
-            if (am.isBluetoothScoOn) {
-                am.stopBluetoothSco()
-                am.isBluetoothScoOn = false
+            val hasBtSco = try {
+                am.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            // Only force MODE_NORMAL when no Bluetooth HFP/BLE headset mic is required in voice mode,
+            // preventing narrowband speaker "barrel" DSP while preserving Bluetooth headset mics.
+            if (activeAudioMode == "music" || !hasBtSco) {
+                am.mode = AudioManager.MODE_NORMAL
+                @Suppress("DEPRECATION")
+                if (am.isBluetoothScoOn) {
+                    am.stopBluetoothSco()
+                    am.isBluetoothScoOn = false
+                }
             }
             val externalHeadset = hasExternalHeadset(am)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                am.clearCommunicationDevice()
-                if (!externalHeadset) {
-                    val speaker = am.availableCommunicationDevices.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                    }
-                    if (speaker != null) {
-                        am.setCommunicationDevice(speaker)
+                if (activeAudioMode == "music" || !hasBtSco) {
+                    am.clearCommunicationDevice()
+                    if (!externalHeadset) {
+                        val speaker = am.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        }
+                        if (speaker != null) {
+                            am.setCommunicationDevice(speaker)
+                        }
                     }
                 }
             } else {
@@ -271,10 +302,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleHiFiAudioGuards(mode: String) {
         activeAudioMode = mode
+        RuneDaemonService.setMediaCallActive(this, mode != "idle")
         mainHandler.removeCallbacks(audioModeGuardRunnable)
         applyAndroidHiFiAudioRouting()
         if (mode != "idle") {
-            // Re-assert MODE_NORMAL after Chromium's async getUserMedia audio-focus hook fires
+            // Re-assert Hi-Fi routing after Chromium's async getUserMedia audio-focus hook fires
             mainHandler.postDelayed(audioModeGuardRunnable, 280)
             mainHandler.postDelayed(audioModeGuardRunnable, 900)
             mainHandler.postDelayed(audioModeGuardRunnable, 2000)
@@ -317,9 +349,9 @@ class MainActivity : AppCompatActivity() {
                 builtInZoomControls = false
                 displayZoomControls = false
                 allowFileAccess = false
-                allowContentAccess = true
+                allowContentAccess = false
                 setSupportMultipleWindows(false)
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
             }
             addJavascriptInterface(AndroidJsBridge(), "__RUNE_ANDROID__")
@@ -329,13 +361,26 @@ class MainActivity : AppCompatActivity() {
             WebViewCompat.addDocumentStartJavaScript(wv, initScript, setOf(bootstrap.uiUrl))
         }
 
+        val allowedUri = Uri.parse(allowedUiOrigin)
+        val allowedHost = allowedUri.host ?: "127.0.0.1"
+        val allowedPort = allowedUri.port
+        fun isExactAllowedUiOrigin(candidateUrl: String?): Boolean {
+            if (candidateUrl.isNullOrBlank()) return false
+            val u = try {
+                Uri.parse(candidateUrl)
+            } catch (_: Throwable) {
+                return false
+            }
+            return u.scheme == "http" && u.host == allowedHost && u.port == allowedPort
+        }
+
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?,
             ): Boolean {
                 val url = request?.url?.toString() ?: return false
-                if (url.startsWith(allowedUiOrigin) || url == "about:blank") {
+                if (isExactAllowedUiOrigin(url) || url == "about:blank") {
                     return false
                 }
                 if (url.startsWith("https://") || url.startsWith("http://")) {
@@ -346,15 +391,17 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                view?.evaluateJavascript(initScript, null)
+                if (isExactAllowedUiOrigin(url)) {
+                    view?.evaluateJavascript(initScript, null)
+                }
             }
         }
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest?) {
                 if (request == null) return
-                val origin = request.origin?.toString() ?: ""
-                if (!origin.startsWith("http://127.0.0.1")) {
+                val originStr = request.origin?.toString()
+                if (!isExactAllowedUiOrigin(originStr)) {
                     request.deny()
                     return
                 }
@@ -458,9 +505,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchApkInstaller(apkPath: String) {
-        val file = File(apkPath)
-        if (!file.isFile) {
-            Toast.makeText(this, "Update APK not found", Toast.LENGTH_SHORT).show()
+        val allowedUpdatesDir = try {
+            File(filesDir, "daemon/updates-cache").canonicalFile
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Updates directory unavailable", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val file = try {
+            File(apkPath).canonicalFile
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Invalid update APK path", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val allowedPrefix = allowedUpdatesDir.path + File.separator
+        if (!file.isFile || !file.path.startsWith(allowedPrefix) || !file.name.endsWith(".apk", ignoreCase = true)) {
+            Toast.makeText(this, "Refused untrusted update APK path", Toast.LENGTH_SHORT).show()
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -667,14 +726,25 @@ class MainActivity : AppCompatActivity() {
                     resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", errMsg))
                     return@execute
                 }
+                val encryptCipher = try {
+                    BiometricVault.createEncryptCipher(profileId)
+                } catch (e: Throwable) {
+                    resolveBioCallback(
+                        callbackId,
+                        JSONObject().put("ok", false).put("error", e.message ?: "Keystore biometric key error"),
+                    )
+                    return@execute
+                }
                 runOnUiThread {
                     showBiometricPrompt(
                         title = "Включить вход по биометрии",
                         subtitle = "Подтвердите отпечатком пальца или лицом для профиля Rune",
-                        onSuccess = {
+                        cryptoObject = BiometricPrompt.CryptoObject(encryptCipher),
+                        onSuccess = { authCipher ->
                             bioExecutor.execute {
                                 try {
-                                    BiometricVault.encryptAndStore(this@MainActivity, profileId, password)
+                                    val cipher = authCipher ?: throw IllegalStateException("Missing authenticated biometric cipher")
+                                    BiometricVault.storeWithAuthenticatedCipher(this@MainActivity, profileId, cipher, password)
                                     postLocalDaemon(
                                         boot,
                                         "/v1/biometric/set-flag",
@@ -691,6 +761,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         },
                         onError = { msg ->
+                            BiometricVault.deleteSecret(this@MainActivity, profileId)
                             resolveBioCallback(callbackId, JSONObject().put("ok", false).put("error", msg))
                         },
                     )
@@ -727,14 +798,36 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
+            val decryptCipher = try {
+                BiometricVault.createDecryptCipher(this@MainActivity, profileId)
+            } catch (_: Throwable) {
+                null
+            }
+            if (decryptCipher == null) {
+                BiometricVault.deleteSecret(this@MainActivity, profileId)
+                bioExecutor.execute {
+                    postLocalDaemon(
+                        boot,
+                        "/v1/biometric/set-flag",
+                        JSONObject().put("profile_id", profileId).put("enabled", false).toString(),
+                    )
+                }
+                resolveBioCallback(
+                    callbackId,
+                    JSONObject().put("ok", false).put("error", "Ключ биометрии сброшен — войдите по паролю и включите биометрию заново"),
+                )
+                return
+            }
             runOnUiThread {
                 showBiometricPrompt(
                     title = "Вход в Rune",
                     subtitle = "Подтвердите биометрию для разблокировки профиля",
-                    onSuccess = {
+                    cryptoObject = BiometricPrompt.CryptoObject(decryptCipher),
+                    onSuccess = { authCipher ->
                         bioExecutor.execute {
                             val secret = try {
-                                BiometricVault.decryptSecret(this@MainActivity, profileId)
+                                val cipher = authCipher ?: throw IllegalStateException("Missing authenticated cipher")
+                                BiometricVault.decryptWithAuthenticatedCipher(this@MainActivity, profileId, cipher)
                             } catch (_: Throwable) {
                                 null
                             }
@@ -809,7 +902,8 @@ class MainActivity : AppCompatActivity() {
     private fun showBiometricPrompt(
         title: String,
         subtitle: String,
-        onSuccess: () -> Unit,
+        cryptoObject: BiometricPrompt.CryptoObject,
+        onSuccess: (javax.crypto.Cipher?) -> Unit,
         onError: (String) -> Unit,
     ) {
         val executor = ContextCompat.getMainExecutor(this)
@@ -818,7 +912,7 @@ class MainActivity : AppCompatActivity() {
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    onSuccess()
+                    onSuccess(result.cryptoObject?.cipher)
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -832,7 +926,7 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButtonText("Отмена")
             .setAllowedAuthenticators(BiometricVault.AUTHENTICATORS)
             .build()
-        prompt.authenticate(info)
+        prompt.authenticate(info, cryptoObject)
     }
 
     private fun resolveBioCallback(callbackId: String, payload: JSONObject) {

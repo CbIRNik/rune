@@ -94,14 +94,42 @@ pub struct DownloadProgress {
     pub channel: UpdateDeliveryChannel,
 }
 
-/// Fetches and cryptographically verifies `latest.json` over HTTPS.
+fn validate_updater_url(raw: &str) -> Result<reqwest::Url, UpdaterError> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| UpdaterError::Network(format!("invalid updater URL: {e}")))?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" => {
+            // Allow plain HTTP strictly for loopback test/local mirrors or explicit IP/Tailnet hosts
+            // only if needed; public hostnames must use HTTPS (artifacts are still Ed25519+BLAKE3 verified).
+            let host = parsed.host_str().unwrap_or_default();
+            let is_local_or_ip = host == "127.0.0.1"
+                || host == "localhost"
+                || host == "::1"
+                || host.parse::<std::net::IpAddr>().is_ok();
+            if is_local_or_ip {
+                Ok(parsed)
+            } else {
+                Err(UpdaterError::Network(
+                    "refusing insecure non-HTTPS updater URL for remote hostname".into(),
+                ))
+            }
+        }
+        other => Err(UpdaterError::Network(format!(
+            "unsupported updater URL scheme: {other}"
+        ))),
+    }
+}
+
+/// Fetches and cryptographically verifies `latest.json` over HTTPS with strict size cap.
 pub async fn fetch_manifest_http(
     http: &reqwest::Client,
     url: &str,
     trusted_keys: &[TrustedReleaseKey],
 ) -> Result<ReleaseManifest, UpdaterError> {
-    let resp = http
-        .get(url)
+    let validated = validate_updater_url(url)?;
+    let mut resp = http
+        .get(validated)
         .timeout(Duration::from_secs(6))
         .header("User-Agent", format!("rune-updater/{}", env!("CARGO_PKG_VERSION")))
         .send()
@@ -114,14 +142,25 @@ pub async fn fetch_manifest_http(
             resp.status()
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| UpdaterError::Network(format!("manifest read failed: {e}")))?;
-    if bytes.len() > MAX_MANIFEST_BYTES {
+    if let Some(cl) = resp.content_length()
+        && cl > MAX_MANIFEST_BYTES as u64
+    {
         return Err(UpdaterError::InvalidManifest(
             "manifest exceeds maximum allowed size".into(),
         ));
+    }
+    let mut bytes = Vec::with_capacity(16 * 1024);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| UpdaterError::Network(format!("manifest read failed: {e}")))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+            return Err(UpdaterError::InvalidManifest(
+                "manifest exceeds maximum allowed size".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let manifest: ReleaseManifest = serde_json::from_slice(&bytes)
         .map_err(|e| UpdaterError::InvalidManifest(e.to_string()))?;
@@ -141,8 +180,9 @@ pub async fn download_artifact_http<F>(
 where
     F: FnMut(DownloadProgress),
 {
+    let validated = validate_updater_url(&artifact.url)?;
     let mut resp = http
-        .get(&artifact.url)
+        .get(validated)
         .timeout(Duration::from_secs(300))
         .header("User-Agent", format!("rune-updater/{}", env!("CARGO_PKG_VERSION")))
         .send()

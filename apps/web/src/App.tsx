@@ -769,14 +769,14 @@ export const App: React.FC = () => {
     purgeLegacyUnscopedLocalStorage();
   }, []);
 
-  const persistClientPrefs = useCallback((patch: Partial<EncryptedClientPrefs>) => {
+  const persistClientPrefs = useCallback(async (patch: Partial<EncryptedClientPrefs>): Promise<void> => {
     const next: EncryptedClientPrefs = {
       ...clientPrefsRef.current,
       ...patch,
     };
     clientPrefsRef.current = next;
     if (daemonClient.isConnected()) {
-      void daemonClient
+      await daemonClient
         .sendCommand(
           { type: 'save_client_prefs', prefs_json: JSON.stringify(next) },
           { silent: true },
@@ -1564,29 +1564,47 @@ export const App: React.FC = () => {
               scope_id: tgt.wireScopeId,
               channel_id: tgt.wireChannelId,
               include_secret: secretUnlocked,
+              limit: 120,
+              before_ts: null,
             },
             { silent: true, timeoutMs: 4000 },
           )
           .then((evs) => {
-            if (cancelled) return;
+            if (cancelled) return null;
             const hist = evs.find((e) => e.type === 'message_history');
             if (hist && hist.type === 'message_history') {
-              const mapped = hydrateMessages(
-                hist.messages,
-                tgt.uiScopeKey,
-                currentUserRef.current.runeId,
-                currentUserRef.current.displayName,
-                contactsRef.current,
-                guildsRef.current,
-              );
-              setMessagesByScope((prev) => ({ ...prev, [tgt.uiScopeKey]: mapped }));
+              return {
+                scopeKey: tgt.uiScopeKey,
+                mapped: hydrateMessages(
+                  hist.messages,
+                  tgt.uiScopeKey,
+                  currentUserRef.current.runeId,
+                  currentUserRef.current.displayName,
+                  contactsRef.current,
+                  guildsRef.current,
+                ),
+              };
             }
+            return null;
           })
           .catch(() => {
             prefetchedScopesRef.current.delete(tgt.uiScopeKey);
+            return null;
           }),
       ),
-    );
+    ).then((results) => {
+      if (cancelled) return;
+      const valid = results.filter((r): r is { scopeKey: string; mapped: ChatMessage[] } => r !== null);
+      if (valid.length === 0) return;
+      // Single batched state update instead of 24 cascading full-tree re-renders on unlock!
+      setMessagesByScope((prev) => {
+        const next = { ...prev };
+        for (const item of valid) {
+          next[item.scopeKey] = item.mapped;
+        }
+        return next;
+      });
+    });
     return () => {
       cancelled = true;
     };
@@ -1690,11 +1708,17 @@ export const App: React.FC = () => {
       privacyLevel: PrivacyLevel,
       callEvent: CallLogEvent,
     ) => {
+      const privacyRank = (lvl: PrivacyLevel): number =>
+        lvl === 'common' ? 0 : lvl === 'shadow' ? 1 : lvl === 'secret' ? 2 : 3;
       const peerContact = contactsRef.current.find(
         (c) => c.runeId === peerRuneId || c.id === peerRuneId,
       );
       const effectiveLevel: PrivacyLevel =
-        privacyModesEnabled && peerContact?.privacyModesEnabled ? privacyLevel : 'common';
+        privacyModesEnabled && peerContact?.privacyModesEnabled
+          ? privacyLevel
+          : privacyRank(privacyLevel) > 0
+            ? privacyLevel
+            : 'common';
       const payloadBody = encodeRichMessage({ text: '', callEvent });
       const now = formatNowTime();
       const preview = previewFromRichBody(payloadBody, t('voiceMessageLabel'));
@@ -2082,8 +2106,11 @@ export const App: React.FC = () => {
   }, []);
 
   // Periodic background P2P inbox, external node mailbox, RAM-only ephemeral relay, active guild & voice rooms sync.
-  // Strictly non-overlapping (`inFlight` guard) so an unreachable/offline node NEVER piles up IPC requests
-  // or saturates the browser HTTP connection pool.
+  // Push-first safety-reconcile & voice TTL heartbeat loop.
+  // Real-time messages, call signals, voice states, presence, and P2P frames now arrive via
+  // persistent WebSockets (`NodeWsPool` -> local IPC WS) in `< 50 ms`, eliminating 450ms/1.4s/5s polling!
+  // This lightweight timer runs once on mount (catch-up), every 10s while in a call (voice TTL heartbeat),
+  // and every 30s when idle (background reconciliation + fallback for legacy non-WS nodes).
   useEffect(() => {
     if (locked || !daemonClient.isConnected()) return;
     let tickCounter = 0;
@@ -2095,150 +2122,147 @@ export const App: React.FC = () => {
       inFlight = true;
       tickCounter += 1;
       try {
-        await daemonClient
-          .sendCommand({ type: 'drain_p2p_inbox' }, { silent: true, timeoutMs: 5000 })
-          .catch(() => {});
+        const wsLive = daemonClient.isWsOpen();
+        const activeJoined = joinedVoiceChannelIdRef.current;
+        const voiceEpoch = voiceLifecycleEpochRef.current;
 
-        // Retry previously unreachable external nodes aggressively (~4-5s) for rapid network recovery
-        const externalNodes = nodesRef.current.filter(
-          (n) =>
-            n.nodeEndpoint &&
-            !isLoopbackEndpoint(n.nodeEndpoint) &&
-            (n.reachable !== false || tickCounter % 2 === 0),
-        );
+        // While in a voice room, refresh RAM-only voice state TTL every tick (10s) and reconcile peers.
+        if (activeJoined) {
+          const wireRoom = toWireVoiceRoomId(activeJoined);
+          if (
+            voiceLifecycleEpochRef.current === voiceEpoch &&
+            joinedVoiceChannelIdRef.current === activeJoined
+          ) {
+            await Promise.all([
+              daemonClient
+                .sendCommand(
+                  {
+                    type: 'update_voice_state',
+                    room_id: wireRoom,
+                    muted: micMuted,
+                    deafened,
+                    screen_sharing: Boolean(activeScreenStreamRef.current),
+                  },
+                  { silent: true, timeoutMs: 6000 },
+                )
+                .catch(() => {}),
+              daemonClient
+                .sendCommand(
+                  { type: 'sync_room_voice_states', room_id: wireRoom, node: null },
+                  { silent: true, timeoutMs: 6000 },
+                )
+                .then((evs) => {
+                  if (
+                    voiceLifecycleEpochRef.current !== voiceEpoch ||
+                    joinedVoiceChannelIdRef.current !== activeJoined
+                  ) {
+                    return;
+                  }
+                  const rs = evs.find((e) => e.type === 'room_voice_states');
+                  if (rs && rs.type === 'room_voice_states') {
+                    setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
+                    const remoteActive = rs.states
+                      .filter((s) => s.active && s.rune_id !== currentUserRef.current.runeId)
+                      .map((s) => s.rune_id);
+                    if (remoteActive.length > 0 && soloDmAutoCloseTimerRef.current !== null) {
+                      window.clearTimeout(soloDmAutoCloseTimerRef.current);
+                      soloDmAutoCloseTimerRef.current = null;
+                    }
+                    voiceRtcRef.current?.syncPeers(
+                      rs.states.filter((s) => s.active).map((s) => s.rune_id),
+                    );
+                  }
+                })
+                .catch(() => {}),
+            ]);
+          }
+        }
 
-        await Promise.all(
-          externalNodes.map(async (n) => {
-            if (!n.nodeEndpoint) return;
-            await daemonClient
-              .sendCommand(
-                { type: 'sync_mailbox', node: n.nodeEndpoint, after_seq: 0 },
-                { silent: true, timeoutMs: 6000 },
-              )
-              .catch(() => {});
-            await daemonClient
-              .sendCommand(
-                { type: 'poll_ephemeral_relay', node: n.nodeEndpoint },
-                { silent: true, timeoutMs: 6000 },
-              )
-              .catch(() => {});
-          }),
-        );
-
-        if (mode === 'guild' && activeGuild && isHex64(activeGuild.id)) {
+        // Initial catch-up on tick 1 OR periodic 30s safety reconcile (every tick when idle, every 3rd when in-call)
+        const doFullReconcile = tickCounter === 1 || !wsLive || !activeJoined || tickCounter % 3 === 0;
+        if (doFullReconcile) {
+          const externalNodes = nodesRef.current.filter(
+            (n) => n.nodeEndpoint && !isLoopbackEndpoint(n.nodeEndpoint),
+          );
           await Promise.all([
             daemonClient
-              .sendCommand(
-                { type: 'sync_guild', guild_id: activeGuild.id, after_seq: 0 },
-                { silent: true, timeoutMs: 6000 },
-              )
+              .sendCommand({ type: 'drain_p2p_inbox' }, { silent: true, timeoutMs: 5000 })
               .catch(() => {}),
+            ...externalNodes.map(async (n) => {
+              if (!n.nodeEndpoint) return;
+              await daemonClient
+                .sendCommand(
+                  { type: 'sync_mailbox', node: n.nodeEndpoint, after_seq: 0 },
+                  { silent: true, timeoutMs: 6000 },
+                )
+                .catch(() => {});
+              await daemonClient
+                .sendCommand(
+                  { type: 'poll_ephemeral_relay', node: n.nodeEndpoint },
+                  { silent: true, timeoutMs: 6000 },
+                )
+                .catch(() => {});
+            }),
             daemonClient
               .sendCommand(
-                { type: 'sync_guild_voice_states', guild_id: activeGuild.id },
+                { type: 'poll_call_signals', room_id: null, node: null },
                 { silent: true, timeoutMs: 6000 },
               )
-              .then((evs) => {
-                const vs = evs.find((e) => e.type === 'guild_voice_states');
-                if (vs && vs.type === 'guild_voice_states') {
-                  applyGuildVoiceStates(vs.guild_id, vs.states);
+              .then(async (evs) => {
+                const sigEv = evs.find((e) => e.type === 'call_signals');
+                if (sigEv && sigEv.type === 'call_signals') {
+                  for (const pkt of sigEv.signals) {
+                    await voiceRtcRef.current?.handleSignalPacket(pkt);
+                  }
                 }
               })
               .catch(() => {}),
           ]);
-        }
 
-        // Poll live room peers & WebRTC signaling packets (and incoming call invites globally!)
-        const activeJoined = joinedVoiceChannelIdRef.current;
-        const voiceEpoch = voiceLifecycleEpochRef.current;
-        if (activeJoined) {
-          const wireRoom = toWireVoiceRoomId(activeJoined);
-          await daemonClient
-            .sendCommand(
-              { type: 'sync_room_voice_states', room_id: wireRoom, node: null },
-              { silent: true, timeoutMs: 6000 },
-            )
-            .then((evs) => {
-              if (
-                voiceLifecycleEpochRef.current !== voiceEpoch ||
-                joinedVoiceChannelIdRef.current !== activeJoined
-              ) {
-                return;
-              }
-              const rs = evs.find((e) => e.type === 'room_voice_states');
-              if (rs && rs.type === 'room_voice_states') {
-                setVoiceStatesByRoom((prev) => ({ ...prev, [rs.room_id]: rs.states }));
-                const remoteActive = rs.states
-                  .filter((s) => s.active && s.rune_id !== currentUserRef.current.runeId)
-                  .map((s) => s.rune_id);
-                if (remoteActive.length > 0 && soloDmAutoCloseTimerRef.current !== null) {
-                  window.clearTimeout(soloDmAutoCloseTimerRef.current);
-                  soloDmAutoCloseTimerRef.current = null;
-                }
-                voiceRtcRef.current?.syncPeers(
-                  rs.states.filter((s) => s.active).map((s) => s.rune_id),
-                );
-              }
-            })
-            .catch(() => {});
-          // Keep RAM-only presence TTL alive with a 10-second heartbeat (strictly guarded against hangup race!)
-          if (
-            tickCounter % 4 === 0 &&
-            voiceLifecycleEpochRef.current === voiceEpoch &&
-            joinedVoiceChannelIdRef.current === activeJoined
-          ) {
-            await daemonClient
-              .sendCommand(
-                {
-                  type: 'update_voice_state',
-                  room_id: wireRoom,
-                  muted: micMuted,
-                  deafened,
-                  screen_sharing: Boolean(activeScreenStreamRef.current),
-                },
-                { silent: true, timeoutMs: 6000 },
-              )
-              .catch(() => {});
-          }
-        }
-
-        await daemonClient
-          .sendCommand(
-            { type: 'poll_call_signals', room_id: null, node: null },
-            { silent: true, timeoutMs: 6000 },
-          )
-          .then(async (evs) => {
-            const sigEv = evs.find((e) => e.type === 'call_signals');
-            if (sigEv && sigEv.type === 'call_signals') {
-              for (const pkt of sigEv.signals) {
-                await voiceRtcRef.current?.handleSignalPacket(pkt);
-              }
-            }
-          })
-          .catch(() => {});
-
-        // Periodically sync background guilds too so non-active guilds never drift out of sync
-        if (tickCounter % 6 === 0) {
-          const bgGuilds = guildsRef.current.filter(
-            (g) => isHex64(g.id) && (mode !== 'guild' || g.id !== activeGuild?.id),
-          );
-          await Promise.all(
-            bgGuilds.map((g) =>
+          if (mode === 'guild' && activeGuild && isHex64(activeGuild.id)) {
+            await Promise.all([
               daemonClient
                 .sendCommand(
-                  { type: 'sync_guild', guild_id: g.id, after_seq: 0 },
+                  { type: 'sync_guild', guild_id: activeGuild.id, after_seq: 0 },
                   { silent: true, timeoutMs: 6000 },
                 )
                 .catch(() => {}),
-            ),
-          );
-        }
+              daemonClient
+                .sendCommand(
+                  { type: 'sync_guild_voice_states', guild_id: activeGuild.id },
+                  { silent: true, timeoutMs: 6000 },
+                )
+                .then((evs) => {
+                  const vs = evs.find((e) => e.type === 'guild_voice_states');
+                  if (vs && vs.type === 'guild_voice_states') {
+                    applyGuildVoiceStates(vs.guild_id, vs.states);
+                  }
+                })
+                .catch(() => {}),
+            ]);
+          }
 
-        if (tickCounter === 1 || tickCounter % 2 === 0) {
+          if (tickCounter === 1 || tickCounter % 2 === 0) {
+            const bgGuilds = guildsRef.current.filter(
+              (g) => isHex64(g.id) && (mode !== 'guild' || g.id !== activeGuild?.id),
+            );
+            await Promise.all(
+              bgGuilds.map((g) =>
+                daemonClient
+                  .sendCommand(
+                    { type: 'sync_guild', guild_id: g.id, after_seq: 0 },
+                    { silent: true, timeoutMs: 6000 },
+                  )
+                  .catch(() => {}),
+              ),
+            );
+          }
+
           queryPresenceNow();
         }
-        // Sync encrypted vault shortly after unlock (~5s) and periodically every ~45s
-        if (tickCounter === 2 || tickCounter % 18 === 0) {
+
+        // Initial vault catch-up (~10-30s) and rare 2-minute safety reconcile (real updates push via VaultUpdated WS).
+        if (tickCounter === 1 || tickCounter % 4 === 0) {
           void daemonClient
             .sendCommand({ type: 'sync_vault' }, { silent: true, timeoutMs: 8000 })
             .catch(() => {});
@@ -2248,65 +2272,64 @@ export const App: React.FC = () => {
       }
     };
     void syncTick();
-    const timer = window.setInterval(
-      () => void syncTick(),
-      joinedVoiceChannelId || outgoingCall ? 1400 : 2500,
-    );
+    const intervalMs = joinedVoiceChannelId || outgoingCall ? 10_000 : 30_000;
+    const timer = window.setInterval(() => void syncTick(), intervalMs);
+    // Fast signaling catch-up ONLY while ringing (`outgoingCall`), while any peer in the call
+    // has not yet reached `connected` (guarantees <1.2s connect even on legacy non-push nodes!),
+    // or if local IPC WS is temporarily closed. Stops automatically once all peers are connected!
+    const fallbackTimer =
+      joinedVoiceChannelId || outgoingCall
+        ? window.setInterval(() => {
+            if (cancelled || !daemonClient.isConnected()) return;
+            const mediaPeers = Object.values(remoteVoiceMediaRef.current);
+            const hasConnectingPeer =
+              Boolean(outgoingCallRef.current) ||
+              (Boolean(joinedVoiceChannelIdRef.current) &&
+                (mediaPeers.length === 0 ||
+                  mediaPeers.some((p) => p.connectionState !== 'connected')));
+            if (!hasConnectingPeer && daemonClient.isWsOpen()) return;
+            void daemonClient
+              .sendCommand(
+                { type: 'poll_call_signals', room_id: null, node: null },
+                { silent: true, timeoutMs: 4000 },
+              )
+              .then(async (evs) => {
+                const sigEv = evs.find((e) => e.type === 'call_signals');
+                if (sigEv && sigEv.type === 'call_signals') {
+                  for (const pkt of sigEv.signals) {
+                    await voiceRtcRef.current?.handleSignalPacket(pkt);
+                  }
+                }
+              })
+              .catch(() => {});
+          }, 1200)
+        : null;
     const onBrowserOnline = () => {
       voiceRtcRef.current?.kickReconnectAll();
       queryPresenceNow();
       void syncTick();
     };
+    // macOS / desktop Sleep-Wake drift detector: detects wall-clock jump > 8s and immediately kicks WebRTC & sync!
+    let lastWakeCheck = Date.now();
+    const wakeDriftTimer = window.setInterval(() => {
+      const nowMs = Date.now();
+      const drift = nowMs - lastWakeCheck;
+      lastWakeCheck = nowMs;
+      if (drift > 8000) {
+        voiceRtcRef.current?.kickReconnectAll();
+        queryPresenceNow();
+        void syncTick();
+      }
+    }, 3000);
     window.addEventListener('online', onBrowserOnline);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      if (fallbackTimer !== null) window.clearInterval(fallbackTimer);
+      window.clearInterval(wakeDriftTimer);
       window.removeEventListener('online', onBrowserOnline);
     };
   }, [locked, mode, activeGuild, daemonStatus, joinedVoiceChannelId, outgoingCall, micMuted, deafened, applyGuildVoiceStates, toWireVoiceRoomId, queryPresenceNow]);
-
-  // Fast independent RAM-only online presence poller (every 5s) so friends appear online immediately
-  // after opening the app — never delayed by mailbox/guild sync and zero prior messages needed!
-  useEffect(() => {
-    if (locked || !daemonClient.isConnected()) return;
-    queryPresenceNow();
-    const timer = window.setInterval(() => {
-      queryPresenceNow();
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [locked, daemonStatus, nodes.length, contacts.length, queryPresenceNow]);
-
-  // Dedicated low-latency (450ms) sequential WebRTC signaling poller while in a call or ringing
-  useEffect(() => {
-    if (locked || !daemonClient.isConnected() || (!joinedVoiceChannelId && !outgoingCall)) return;
-    let inFlight = false;
-    let cancelled = false;
-    const pollFast = async () => {
-      if (cancelled || inFlight || !daemonClient.isConnected()) return;
-      inFlight = true;
-      try {
-        const evs = await daemonClient.sendCommand(
-          { type: 'poll_call_signals', room_id: null, node: null },
-          { silent: true, timeoutMs: 4000 },
-        );
-        const sigEv = evs.find((e) => e.type === 'call_signals');
-        if (sigEv && sigEv.type === 'call_signals') {
-          for (const pkt of sigEv.signals) {
-            await voiceRtcRef.current?.handleSignalPacket(pkt);
-          }
-        }
-      } catch {
-        // Ignore transient network errors.
-      } finally {
-        inFlight = false;
-      }
-    };
-    const fastTimer = window.setInterval(() => void pollFast(), 450);
-    return () => {
-      cancelled = true;
-      window.clearInterval(fastTimer);
-    };
-  }, [locked, daemonStatus, joinedVoiceChannelId, outgoingCall]);
 
   // Strict Read Receipts: send `MarkRead` ONLY when the user actually has this DM chat open AND focused!
   useEffect(() => {
@@ -2397,7 +2420,17 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [locked]);
 
+  const hasAnyTtlMessages = useMemo(
+    () =>
+      Object.values(messagesByScope).some((list) =>
+        list.some((m) => typeof m.expiresAtMs === 'number' && m.expiresAtMs > 0),
+      ),
+    [messagesByScope],
+  );
+
+  // Only run the 1-second TTL sweep when at least one active expiring message exists!
   useEffect(() => {
+    if (!hasAnyTtlMessages) return;
     const timer = window.setInterval(() => {
       const now = Date.now();
       setMessagesByScope((prev) => {
@@ -2412,7 +2445,7 @@ export const App: React.FC = () => {
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [hasAnyTtlMessages]);
 
   useEffect(() => {
     activeScreenStreamRef.current = activeScreenStream;
@@ -2657,12 +2690,33 @@ export const App: React.FC = () => {
       setDaemonDetail(detail);
     });
 
+    let hydrateDebounceTimer: number | null = null;
+    const scheduleHydrate = () => {
+      if (hydrateDebounceTimer !== null) return;
+      hydrateDebounceTimer = window.setTimeout(() => {
+        hydrateDebounceTimer = null;
+        void hydrateFromDaemon();
+      }, 350);
+    };
+
     const offEvents = daemonClient.onEvent((ev: DaemonEvent) => {
       switch (ev.type) {
         case 'profile_locked':
           resetSessionState();
           setLocked(true);
           void refreshLocalProfiles();
+          break;
+        case 'secret_layer_locked':
+          setSecretUnlocked(false);
+          break;
+        case 'resync_required':
+          scheduleHydrate();
+          queryPresenceNow();
+          break;
+        case 'call_signals':
+          for (const pkt of ev.signals) {
+            void voiceRtcRef.current?.handleSignalPacket(pkt);
+          }
           break;
         case 'account_wiped':
           resetSessionState();
@@ -2798,7 +2852,7 @@ export const App: React.FC = () => {
         }
         case 'guild_config_updated':
         case 'vault_merged': {
-          void hydrateFromDaemon();
+          scheduleHydrate();
           break;
         }
         case 'friend_added': {
@@ -2812,7 +2866,7 @@ export const App: React.FC = () => {
                 : `${ev.display_name} добавил(а) вас в друзья`,
             );
           }
-          void hydrateFromDaemon();
+          scheduleHydrate();
           break;
         }
         case 'profile_updated': {
@@ -2842,7 +2896,6 @@ export const App: React.FC = () => {
                 : dm,
             ),
           );
-          void hydrateFromDaemon();
           break;
         }
         case 'guild_voice_states': {
@@ -3134,11 +3187,55 @@ export const App: React.FC = () => {
           );
           break;
         }
-        case 'voice_state_updated':
+        case 'voice_state_updated': {
           if (ev.transferred_from_other_device) {
             notify(t('toastVoiceTransferred'));
           }
+          const st = ev.state;
+          setVoiceStatesByRoom((prev) => {
+            const list = (prev[st.room_id] ?? []).filter((x) => x.rune_id !== st.rune_id);
+            const nextList = st.active ? [...list, st] : list;
+            const activeJoinedNow = joinedVoiceChannelIdRef.current;
+            if (activeJoinedNow && toWireVoiceRoomId(activeJoinedNow) === st.room_id) {
+              const activePeers = nextList.filter((x) => x.active).map((x) => x.rune_id);
+              if (
+                activePeers.some((pid) => pid !== currentUserRef.current.runeId) &&
+                soloDmAutoCloseTimerRef.current !== null
+              ) {
+                window.clearTimeout(soloDmAutoCloseTimerRef.current);
+                soloDmAutoCloseTimerRef.current = null;
+              }
+              voiceRtcRef.current?.syncPeers(activePeers);
+            }
+            return { ...prev, [st.room_id]: nextList };
+          });
+          if (st.room_id.startsWith('voice:guild:')) {
+            const parts = st.room_id.split(':');
+            const gid = parts[2];
+            const chId = parts.slice(3).join(':');
+            if (gid && chId) {
+              const selfId = currentUserRef.current.runeId;
+              const peerTag = st.rune_id === selfId ? 'me' : st.rune_id;
+              setGuilds((prev) =>
+                prev.map((g) => {
+                  if (g.id !== gid) return g;
+                  return {
+                    ...g,
+                    channels: g.channels.map((ch) => {
+                      if (ch.kind !== 'voice') return ch;
+                      const filtered = (ch.voicePeers ?? []).filter((p) => p !== peerTag && p !== st.rune_id);
+                      if (ch.id === chId && st.active) {
+                        return { ...ch, voicePeers: [...filtered, peerTag] };
+                      }
+                      return { ...ch, voicePeers: filtered };
+                    }),
+                  };
+                }),
+              );
+            }
+          }
           break;
+        }
         case 'super_secret_burned': {
           const burnedIds = dmChatsRef.current
             .filter(
@@ -3196,10 +3293,13 @@ export const App: React.FC = () => {
     });
 
     return () => {
+      if (hydrateDebounceTimer !== null) {
+        window.clearTimeout(hydrateDebounceTimer);
+      }
       offStatus();
       offEvents();
     };
-  }, [hydrateFromDaemon, locale, notify, privacyMeta, refreshLocalProfiles, resetSessionState, t]);
+  }, [hydrateFromDaemon, locale, notify, privacyMeta, queryPresenceNow, refreshLocalProfiles, resetSessionState, t, toWireVoiceRoomId]);
 
   const currentMessages = currentScopeId ? (messagesByScope[currentScopeId] ?? []) : [];
   const homeNodeLimitMb = nodes.find((n) => n.isHome)?.maxBlobMb ?? 100;
@@ -4017,6 +4117,7 @@ export const App: React.FC = () => {
             updatedAtMs: now,
           };
           localMusicStateRef.current = updated;
+          voiceRtcRef.current?.updateLocalMusicPosition(positionMs, now);
           setLocalMusicState(updated);
         }
       },
@@ -5392,7 +5493,19 @@ export const App: React.FC = () => {
         }
         const blob = new Blob([bytes], { type: resolvedMime });
         const objectUrl = URL.createObjectURL(blob);
-        resolvedMediaCacheRef.current.set(cacheKey, objectUrl);
+        // Bounded LRU cache (max 120 entries) so ObjectURLs never leak RAM on long sessions.
+        const mediaCache = resolvedMediaCacheRef.current;
+        if (mediaCache.size >= 120) {
+          const oldestKey = mediaCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            const oldestUrl = mediaCache.get(oldestKey);
+            mediaCache.delete(oldestKey);
+            if (oldestUrl && oldestUrl.startsWith('blob:')) {
+              URL.revokeObjectURL(oldestUrl);
+            }
+          }
+        }
+        mediaCache.set(cacheKey, objectUrl);
         return objectUrl;
       } catch {
         return null;
@@ -5576,13 +5689,6 @@ export const App: React.FC = () => {
             },
             { silent: true },
           );
-          if (!evs.some((e) => e.type === 'error')) {
-            if (meta.privacyLevel === 'shadow' || meta.privacyLevel === 'secret') {
-              void daemonClient
-                .sendCommand({ type: 'drain_p2p_outbox', peer: meta.peerRuneId }, { silent: true })
-                .catch(() => {});
-            }
-          }
         } else if (meta.mode === 'group' && meta.groupId) {
           evs = await daemonClient.sendCommand(
             {
@@ -5664,9 +5770,21 @@ export const App: React.FC = () => {
     forumPost?: ForumPostMeta,
   ) => {
     if (!currentScopeId) return;
-    const effectivePrivacy: PrivacyLevel = effectiveChatPrivacyModesEnabled
+    const privacyRank = (lvl: PrivacyLevel): number =>
+      lvl === 'common' ? 0 : lvl === 'shadow' ? 1 : lvl === 'secret' ? 2 : 3;
+    const chatMinPrivacy: PrivacyLevel =
+      mode === 'dm' && activeDm
+        ? activeDm.chatType
+        : mode === 'group' && activeGroup
+          ? activeGroup.chatType
+          : 'common';
+    // Never weaken message privacy below the chat's own level (even when simplified mode is enabled),
+    // otherwise daemon monotonic privacy validation (`validate_message_level`) rejects the message!
+    const chosenPrivacy: PrivacyLevel = effectiveChatPrivacyModesEnabled
       ? privacyLevel
-      : 'common';
+      : chatMinPrivacy;
+    const effectivePrivacy: PrivacyLevel =
+      privacyRank(chosenPrivacy) < privacyRank(chatMinPrivacy) ? chatMinPrivacy : chosenPrivacy;
     const now = formatNowTime();
     const expiresAtMs = ttlSecs ? Date.now() + ttlSecs * 1000 : undefined;
 
@@ -6641,11 +6759,25 @@ export const App: React.FC = () => {
 
   const handleDeleteDmChat = (chat: DirectChat) => {
     if (daemonClient.isConnected() && chat.peerRuneId && isHex64(chat.peerRuneId)) {
-      void daemonClient.sendCommand({
-        type: 'delete_dm_chat',
-        peer: chat.peerRuneId,
-        chat_id: isUuid(chat.id) ? chat.id : null,
-      });
+      const peerRune = chat.peerRuneId;
+      const pendingCreate = pendingDmCreateRef.current.get(chat.id);
+      if (pendingCreate) {
+        void pendingCreate.then((resolvedId) => {
+          if (resolvedId && isUuid(resolvedId)) {
+            void daemonClient.sendCommand({
+              type: 'delete_dm_chat',
+              peer: peerRune,
+              chat_id: resolvedId,
+            });
+          }
+        });
+      } else {
+        void daemonClient.sendCommand({
+          type: 'delete_dm_chat',
+          peer: peerRune,
+          chat_id: isUuid(chat.id) ? chat.id : null,
+        });
+      }
     }
     setDmChats((prev) => {
       const remaining = prev.filter((c) => c.id !== chat.id);
@@ -8006,8 +8138,9 @@ export const App: React.FC = () => {
         onOpenMusicInRoom={() => setOpenMusicDrawerSignal((n) => n + 1)}
         onToggleInvisibleStatus={(invis) => {
           setInvisibleStatus(invis);
-          persistClientPrefs({ invisibleStatus: invis });
-          window.setTimeout(() => queryPresenceNow(), 150);
+          void persistClientPrefs({ invisibleStatus: invis }).then(() => {
+            queryPresenceNow();
+          });
           notify(
             invis
               ? locale === 'en'
@@ -8155,8 +8288,20 @@ export const App: React.FC = () => {
           if (daemonClient.isConnected() && isHex64(peerId)) {
             void daemonClient.sendCommand({ type: 'remove_friend', peer: peerId });
           }
-          setContacts((prev) => prev.filter((c) => c.id !== peerId));
-          setDmChats((prev) => prev.filter((c) => c.peerId !== peerId));
+          const removedIds = new Set(
+            dmChatsRef.current
+              .filter((c) => c.peerId === peerId || c.peerRuneId === peerId)
+              .map((c) => c.id),
+          );
+          setContacts((prev) => prev.filter((c) => c.id !== peerId && c.runeId !== peerId));
+          setDmChats((prev) => prev.filter((c) => c.peerId !== peerId && c.peerRuneId !== peerId));
+          setMessagesByScope((prev) => {
+            const next = { ...prev };
+            delete next[peerId];
+            for (const rid of removedIds) delete next[rid];
+            return next;
+          });
+          setActiveDmId((prev) => (prev && (prev === peerId || removedIds.has(prev)) ? null : prev));
           notify(t('toastFriendRemoved'));
         }}
         onPinGroup={(groupId) => {

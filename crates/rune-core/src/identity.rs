@@ -1,8 +1,8 @@
 use rand::{RngCore, rngs::OsRng};
 use rune_proto::{
     AccountTombstone, DeviceCertificate, DeviceId, DeviceRevocation, EncryptedProfileBackup,
-    ExternalBlobRef, NodeAccessTicket, NodeId, ProfileVaultBlob, RuneId, SignatureBytes,
-    SocialGraph, UserProfileCard,
+    ExternalBlobRef, LegacySocialGraphV1, NodeAccessTicket, NodeId, ProfileVaultBlob, RuneId,
+    SignatureBytes, SocialGraph, UserProfileCard,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -185,12 +185,19 @@ pub fn decrypt_vault_blob(
         &blob.ciphertext,
         &aad,
     )?);
-    postcard::from_bytes(&plaintext).map_err(|e| CoreError::Serialization(e.to_string()))
+    SocialGraph::from_postcard_bytes(&plaintext)
+        .map_err(|e| CoreError::Serialization(e.to_string()))
 }
 
 #[derive(Serialize, Deserialize)]
 struct ProfileBackupPlain {
     social_graph: SocialGraph,
+    mnemonic: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyProfileBackupPlainV1 {
+    social_graph: LegacySocialGraphV1,
     mnemonic: Option<String>,
 }
 
@@ -240,9 +247,14 @@ pub fn import_profile_backup(
         &backup.ciphertext,
         AAD_BACKUP_V1,
     )?);
-    let plain: ProfileBackupPlain =
-        postcard::from_bytes(&raw).map_err(|e| CoreError::Serialization(e.to_string()))?;
-    Ok((plain.social_graph, plain.mnemonic))
+    match postcard::from_bytes::<ProfileBackupPlain>(&raw) {
+        Ok(plain) => Ok((plain.social_graph, plain.mnemonic)),
+        Err(v2_err) => {
+            let legacy: LegacyProfileBackupPlainV1 = postcard::from_bytes(&raw)
+                .map_err(|_| CoreError::Serialization(v2_err.to_string()))?;
+            Ok((SocialGraph::from(legacy.social_graph), legacy.mnemonic))
+        }
+    }
 }
 
 /// Signs a versioned `UserProfileCard` (display name, bio, avatar, and active/revoked devices).

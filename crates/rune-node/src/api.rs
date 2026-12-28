@@ -28,7 +28,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::{
     error::NodeError,
-    service::{NodeService, verify_signed_request},
+    service::{NodeService, verify_signed_request, verify_signed_request_v2},
     ws::NodePushEvent,
 };
 
@@ -40,6 +40,8 @@ const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 pub const HEADER_PUBKEY: &str = "x-rune-pubkey";
 pub const HEADER_TIMESTAMP: &str = "x-rune-timestamp";
 pub const HEADER_SIGNATURE: &str = "x-rune-signature";
+pub const HEADER_NONCE: &str = "x-rune-nonce";
+pub const HEADER_SIGNATURE_V2: &str = "x-rune-signature-v2";
 pub const HEADER_ACCESS_TICKET: &str = "x-rune-access-ticket";
 
 /// Builds the complete `axum::Router` for `rune-node`.
@@ -147,11 +149,83 @@ pub fn build_router(service: NodeService) -> Router {
         )
         .route("/v1/updates/artifacts/{blake3}", get(get_release_artifact_chunk))
         .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
+        .layer(axum::middleware::from_fn_with_state(
+            service.clone(),
+            verify_v2_auth_and_replay_middleware,
+        ))
         .merge(blob_upload_route)
         .merge(release_upload_route)
         .with_state(service)
         .merge(ws_route)
         .layer(TraceLayer::new_for_http())
+}
+
+/// Middleware enforcing query-bound v2 signatures + anti-replay nonce tracking whenever a client
+/// attaches `x-rune-nonce` (backwards-compatible with v1 clients during rolling upgrades).
+async fn verify_v2_auth_and_replay_middleware(
+    State(service): State<NodeService>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    if !req.headers().contains_key(HEADER_NONCE) {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let method = parts.method.as_str().to_string();
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| parts.uri.path().to_string());
+    let collected = match axum::body::to_bytes(body, DEFAULT_JSON_BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => {
+            return ApiError::from(NodeError::BlobTooLarge {
+                size: (DEFAULT_JSON_BODY_LIMIT as u64) + 1,
+                max_allowed: DEFAULT_JSON_BODY_LIMIT as u64,
+            })
+            .into_response();
+        }
+    };
+    let now = unix_now();
+    let auth_res: Result<(), NodeError> = (async {
+        let pk_str = parts
+            .headers
+            .get(HEADER_PUBKEY)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| NodeError::Unauthorized("missing x-rune-pubkey header".into()))?;
+        let ts_str = parts
+            .headers
+            .get(HEADER_TIMESTAMP)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| NodeError::Unauthorized("missing x-rune-timestamp header".into()))?;
+        let nonce = parts
+            .headers
+            .get(HEADER_NONCE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| NodeError::Unauthorized("missing x-rune-nonce header".into()))?;
+        let sig_v2_str = parts
+            .headers
+            .get(HEADER_SIGNATURE_V2)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| NodeError::Unauthorized("missing x-rune-signature-v2 header".into()))?;
+        let pk = PublicKeyBytes::from_hex(pk_str)
+            .map_err(|_| NodeError::Unauthorized("invalid pubkey hex".into()))?;
+        let ts: i64 = ts_str
+            .parse()
+            .map_err(|_| NodeError::Unauthorized("invalid timestamp integer".into()))?;
+        let sig_v2 = SignatureBytes::from_hex(sig_v2_str)
+            .map_err(|_| NodeError::Unauthorized("invalid v2 signature hex".into()))?;
+        verify_signed_request_v2(&pk, ts, nonce, &sig_v2, &method, &path_and_query, &collected, now)?;
+        service.record_http_replay_nonce(&pk, nonce, ts, now).await?;
+        Ok(())
+    })
+    .await;
+    if let Err(err) = auth_res {
+        return ApiError::from(err).into_response();
+    }
+    let rebuilt = axum::http::Request::from_parts(parts, axum::body::Body::from(collected));
+    next.run(rebuilt).await
 }
 
 fn unix_now() -> i64 {
@@ -622,8 +696,9 @@ async fn get_room_voice_peers(
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
     let requester = extract_required_auth(&headers, "GET", "/v1/voice/peers", &[], now)?;
+    let ticket = parse_access_ticket(&headers)?;
     match service
-        .get_room_voice_states(&requester, &q.room_id, now)
+        .get_room_voice_states_with_ticket(&requester, &q.room_id, ticket.as_ref(), now)
         .await
     {
         Ok(list) => Ok(Json(list)),
@@ -663,10 +738,18 @@ async fn post_call_signal(
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
     let requester = extract_required_auth(&headers, "POST", "/v1/voice/signal", &body, now)?;
+    let ticket = parse_access_ticket(&headers)?;
     let req: PushCallSignalBody = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid call signal JSON: {e}")))?;
     match service
-        .push_call_signal(&requester, req.room_id, req.target, req.signal_json, now)
+        .push_call_signal_with_ticket(
+            &requester,
+            req.room_id,
+            req.target,
+            req.signal_json,
+            ticket.as_ref(),
+            now,
+        )
         .await
     {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
@@ -1044,8 +1127,14 @@ async fn poll_ephemeral_relay(
         .and_then(|v| v.to_str().ok())
         .map(|v| !v.eq_ignore_ascii_case("invisible"))
         .unwrap_or(true);
+    let device_key = headers
+        .get("x-rune-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 96)
+        .unwrap_or("default");
     match service
-        .poll_ephemeral_relay_with_presence(&requester, &recipient, announce_self, now)
+        .poll_ephemeral_relay_with_device(&requester, &recipient, device_key, announce_self, now)
         .await
     {
         Ok(packets) => Ok(Json(packets)),
@@ -1062,7 +1151,15 @@ async fn clear_ephemeral_presence(
     let now = unix_now();
     let path = format!("/v1/relay/{recipient_hex}/presence");
     let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
-    match service.clear_ephemeral_presence(&requester, &recipient).await {
+    let device_key = headers
+        .get("x-rune-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 96);
+    match service
+        .clear_ephemeral_presence_device(&requester, &recipient, device_key)
+        .await
+    {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
     }
@@ -1092,10 +1189,24 @@ async fn query_online_presence(
     let now = unix_now();
     let path = "/v1/presence/query";
     let requester = extract_required_auth(&headers, "POST", path, &body, now)?;
+    let ticket = parse_access_ticket(&headers)?;
+    let device_key = headers
+        .get("x-rune-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 96)
+        .unwrap_or("default");
     let parsed: PresenceQueryBody = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid presence query JSON: {e}")))?;
     match service
-        .query_online_presence_with_announce(&requester, &parsed.rune_ids, parsed.announce_self, now)
+        .query_online_presence_full(
+            &requester,
+            device_key,
+            &parsed.rune_ids,
+            parsed.announce_self,
+            ticket.as_ref(),
+            now,
+        )
         .await
     {
         Ok(online) => Ok(Json(PresenceQueryResponse { online })),
@@ -1180,11 +1291,31 @@ enum WsClientMsg {
         pubkey: PublicKeyBytes,
         timestamp: i64,
         signature: SignatureBytes,
+        #[serde(default)]
+        device_id: Option<String>,
+        #[serde(default)]
+        invisible: bool,
     },
     SubscribeGuild {
         guild_id: GuildId,
     },
+    UnsubscribeGuild {
+        guild_id: GuildId,
+    },
     SubscribeMailbox,
+    SubscribeVoiceRoom {
+        room_id: String,
+    },
+    UnsubscribeVoiceRoom {
+        room_id: String,
+    },
+    SubscribePresence {
+        peers: Vec<RuneId>,
+    },
+    SetPresence {
+        invisible: bool,
+    },
+    Ping,
 }
 
 async fn ws_upgrade(
@@ -1204,24 +1335,47 @@ async fn ws_upgrade(
 
 async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<NodePushEvent>(128);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<NodePushEvent>(256);
 
     let writer = tokio::spawn(async move {
-        while let Some(ev) = out_rx.recv().await {
-            let Ok(text) = serde_json::to_string(&ev) else {
-                continue;
-            };
-            if ws_tx.send(WsMessage::Text(text.into())).await.is_err() {
-                break;
+        let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await; // skip initial immediate tick
+        loop {
+            tokio::select! {
+                ev_opt = out_rx.recv() => {
+                    let Some(ev) = ev_opt else { break; };
+                    let Ok(text) = serde_json::to_string(&ev) else {
+                        continue;
+                    };
+                    if ws_tx.send(WsMessage::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if ws_tx.send(WsMessage::Ping(Bytes::new())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
     let mut authed_user: Option<RuneId> = None;
-    let mut subscribed_guilds: HashSet<GuildId> = HashSet::new();
+    let mut ws_device_key = format!("ws-{}", uuid::Uuid::new_v4());
+    let mut ws_invisible = false;
+    let mut guild_tasks: std::collections::HashMap<GuildId, tokio::task::JoinHandle<()>> =
+        std::collections::HashMap::new();
+    let mut voice_tasks: std::collections::HashMap<String, tokio::task::JoinHandle<()>> =
+        std::collections::HashMap::new();
+    let mut presence_tasks: std::collections::HashMap<RuneId, tokio::task::JoinHandle<()>> =
+        std::collections::HashMap::new();
     let mut subscribed_mailbox = false;
-    let mut forward_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut mailbox_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut tombstone_rx: Option<tokio::sync::broadcast::Receiver<NodePushEvent>> = None;
+    let mut presence_refresh = tokio::time::interval(Duration::from_secs(25));
+    presence_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    presence_refresh.tick().await;
 
     loop {
         let next_frame = if authed_user.is_none() {
@@ -1246,6 +1400,12 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                     }
                     continue;
                 }
+                _ = presence_refresh.tick() => {
+                    if let Some(u) = authed_user {
+                        service.set_ws_device_presence(u, &ws_device_key, ws_invisible, unix_now()).await;
+                    }
+                    continue;
+                }
                 frame = ws_rx.next() => frame,
             }
         } else {
@@ -1259,6 +1419,13 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
         let WsMessage::Text(text) = frame else {
             if matches!(frame, WsMessage::Close(_)) {
                 break;
+            }
+            if matches!(frame, WsMessage::Pong(_))
+                && let Some(u) = authed_user
+            {
+                service
+                    .set_ws_device_presence(u, &ws_device_key, ws_invisible, unix_now())
+                    .await;
             }
             continue;
         };
@@ -1281,6 +1448,8 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                 pubkey,
                 timestamp,
                 signature,
+                device_id,
+                invisible,
             } => {
                 if authed_user.is_some() {
                     let _ = out_tx
@@ -1301,8 +1470,18 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                                 .await;
                             break;
                         }
+                        if let Some(d) = device_id
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty() && s.len() <= 96)
+                        {
+                            ws_device_key = d;
+                        }
+                        ws_invisible = invisible;
                         authed_user = Some(rune_id);
                         tombstone_rx = Some(service.hub().subscribe_user(rune_id).await);
+                        service
+                            .set_ws_device_presence(rune_id, &ws_device_key, ws_invisible, now)
+                            .await;
                         let _ = out_tx.send(NodePushEvent::Authenticated { rune_id }).await;
                     }
                     Err(e) => {
@@ -1316,6 +1495,21 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                     }
                 }
             }
+            WsClientMsg::SetPresence { invisible } => {
+                let Some(user) = authed_user else { continue };
+                ws_invisible = invisible;
+                service
+                    .set_ws_device_presence(user, &ws_device_key, ws_invisible, unix_now())
+                    .await;
+            }
+            WsClientMsg::Ping => {
+                if let Some(user) = authed_user {
+                    service
+                        .set_ws_device_presence(user, &ws_device_key, ws_invisible, unix_now())
+                        .await;
+                }
+                let _ = out_tx.send(NodePushEvent::Pong).await;
+            }
             WsClientMsg::SubscribeGuild { guild_id } => {
                 let Some(user) = authed_user else {
                     let _ = out_tx
@@ -1326,10 +1520,10 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                         .await;
                     continue;
                 };
-                if subscribed_guilds.contains(&guild_id) {
+                if guild_tasks.contains_key(&guild_id) {
                     continue;
                 }
-                if subscribed_guilds.len() >= MAX_WS_SUBSCRIPTIONS_PER_CONN {
+                if guild_tasks.len() >= MAX_WS_SUBSCRIPTIONS_PER_CONN {
                     let _ = out_tx
                         .send(NodePushEvent::Error {
                             code: "limit_exceeded".into(),
@@ -1347,7 +1541,6 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                         .await;
                     continue;
                 }
-                subscribed_guilds.insert(guild_id);
                 let mut rx = service.hub().subscribe_guild(guild_id).await;
                 let topic = format!("guild:{}", guild_id.0);
                 let _ = out_tx
@@ -1357,11 +1550,10 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                     .await;
                 let tx_clone = out_tx.clone();
                 let svc_clone = service.clone();
-                forward_tasks.push(tokio::spawn(async move {
+                let h = tokio::spawn(async move {
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
-                                // Re-verify guild access on config updates so newly banned users stop receiving events immediately!
                                 let is_cfg_update = matches!(
                                     ev,
                                     NodePushEvent::GuildConfigUpdated { .. }
@@ -1398,7 +1590,150 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                             Err(RecvError::Closed) => break,
                         }
                     }
-                }));
+                });
+                guild_tasks.insert(guild_id, h);
+            }
+            WsClientMsg::UnsubscribeGuild { guild_id } => {
+                if let Some(h) = guild_tasks.remove(&guild_id) {
+                    h.abort();
+                    let _ = out_tx
+                        .send(NodePushEvent::Unsubscribed {
+                            topic: format!("guild:{}", guild_id.0),
+                        })
+                        .await;
+                }
+            }
+            WsClientMsg::SubscribeVoiceRoom { room_id } => {
+                let Some(user) = authed_user else {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "unauthorized".into(),
+                            message: "authenticate first".into(),
+                        })
+                        .await;
+                    continue;
+                };
+                if room_id.is_empty() || room_id.len() > 256 || voice_tasks.contains_key(&room_id) {
+                    continue;
+                }
+                if voice_tasks.len() >= 16 {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "limit_exceeded".into(),
+                            message: "too many active voice room subscriptions".into(),
+                        })
+                        .await;
+                    continue;
+                }
+                if let Err(e) = service
+                    .get_room_voice_states(&user, &room_id, unix_now())
+                    .await
+                {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "forbidden".into(),
+                            message: e.to_string(),
+                        })
+                        .await;
+                    continue;
+                }
+                let mut rx = service.hub().subscribe_voice_room(room_id.clone()).await;
+                let topic = format!("voice:{room_id}");
+                let _ = out_tx
+                    .send(NodePushEvent::Subscribed {
+                        topic: topic.clone(),
+                    })
+                    .await;
+                let tx_clone = out_tx.clone();
+                let h = tokio::spawn(async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(ev) => {
+                                if tx_clone.send(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {
+                                if tx_clone
+                                    .send(NodePushEvent::ResyncRequired {
+                                        topic: topic.clone(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                });
+                voice_tasks.insert(room_id, h);
+            }
+            WsClientMsg::UnsubscribeVoiceRoom { room_id } => {
+                if let Some(h) = voice_tasks.remove(&room_id) {
+                    h.abort();
+                    let _ = out_tx
+                        .send(NodePushEvent::Unsubscribed {
+                            topic: format!("voice:{room_id}"),
+                        })
+                        .await;
+                }
+            }
+            WsClientMsg::SubscribePresence { peers } => {
+                let Some(_user) = authed_user else {
+                    let _ = out_tx
+                        .send(NodePushEvent::Error {
+                            code: "unauthorized".into(),
+                            message: "authenticate first".into(),
+                        })
+                        .await;
+                    continue;
+                };
+                let desired: HashSet<RuneId> = peers.into_iter().take(512).collect();
+                // Unsubscribe removed peers
+                let to_remove: Vec<RuneId> = presence_tasks
+                    .keys()
+                    .filter(|p| !desired.contains(*p))
+                    .copied()
+                    .collect();
+                for p in to_remove {
+                    if let Some(h) = presence_tasks.remove(&p) {
+                        h.abort();
+                    }
+                }
+                let now = unix_now();
+                for peer in desired {
+                    if presence_tasks.contains_key(&peer) {
+                        continue;
+                    }
+                    let mut rx = service.hub().subscribe_presence(peer).await;
+                    // Push immediate initial online snapshot for this peer
+                    let is_online = service.is_peer_online_now(&peer, now).await;
+                    if is_online {
+                        let _ = out_tx
+                            .send(NodePushEvent::PresenceChanged {
+                                rune_id: peer,
+                                online: true,
+                            })
+                            .await;
+                    }
+                    let tx_clone = out_tx.clone();
+                    let h = tokio::spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(ev) => {
+                                    if tx_clone.send(ev).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(RecvError::Lagged(_)) => continue,
+                                Err(RecvError::Closed) => break,
+                            }
+                        }
+                    });
+                    presence_tasks.insert(peer, h);
+                }
             }
             WsClientMsg::SubscribeMailbox => {
                 let Some(user) = authed_user else {
@@ -1422,7 +1757,7 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                     })
                     .await;
                 let tx_clone = out_tx.clone();
-                forward_tasks.push(tokio::spawn(async move {
+                mailbox_task = Some(tokio::spawn(async move {
                     loop {
                         match rx.recv().await {
                             Ok(ev) => {
@@ -1451,7 +1786,21 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
         }
     }
 
-    for task in forward_tasks {
+    if let Some(u) = authed_user {
+        service
+            .clear_ws_device_presence(&u, &ws_device_key, unix_now())
+            .await;
+    }
+    for (_, task) in guild_tasks {
+        task.abort();
+    }
+    for (_, task) in voice_tasks {
+        task.abort();
+    }
+    for (_, task) in presence_tasks {
+        task.abort();
+    }
+    if let Some(task) = mailbox_task {
         task.abort();
     }
     drop(out_tx);
@@ -1494,10 +1843,29 @@ async fn put_release_manifest(
 async fn put_release_artifact(
     State(service): State<NodeService>,
     AxumPath(blake3_hex): AxumPath<String>,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    service.put_release_artifact(&blake3_hex, &body)?;
-    Ok(Json(serde_json::json!({ "status": "ok", "size_bytes": body.len() })))
+    // Validate `mirror_releases`, signed manifest, and expected artifact size BEFORE reading a single byte!
+    let (_version, expected) = service.prepare_release_artifact_upload(&blake3_hex)?;
+    let max_size = (expected.size_bytes as usize).min(128 * 1024 * 1024);
+    let collected = axum::body::to_bytes(body, max_size)
+        .await
+        .map_err(|_| {
+            NodeError::BlobTooLarge {
+                size: expected.size_bytes.saturating_add(1),
+                max_allowed: expected.size_bytes,
+            }
+        })?;
+    if collected.len() as u64 != expected.size_bytes {
+        return Err(NodeError::BadRequest(format!(
+            "artifact size mismatch: expected {} bytes, got {}",
+            expected.size_bytes,
+            collected.len()
+        ))
+        .into());
+    }
+    service.put_release_artifact(&blake3_hex, &collected)?;
+    Ok(Json(serde_json::json!({ "status": "ok", "size_bytes": collected.len() })))
 }
 
 async fn get_release_artifact_chunk(

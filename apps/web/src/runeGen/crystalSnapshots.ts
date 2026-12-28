@@ -512,6 +512,7 @@ interface SharedSnapshotEngine {
   sceneFbo: FboTarget;
   bloomA: FboTarget;
   bloomB: FboTarget;
+  getLoc: (prog: WebGLProgram, name: string) => WebGLUniformLocation | null;
 }
 
 let engine: SharedSnapshotEngine | null | 'failed' = null;
@@ -635,6 +636,21 @@ function initEngine(): SharedSnapshotEngine | null {
     const bloomA = makeFbo(SNAP_SIZE >> 1, SNAP_SIZE >> 1, false, false);
     const bloomB = makeFbo(SNAP_SIZE >> 1, SNAP_SIZE >> 1, false, false);
 
+    const uniformCache = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
+    const getLoc = (prog: WebGLProgram, name: string): WebGLUniformLocation | null => {
+      let progMap = uniformCache.get(prog);
+      if (!progMap) {
+        progMap = new Map();
+        uniformCache.set(prog, progMap);
+      }
+      if (progMap.has(name)) {
+        return progMap.get(name) ?? null;
+      }
+      const loc = gl.getUniformLocation(prog, name);
+      progMap.set(name, loc);
+      return loc;
+    };
+
     engine = {
       canvas,
       gl,
@@ -648,6 +664,7 @@ function initEngine(): SharedSnapshotEngine | null {
       sceneFbo,
       bloomA,
       bloomB,
+      getLoc,
     };
     return engine;
   } catch (err) {
@@ -687,7 +704,7 @@ export function getCrystalSnapshotUrl(
   const eng = initEngine();
   if (!eng) return null;
 
-  const { gl, canvas, pEngrave, pGem, pThresh, pBlur, pComp, emptyVao, innerFbo, sceneFbo, bloomA, bloomB } =
+  const { gl, canvas, pEngrave, pGem, pThresh, pBlur, pComp, emptyVao, innerFbo, sceneFbo, bloomA, bloomB, getLoc } =
     eng;
 
   const gem = generateGem(seed, opts);
@@ -841,32 +858,32 @@ export function getCrystalSnapshotUrl(
       ringInfo: (typeof gpuRings)[number] | null,
       hueShift: number,
     ) => {
-      gl.uniformMatrix4fv(gl.getUniformLocation(pEngrave, 'uModel'), false, model);
-      gl.uniformMatrix4fv(gl.getUniformLocation(pEngrave, 'uView'), false, view);
-      gl.uniformMatrix4fv(gl.getUniformLocation(pEngrave, 'uProj'), false, proj);
-      gl.uniform3fv(gl.getUniformLocation(pEngrave, 'uColor'), color);
-      gl.uniform3fv(gl.getUniformLocation(pEngrave, 'uHotCore'), hotCore);
-      gl.uniform1f(gl.getUniformLocation(pEngrave, 'uIntensity'), intensity);
-      gl.uniform1f(gl.getUniformLocation(pEngrave, 'uCamDist'), dist);
-      gl.uniform1f(gl.getUniformLocation(pEngrave, 'uDensity'), vis.density);
-      gl.uniform1f(gl.getUniformLocation(pEngrave, 'uHalfH'), halfH);
-      gl.uniform1f(gl.getUniformLocation(pEngrave, 'uTime'), t);
-      gl.uniform1f(gl.getUniformLocation(pEngrave, 'uHueShift'), hueShift);
-      gl.uniform1i(gl.getUniformLocation(pEngrave, 'uMode'), mode);
-      gl.uniform1f(gl.getUniformLocation(pEngrave, 'uMorphTime'), ringPhase);
-      gl.uniform1f(gl.getUniformLocation(pEngrave, 'uMorphScale'), vis.morphScale);
+      gl.uniformMatrix4fv(getLoc(pEngrave, 'uModel'), false, model);
+      gl.uniformMatrix4fv(getLoc(pEngrave, 'uView'), false, view);
+      gl.uniformMatrix4fv(getLoc(pEngrave, 'uProj'), false, proj);
+      gl.uniform3fv(getLoc(pEngrave, 'uColor'), color);
+      gl.uniform3fv(getLoc(pEngrave, 'uHotCore'), hotCore);
+      gl.uniform1f(getLoc(pEngrave, 'uIntensity'), intensity);
+      gl.uniform1f(getLoc(pEngrave, 'uCamDist'), dist);
+      gl.uniform1f(getLoc(pEngrave, 'uDensity'), vis.density);
+      gl.uniform1f(getLoc(pEngrave, 'uHalfH'), halfH);
+      gl.uniform1f(getLoc(pEngrave, 'uTime'), t);
+      gl.uniform1f(getLoc(pEngrave, 'uHueShift'), hueShift);
+      gl.uniform1i(getLoc(pEngrave, 'uMode'), mode);
+      gl.uniform1f(getLoc(pEngrave, 'uMorphTime'), ringPhase);
+      gl.uniform1f(getLoc(pEngrave, 'uMorphScale'), vis.morphScale);
       if (ringInfo) {
-        gl.uniform1i(gl.getUniformLocation(pEngrave, 'uIsRing'), 1);
-        gl.uniform1f(gl.getUniformLocation(pEngrave, 'uRingRadius'), ringInfo.radius);
-        gl.uniform3fv(gl.getUniformLocation(pEngrave, 'uSizeMorph'), ringInfo.sizeMorph);
-        gl.uniform3fv(gl.getUniformLocation(pEngrave, 'uOvalMorph'), ringInfo.ovalMorph);
-        gl.uniform3fv(gl.getUniformLocation(pEngrave, 'uMobiusMorph'), ringInfo.mobiusMorph);
+        gl.uniform1i(getLoc(pEngrave, 'uIsRing'), 1);
+        gl.uniform1f(getLoc(pEngrave, 'uRingRadius'), ringInfo.radius);
+        gl.uniform3fv(getLoc(pEngrave, 'uSizeMorph'), ringInfo.sizeMorph);
+        gl.uniform3fv(getLoc(pEngrave, 'uOvalMorph'), ringInfo.ovalMorph);
+        gl.uniform3fv(getLoc(pEngrave, 'uMobiusMorph'), ringInfo.mobiusMorph);
       } else {
-        gl.uniform1i(gl.getUniformLocation(pEngrave, 'uIsRing'), 0);
-        gl.uniform1f(gl.getUniformLocation(pEngrave, 'uRingRadius'), 0.3);
-        gl.uniform3f(gl.getUniformLocation(pEngrave, 'uSizeMorph'), 0, 0, 0);
-        gl.uniform3f(gl.getUniformLocation(pEngrave, 'uOvalMorph'), 0, 0, 0);
-        gl.uniform3f(gl.getUniformLocation(pEngrave, 'uMobiusMorph'), 0, 0, 0);
+        gl.uniform1i(getLoc(pEngrave, 'uIsRing'), 0);
+        gl.uniform1f(getLoc(pEngrave, 'uRingRadius'), 0.3);
+        gl.uniform3f(getLoc(pEngrave, 'uSizeMorph'), 0, 0, 0);
+        gl.uniform3f(getLoc(pEngrave, 'uOvalMorph'), 0, 0, 0);
+        gl.uniform3f(getLoc(pEngrave, 'uMobiusMorph'), 0, 0, 0);
       }
       gl.bindVertexArray(gpuMesh.vao);
       gl.drawElements(gl.TRIANGLES, gpuMesh.count, gl.UNSIGNED_INT, 0);
@@ -909,21 +926,21 @@ export function getCrystalSnapshotUrl(
     gl.useProgram(pGem);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, innerFbo.tex);
-    gl.uniform1i(gl.getUniformLocation(pGem, 'uInnerTex'), 0);
-    gl.uniform2f(gl.getUniformLocation(pGem, 'uResolution'), sceneFbo.w, sceneFbo.h);
-    gl.uniformMatrix4fv(gl.getUniformLocation(pGem, 'uView'), false, view);
-    gl.uniformMatrix4fv(gl.getUniformLocation(pGem, 'uProj'), false, proj);
-    gl.uniform3fv(gl.getUniformLocation(pGem, 'uBodyTint'), pal.bodyTint);
-    gl.uniform3fv(gl.getUniformLocation(pGem, 'uEdgeDeep'), pal.edgeDeep);
-    gl.uniform3fv(gl.getUniformLocation(pGem, 'uInternalFire'), pal.internalFire);
-    gl.uniform3fv(gl.getUniformLocation(pGem, 'uRingBounce'), rb);
-    gl.uniform1f(gl.getUniformLocation(pGem, 'uIor'), pal.ior);
-    gl.uniform1f(gl.getUniformLocation(pGem, 'uDispersion'), pal.dispersion);
-    gl.uniform1f(gl.getUniformLocation(pGem, 'uDensity'), vis.density);
-    gl.uniform1f(gl.getUniformLocation(pGem, 'uCrystalBright'), vis.crystalBright);
-    gl.uniform1f(gl.getUniformLocation(pGem, 'uShellOpacity'), vis.shellOpacity);
-    gl.uniform1f(gl.getUniformLocation(pGem, 'uXray'), vis.xray);
-    gl.uniform1f(gl.getUniformLocation(pGem, 'uFireScale'), vis.fireScale);
+    gl.uniform1i(getLoc(pGem, 'uInnerTex'), 0);
+    gl.uniform2f(getLoc(pGem, 'uResolution'), sceneFbo.w, sceneFbo.h);
+    gl.uniformMatrix4fv(getLoc(pGem, 'uView'), false, view);
+    gl.uniformMatrix4fv(getLoc(pGem, 'uProj'), false, proj);
+    gl.uniform3fv(getLoc(pGem, 'uBodyTint'), pal.bodyTint);
+    gl.uniform3fv(getLoc(pGem, 'uEdgeDeep'), pal.edgeDeep);
+    gl.uniform3fv(getLoc(pGem, 'uInternalFire'), pal.internalFire);
+    gl.uniform3fv(getLoc(pGem, 'uRingBounce'), rb);
+    gl.uniform1f(getLoc(pGem, 'uIor'), pal.ior);
+    gl.uniform1f(getLoc(pGem, 'uDispersion'), pal.dispersion);
+    gl.uniform1f(getLoc(pGem, 'uDensity'), vis.density);
+    gl.uniform1f(getLoc(pGem, 'uCrystalBright'), vis.crystalBright);
+    gl.uniform1f(getLoc(pGem, 'uShellOpacity'), vis.shellOpacity);
+    gl.uniform1f(getLoc(pGem, 'uXray'), vis.xray);
+    gl.uniform1f(getLoc(pGem, 'uFireScale'), vis.fireScale);
 
     const pieces = [
       {
@@ -962,13 +979,13 @@ export function getCrystalSnapshotUrl(
     pieces.sort((a, b) => a.vz - b.vz);
 
     for (const pc of pieces) {
-      gl.uniform4fv(gl.getUniformLocation(pGem, 'uPlanes'), pc.planesArr);
-      gl.uniform1i(gl.getUniformLocation(pGem, 'uPlaneCount'), pc.planeCount);
-      gl.uniform1f(gl.getUniformLocation(pGem, 'uIsCore'), pc.isCore);
-      gl.uniform1f(gl.getUniformLocation(pGem, 'uIsSphere'), pc.isSphere);
-      gl.uniform1f(gl.getUniformLocation(pGem, 'uSphereRadius'), pc.sphereRadius);
-      gl.uniformMatrix4fv(gl.getUniformLocation(pGem, 'uModel'), false, pc.model);
-      gl.uniform3fv(gl.getUniformLocation(pGem, 'uLocalCamPos'), pc.localCam);
+      gl.uniform4fv(getLoc(pGem, 'uPlanes'), pc.planesArr);
+      gl.uniform1i(getLoc(pGem, 'uPlaneCount'), pc.planeCount);
+      gl.uniform1f(getLoc(pGem, 'uIsCore'), pc.isCore);
+      gl.uniform1f(getLoc(pGem, 'uIsSphere'), pc.isSphere);
+      gl.uniform1f(getLoc(pGem, 'uSphereRadius'), pc.sphereRadius);
+      gl.uniformMatrix4fv(getLoc(pGem, 'uModel'), false, pc.model);
+      gl.uniform3fv(getLoc(pGem, 'uLocalCamPos'), pc.localCam);
       gl.bindVertexArray(pc.mesh.vao);
       gl.drawElements(gl.TRIANGLES, pc.mesh.count, gl.UNSIGNED_INT, 0);
     }
@@ -986,22 +1003,22 @@ export function getCrystalSnapshotUrl(
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
-    gl.uniform1i(gl.getUniformLocation(pThresh, 'uScene'), 0);
+    gl.uniform1i(getLoc(pThresh, 'uScene'), 0);
     gl.bindVertexArray(emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     gl.useProgram(pBlur);
-    gl.uniform1i(gl.getUniformLocation(pBlur, 'uTex'), 0);
+    gl.uniform1i(getLoc(pBlur, 'uTex'), 0);
     for (let pass = 0; pass < 2; pass += 1) {
       const spread = pass === 0 ? 1.0 : 1.75;
       gl.bindFramebuffer(gl.FRAMEBUFFER, bloomB.fbo);
       gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
-      gl.uniform2f(gl.getUniformLocation(pBlur, 'uDir'), spread / bloomA.w, 0);
+      gl.uniform2f(getLoc(pBlur, 'uDir'), spread / bloomA.w, 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
       gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
-      gl.uniform2f(gl.getUniformLocation(pBlur, 'uDir'), 0, spread / bloomA.h);
+      gl.uniform2f(getLoc(pBlur, 'uDir'), 0, spread / bloomA.h);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
 
@@ -1013,16 +1030,20 @@ export function getCrystalSnapshotUrl(
     gl.useProgram(pComp);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
-    gl.uniform1i(gl.getUniformLocation(pComp, 'uScene'), 0);
+    gl.uniform1i(getLoc(pComp, 'uScene'), 0);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
-    gl.uniform1i(gl.getUniformLocation(pComp, 'uBloom'), 1);
-    gl.uniform2f(gl.getUniformLocation(pComp, 'uTexel'), 1.0 / SNAP_SIZE, 1.0 / SNAP_SIZE);
+    gl.uniform1i(getLoc(pComp, 'uBloom'), 1);
+    gl.uniform2f(getLoc(pComp, 'uTexel'), 1.0 / SNAP_SIZE, 1.0 / SNAP_SIZE);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     gl.finish();
     const dataUrl = canvas.toDataURL('image/png');
-    if (snapshotCache.size > 120) snapshotCache.clear();
+    // True single-entry LRU eviction instead of wiping all 120 cached crystal snapshots!
+    if (snapshotCache.size >= 120) {
+      const oldestKey = snapshotCache.keys().next().value;
+      if (oldestKey !== undefined) snapshotCache.delete(oldestKey);
+    }
     snapshotCache.set(cacheKey, dataUrl);
     return dataUrl;
   } finally {

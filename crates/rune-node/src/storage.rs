@@ -65,6 +65,8 @@ impl NodeStorage {
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .pragma("secure_delete", "ON")
+            .pragma("cache_size", "-16000")
+            .pragma("temp_store", "MEMORY")
             .busy_timeout(Duration::from_secs(5));
 
         let pool = SqlitePoolOptions::new()
@@ -199,6 +201,14 @@ impl NodeStorage {
             r#"
             CREATE INDEX IF NOT EXISTS idx_blobs_eviction
                 ON blobs (is_pinned, expires_at, created_at);
+            "#,
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_blobs_guild_evict
+                ON blobs (guild_id, is_pinned, created_at);
+            "#,
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_blobs_global_evict
+                ON blobs (is_pinned, created_at);
             "#,
             r#"
             CREATE TABLE IF NOT EXISTS mailboxes (
@@ -924,7 +934,11 @@ impl NodeStorage {
     }
 
     pub async fn load_blob(&self, blob_id: &BlobId) -> Result<Vec<u8>, NodeError> {
-        self.blobs.get(blob_id)
+        let blobs = self.blobs.clone();
+        let bid = *blob_id;
+        tokio::task::spawn_blocking(move || blobs.get(&bid))
+            .await
+            .map_err(|e| NodeError::Io(std::io::Error::other(e.to_string())))?
     }
 
     pub async fn load_blob_chunk(
@@ -933,7 +947,11 @@ impl NodeStorage {
         offset: u64,
         len: usize,
     ) -> Result<(u64, Vec<u8>), NodeError> {
-        self.blobs.read_chunk(blob_id, offset, len)
+        let blobs = self.blobs.clone();
+        let bid = *blob_id;
+        tokio::task::spawn_blocking(move || blobs.read_chunk(&bid, offset, len))
+            .await
+            .map_err(|e| NodeError::Io(std::io::Error::other(e.to_string())))?
     }
 
     /// Deletes a guild's reference to `blob_id` and removes the file from disk only if unreferenced.
@@ -1119,17 +1137,24 @@ impl NodeStorage {
         let mut tx = self.begin_immediate().await?;
         Self::ensure_not_tombstoned_tx(&mut tx, &blob.owner_pubkey).await?;
 
-        let existing: Option<(i64, i64)> =
-            sqlx::query_as("SELECT version, size_bytes FROM vaults WHERE owner_pubkey = ?1")
-                .bind(blob.owner_pubkey.0.as_bytes().as_slice())
-                .fetch_optional(&mut *tx)
-                .await?;
+        let existing: Option<(i64, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT version, size_bytes, raw_blob FROM vaults WHERE owner_pubkey = ?1",
+        )
+        .bind(blob.owner_pubkey.0.as_bytes().as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
 
-        let prev_size = if let Some((prev_ver, prev_sz)) = existing {
+        let prev_size = if let Some((prev_ver, prev_sz, prev_raw)) = existing {
             if version_i64 < prev_ver {
                 return Err(NodeError::Conflict(format!(
                     "vault downgrade rejected: incoming version {} < stored version {}",
                     blob.version, prev_ver
+                )));
+            }
+            if version_i64 == prev_ver && prev_raw != raw {
+                return Err(NodeError::Conflict(format!(
+                    "vault same-version overwrite rejected: version {} already exists with different payload",
+                    blob.version
                 )));
             }
             prev_sz.max(0) as u64

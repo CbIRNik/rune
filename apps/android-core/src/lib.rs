@@ -115,13 +115,32 @@ async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> R
     match tokio::fs::read(&target).await {
         Ok(bytes) => {
             let mut resp = Response::new(axum::body::Body::from(bytes));
-            resp.headers_mut().insert(
+            let headers = resp.headers_mut();
+            headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(mime_type_for_path(&target)),
             );
-            resp.headers_mut().insert(
+            headers.insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("no-cache"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("DENY"),
+            );
+            headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+                ),
             );
             resp
         }

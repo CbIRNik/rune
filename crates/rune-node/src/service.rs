@@ -47,30 +47,61 @@ const MAX_PRESENCE_QUERY_PEERS: usize = 256;
 const EPHEMERAL_RELAY_MAX_PACKET_BYTES: usize = 1024 * 1024; // 1 MiB
 const EPHEMERAL_RELAY_MAX_PER_USER: usize = 64;
 const EPHEMERAL_RELAY_MAX_USERS: usize = 4096;
+const EPHEMERAL_RELAY_MAX_POLL_ENTRIES: usize = 16_384;
+const EPHEMERAL_RELAY_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB hard RAM cap
 /// Strictly RAM-only live voice room & WebRTC signaling limits (ZERO disk/SQLite writes!).
 const VOICE_STATE_TTL_SECS: i64 = 35;
 const VOICE_MAX_ROOMS: usize = 4096;
+const VOICE_MAX_PEERS_PER_ROOM: usize = 128;
 const CALL_SIGNAL_TTL_SECS: i64 = 30;
 const CALL_SIGNAL_MAX_BYTES: usize = 64 * 1024;
-const CALL_SIGNAL_MAX_PER_USER: usize = 64;
+const CALL_SIGNAL_MAX_PER_USER: usize = 256;
+const CALL_SIGNAL_MAX_PER_SENDER: usize = 128;
 const CALL_SIGNAL_MAX_USERS: usize = 4096;
+const CALL_SIGNAL_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard RAM cap
+const MAX_HTTP_REPLAY_ENTRIES: usize = 32_768;
 
 #[derive(Default)]
 struct LiveVoiceState {
     rooms: HashMap<String, HashMap<RuneId, (VoiceState, i64)>>,
+    /// Reverse index for O(1) presence checks instead of scanning all rooms × peers.
+    active_users: HashMap<RuneId, usize>,
     signals: HashMap<RuneId, VecDeque<CallSignalPacket>>,
+    total_signal_bytes: usize,
 }
 
 impl LiveVoiceState {
+    fn rebuild_active_users(&mut self) {
+        self.active_users.clear();
+        for peers in self.rooms.values() {
+            for (uid, (st, _)) in peers {
+                if st.active {
+                    *self.active_users.entry(*uid).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
     fn prune(&mut self, now: i64) {
+        let mut rooms_changed = false;
         self.rooms.retain(|_, peers| {
+            let before = peers.len();
             peers.retain(|_, (_, ts)| now.saturating_sub(*ts) <= VOICE_STATE_TTL_SECS);
+            if peers.len() != before {
+                rooms_changed = true;
+            }
             !peers.is_empty()
         });
+        if rooms_changed {
+            self.rebuild_active_users();
+        }
+        let total = &mut self.total_signal_bytes;
         self.signals.retain(|_, q| {
             while let Some(front) = q.front() {
                 if now.saturating_sub(front.created_at) > CALL_SIGNAL_TTL_SECS {
-                    q.pop_front();
+                    if let Some(dropped) = q.pop_front() {
+                        *total = total.saturating_sub(dropped.signal_json.len());
+                    }
                 } else {
                     break;
                 }
@@ -91,23 +122,102 @@ pub struct EphemeralRelayPacket {
 #[derive(Default)]
 struct EphemeralRelayState {
     queues: HashMap<RuneId, VecDeque<EphemeralRelayPacket>>,
-    last_poll: HashMap<RuneId, i64>,
+    total_bytes: usize,
+    /// Multi-device RAM-only presence map: `RuneId -> { device_key -> last_seen_ts }`.
+    /// Prevents a secondary/invisible device from clobbering an active online device.
+    last_poll: HashMap<RuneId, HashMap<String, i64>>,
+    /// Users whose active devices explicitly requested Invisible status (also suppresses voice_active).
+    invisible_until: HashMap<RuneId, i64>,
 }
 
 impl EphemeralRelayState {
     fn prune(&mut self, now: i64) {
+        let total = &mut self.total_bytes;
         self.queues.retain(|_, q| {
             while let Some(front) = q.front() {
                 if now.saturating_sub(front.created_at) > EPHEMERAL_RELAY_TTL_SECS {
-                    q.pop_front();
+                    if let Some(dropped) = q.pop_front() {
+                        *total = total.saturating_sub(dropped.payload.len());
+                    }
                 } else {
                     break;
                 }
             }
             !q.is_empty()
         });
-        self.last_poll
-            .retain(|_, ts| now.saturating_sub(*ts) <= EPHEMERAL_RELAY_TTL_SECS * 2);
+        let window = EPHEMERAL_RELAY_TTL_SECS * 2;
+        self.last_poll.retain(|_, devs| {
+            devs.retain(|_, ts| now.saturating_sub(*ts) <= window);
+            !devs.is_empty()
+        });
+        self.invisible_until
+            .retain(|_, ts| now.saturating_sub(*ts) <= window);
+    }
+
+    fn set_device_online(&mut self, user: RuneId, device_key: &str, now: i64) {
+        self.invisible_until.remove(&user);
+        if !self.last_poll.contains_key(&user)
+            && self.last_poll.len() >= EPHEMERAL_RELAY_MAX_POLL_ENTRIES
+        {
+            // Evict oldest user entry to keep RAM strictly bounded.
+            if let Some(oldest_user) = self
+                .last_poll
+                .iter()
+                .map(|(u, devs)| (*u, devs.values().copied().max().unwrap_or(0)))
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(u, _)| u)
+            {
+                self.last_poll.remove(&oldest_user);
+            }
+        }
+        let devs = self.last_poll.entry(user).or_default();
+        if devs.len() >= 16
+            && !devs.contains_key(device_key)
+            && let Some(old_dev) = devs
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+        {
+            devs.remove(&old_dev);
+        }
+        devs.insert(device_key.to_string(), now);
+    }
+
+    fn clear_device_presence(&mut self, user: &RuneId, device_key: Option<&str>, mark_invisible: Option<i64>) {
+        match device_key {
+            Some(dk) => {
+                if let Some(devs) = self.last_poll.get_mut(user) {
+                    devs.remove(dk);
+                    if devs.is_empty() {
+                        self.last_poll.remove(user);
+                    }
+                }
+            }
+            None => {
+                self.last_poll.remove(user);
+            }
+        }
+        if let Some(now) = mark_invisible {
+            // Only suppress voice_active if no other device of this user is actively online!
+            if !self.last_poll.contains_key(user) {
+                self.invisible_until.insert(*user, now);
+            }
+        }
+    }
+
+    fn is_user_online(&self, user: &RuneId, now: i64) -> bool {
+        self.last_poll.get(user).is_some_and(|devs| {
+            devs.values()
+                .any(|&ts| now.saturating_sub(ts) <= EPHEMERAL_RELAY_ONLINE_WINDOW_SECS)
+        })
+    }
+
+    fn is_user_invisible(&self, user: &RuneId, now: i64) -> bool {
+        !self.is_user_online(user, now)
+            && self
+                .invisible_until
+                .get(user)
+                .is_some_and(|&ts| now.saturating_sub(ts) <= EPHEMERAL_RELAY_ONLINE_WINDOW_SECS * 2)
     }
 }
 
@@ -175,21 +285,81 @@ pub fn verify_signed_request(
     Ok(RuneId(*pubkey))
 }
 
-/// Bounded RAM hot-cache for `rune-node` so repeated guild config, timeline polling, and
-/// mailbox polling hit memory in `< 0.1 ms` instead of hammering SQLite on every client tick.
+/// Domain separation prefix for v2 signed HTTP requests (binds full path + query + replay nonce).
+pub const DOMAIN_NODE_AUTH_V2: &[u8] = b"rune:v2:node-auth:";
+
+/// Builds canonical v2 signing bytes binding method, path+query, timestamp, nonce, and body hash.
+pub fn canonical_auth_v2_bytes(
+    method: &str,
+    path_and_query: &str,
+    timestamp: i64,
+    nonce: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let body_hash = Hash32::blake3(body);
+    let mut out = Vec::with_capacity(
+        DOMAIN_NODE_AUTH_V2.len() + method.len() + path_and_query.len() + nonce.len() + 48,
+    );
+    out.extend_from_slice(DOMAIN_NODE_AUTH_V2);
+    out.extend_from_slice(method.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(path_and_query.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(&timestamp.to_le_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(nonce.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(body_hash.as_bytes());
+    out
+}
+
+/// Verifies a v2 signed client request (query-bound + anti-replay nonce).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_signed_request_v2(
+    pubkey: &PublicKeyBytes,
+    timestamp: i64,
+    nonce: &str,
+    signature: &SignatureBytes,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<RuneId, NodeError> {
+    if (now - timestamp).abs() > AUTH_MAX_SKEW_SECS {
+        return Err(NodeError::Unauthorized(
+            "request timestamp outside acceptable clock window".into(),
+        ));
+    }
+    if nonce.is_empty() || nonce.len() > 128 {
+        return Err(NodeError::Unauthorized("invalid auth nonce".into()));
+    }
+    let msg = canonical_auth_v2_bytes(method, path_and_query, timestamp, nonce, body);
+    verify_ed25519(pubkey, &msg, signature)
+        .map_err(|_| NodeError::Unauthorized("invalid v2 request signature".into()))?;
+    Ok(RuneId(*pubkey))
+}
+
+/// Bounded RAM hot-cache for `rune-node` with generation counters preventing stale reads from
+/// overwriting concurrent writes, deletes, or mailbox purges.
 #[derive(Default)]
 struct NodeHotCache {
     guild_configs: HashMap<GuildId, GuildConfig>,
-    /// Per-guild `(max_seq, suffix_envelopes)` cache (up to 256 latest envelopes per guild).
+    /// Per-guild `(max_seq, suffix_envelopes)` cache (bounded by BOTH count AND total RAM bytes).
     guild_envelopes: HashMap<GuildId, (u64, Vec<Envelope>)>,
+    guild_envelopes_bytes: usize,
+    /// Monotonic generation bumped on every envelope append/delete/TTL purge.
+    guild_env_gen: u64,
     /// Highest known mailbox `seq` per recipient for O(1) empty-delta short-circuit.
     mailbox_max_seq: HashMap<RuneId, u64>,
+    /// Monotonic generation bumped on every mailbox append/purge.
+    mailbox_gen: u64,
     /// Last Unix timestamp when expired TTL envelopes were shredded on read (throttled to 30s).
     last_ttl_purge_at: i64,
 }
 
 const MAX_HOT_GUILDS: usize = 128;
 const MAX_HOT_ENVELOPES_PER_GUILD: usize = 256;
+const MAX_HOT_ENVELOPES_TOTAL_BYTES: usize = 32 * 1024 * 1024; // 32 MiB hard RAM cap
 const TTL_PURGE_READ_THROTTLE_SECS: i64 = 30;
 
 /// Transport-agnostic blind Delivery Service + Storage domain layer for `rune-node`.
@@ -204,6 +374,7 @@ pub struct NodeService {
     ephemeral_relay: Arc<tokio::sync::Mutex<EphemeralRelayState>>,
     live_voice: Arc<tokio::sync::Mutex<LiveVoiceState>>,
     hot_cache: Arc<tokio::sync::Mutex<NodeHotCache>>,
+    http_replay_cache: Arc<tokio::sync::Mutex<HashMap<Hash32, i64>>>,
     release_cache: Option<Arc<ReleaseCache>>,
     trusted_release_keys: Arc<Vec<TrustedReleaseKey>>,
 }
@@ -223,9 +394,42 @@ impl NodeService {
             ephemeral_relay: Arc::new(tokio::sync::Mutex::new(EphemeralRelayState::default())),
             live_voice: Arc::new(tokio::sync::Mutex::new(LiveVoiceState::default())),
             hot_cache: Arc::new(tokio::sync::Mutex::new(NodeHotCache::default())),
+            http_replay_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             release_cache,
             trusted_release_keys: Arc::new(builtin_trusted_keys()),
         }
+    }
+
+    /// Enforces bounded anti-replay protection for v2 signed HTTP requests carrying `x-rune-nonce`.
+    pub async fn record_http_replay_nonce(
+        &self,
+        pubkey: &PublicKeyBytes,
+        nonce: &str,
+        timestamp: i64,
+        now: i64,
+    ) -> Result<(), NodeError> {
+        let mut key_in = Vec::with_capacity(32 + nonce.len());
+        key_in.extend_from_slice(pubkey.as_bytes());
+        key_in.extend_from_slice(nonce.as_bytes());
+        let key = Hash32::blake3(&key_in);
+
+        let mut cache = self.http_replay_cache.lock().await;
+        let cutoff = now - AUTH_MAX_SKEW_SECS - 1;
+        if cache.len() >= MAX_HTTP_REPLAY_ENTRIES {
+            cache.retain(|_, ts| *ts >= cutoff);
+        }
+        if cache.contains_key(&key) {
+            return Err(NodeError::Unauthorized("replayed request nonce rejected".into()));
+        }
+        if cache.len() >= MAX_HTTP_REPLAY_ENTRIES {
+            let mut by_ts: Vec<(Hash32, i64)> = cache.iter().map(|(k, v)| (*k, *v)).collect();
+            by_ts.sort_by_key(|(_, ts)| *ts);
+            for (old_k, _) in by_ts.into_iter().take(MAX_HTTP_REPLAY_ENTRIES / 4) {
+                cache.remove(&old_k);
+            }
+        }
+        cache.insert(key, timestamp);
+        Ok(())
     }
 
     /// Overrides the trusted Ed25519 release signing keys (primarily for tests & private forks).
@@ -366,10 +570,17 @@ impl NodeService {
             let mut cache = self.hot_cache.lock().await;
             if cache.guild_configs.len() >= MAX_HOT_GUILDS
                 && !cache.guild_configs.contains_key(&config.guild_id)
+                && let Some(evict_id) = cache.guild_configs.keys().next().copied()
             {
-                cache.guild_configs.clear();
+                cache.guild_configs.remove(&evict_id);
             }
-            cache.guild_configs.insert(config.guild_id, config.clone());
+            let should_insert = cache
+                .guild_configs
+                .get(&config.guild_id)
+                .is_none_or(|existing| config.version >= existing.version);
+            if should_insert {
+                cache.guild_configs.insert(config.guild_id, config.clone());
+            }
         }
         self.hub
             .publish_guild(
@@ -390,10 +601,20 @@ impl NodeService {
         let loaded = self.storage.get_latest_guild_config(guild_id).await?;
         if let Some(ref cfg) = loaded {
             let mut cache = self.hot_cache.lock().await;
-            if cache.guild_configs.len() >= MAX_HOT_GUILDS {
-                cache.guild_configs.clear();
+            if cache.guild_configs.len() >= MAX_HOT_GUILDS
+                && !cache.guild_configs.contains_key(guild_id)
+                && let Some(evict_id) = cache.guild_configs.keys().next().copied()
+            {
+                cache.guild_configs.remove(&evict_id);
             }
-            cache.guild_configs.insert(*guild_id, cfg.clone());
+            // Monotonic version guard: never overwrite a newer cached config with an older read snapshot.
+            let should_insert = cache
+                .guild_configs
+                .get(guild_id)
+                .is_none_or(|existing| cfg.version >= existing.version);
+            if should_insert {
+                cache.guild_configs.insert(*guild_id, cfg.clone());
+            }
         }
         Ok(loaded)
     }
@@ -483,7 +704,7 @@ impl NodeService {
         if let Some(rest) = state.room_id.strip_prefix("voice:guild:")
             && let Some((guild_hex, _)) = rest.split_once(':')
             && let Ok(pk) = PublicKeyBytes::from_hex(guild_hex)
-            && let Some(cfg) = self.storage.get_latest_guild_config(&GuildId(pk)).await?
+            && let Some(cfg) = self.load_guild_config_cached(&GuildId(pk)).await?
         {
             if cfg.is_banned(requester) {
                 return Err(NodeError::Forbidden("user is banned from guild".into()));
@@ -503,6 +724,14 @@ impl NodeService {
             self.check_node_admission(requester, ticket, now)?;
         }
 
+        let push_state = state.clone();
+        let guild_id_for_push = state
+            .room_id
+            .strip_prefix("voice:guild:")
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(guild_hex, _)| PublicKeyBytes::from_hex(guild_hex).ok())
+            .map(GuildId);
+
         let mut live = self.live_voice.lock().await;
         live.prune(now);
 
@@ -520,6 +749,11 @@ impl NodeService {
                 ));
             }
             let room = live.rooms.entry(state.room_id.clone()).or_default();
+            if !room.contains_key(requester) && room.len() >= VOICE_MAX_PEERS_PER_ROOM {
+                return Err(NodeError::QuotaExceeded(
+                    "voice room peer capacity reached".into(),
+                ));
+            }
             if let Some((existing, existing_ts)) = room.get(requester)
                 && state.session_seq < existing.session_seq
                 && now.saturating_sub(*existing_ts) <= VOICE_STATE_TTL_SECS
@@ -533,6 +767,16 @@ impl NodeService {
             }
             live.rooms.retain(|_, peers| !peers.is_empty());
         }
+        live.rebuild_active_users();
+        drop(live);
+
+        let ev = NodePushEvent::VoiceStateUpdated {
+            state: push_state.clone(),
+        };
+        self.hub.publish_voice_room(&push_state.room_id, ev.clone()).await;
+        if let Some(gid) = guild_id_for_push {
+            self.hub.publish_guild(&gid, ev).await;
+        }
         Ok(())
     }
 
@@ -542,7 +786,40 @@ impl NodeService {
         room_id: &str,
         now: i64,
     ) -> Result<Vec<VoiceState>, NodeError> {
+        self.get_room_voice_states_with_ticket(requester, room_id, None, now)
+            .await
+    }
+
+    pub async fn get_room_voice_states_with_ticket(
+        &self,
+        requester: &RuneId,
+        room_id: &str,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<Vec<VoiceState>, NodeError> {
         self.ensure_not_tombstoned(requester).await?;
+        if let Some(rest) = room_id.strip_prefix("voice:guild:")
+            && let Some((guild_hex, _)) = rest.split_once(':')
+            && let Ok(pk) = PublicKeyBytes::from_hex(guild_hex)
+            && let Some(cfg) = self.load_guild_config_cached(&GuildId(pk)).await?
+        {
+            if cfg.is_banned(requester) {
+                return Err(NodeError::Forbidden("user is banned from guild".into()));
+            }
+            if !matches!(cfg.join_policy, JoinPolicy::Public)
+                && !cfg.is_member(requester)
+                && !self.config.is_owner(requester)
+            {
+                return Err(NodeError::Forbidden("not a member of private guild".into()));
+            }
+        } else if matches!(
+            self.config.storage.mode,
+            StorageMode::Private | StorageMode::InviteOnly
+        ) && !matches!(self.config.relay.mode, RelayMode::Public)
+            && !self.config.is_owner(requester)
+        {
+            self.check_node_admission(requester, ticket, now)?;
+        }
         let mut live = self.live_voice.lock().await;
         live.prune(now);
         let states = live
@@ -602,6 +879,19 @@ impl NodeService {
         signal_json: String,
         now: i64,
     ) -> Result<(), NodeError> {
+        self.push_call_signal_with_ticket(requester, room_id, target, signal_json, None, now)
+            .await
+    }
+
+    pub async fn push_call_signal_with_ticket(
+        &self,
+        requester: &RuneId,
+        room_id: String,
+        target: RuneId,
+        signal_json: String,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<(), NodeError> {
         self.ensure_not_tombstoned(requester).await?;
         self.ensure_not_tombstoned(&target).await?;
         if room_id.is_empty() || room_id.len() > 256 {
@@ -615,6 +905,32 @@ impl NodeService {
                 max_allowed: CALL_SIGNAL_MAX_BYTES as u64,
             });
         }
+        if let Some(rest) = room_id.strip_prefix("voice:guild:")
+            && let Some((guild_hex, _)) = rest.split_once(':')
+            && let Ok(pk) = PublicKeyBytes::from_hex(guild_hex)
+            && let Some(cfg) = self.load_guild_config_cached(&GuildId(pk)).await?
+        {
+            if cfg.is_banned(requester) {
+                return Err(NodeError::Forbidden("user is banned from guild".into()));
+            }
+            if !matches!(cfg.join_policy, JoinPolicy::Public)
+                && !cfg.is_member(requester)
+                && !self.config.is_owner(requester)
+            {
+                return Err(NodeError::Forbidden("not a member of private guild".into()));
+            }
+        } else if matches!(self.config.relay.mode, RelayMode::Private)
+            && !self.config.is_owner(requester)
+            && !self.config.node.owners.is_empty()
+        {
+            let Some(t) = ticket else {
+                return Err(NodeError::Forbidden(
+                    "private relay requires owner identity or valid NodeAccessTicket".into(),
+                ));
+            };
+            verify_node_access_ticket(t, &self.node_id(), &self.config.node.owners, requester, now)
+                .map_err(|e| NodeError::Forbidden(e.to_string()))?;
+        }
         let mut live = self.live_voice.lock().await;
         live.prune(now);
         if !live.signals.contains_key(&target) && live.signals.len() >= CALL_SIGNAL_MAX_USERS {
@@ -622,16 +938,52 @@ impl NodeService {
                 "node call signaling capacity reached".into(),
             ));
         }
-        let q = live.signals.entry(target).or_default();
-        if q.len() >= CALL_SIGNAL_MAX_PER_USER {
-            q.pop_front();
+        let incoming_len = signal_json.len();
+        if live.total_signal_bytes.saturating_add(incoming_len) > CALL_SIGNAL_MAX_TOTAL_BYTES {
+            return Err(NodeError::QuotaExceeded(
+                "node call signaling RAM budget reached".into(),
+            ));
         }
-        q.push_back(CallSignalPacket {
+        let mut dropped_bytes = 0usize;
+        let q = live.signals.entry(target).or_default();
+        // Per-sender fairness cap: prefer evicting low-priority `ice` trickle candidates before
+        // ever dropping SDP `offer`/`answer` or call lifecycle packets!
+        let is_ice_pkt = |p: &CallSignalPacket| p.signal_json.contains("\"kind\":\"ice\"");
+        let sender_count = q.iter().filter(|p| p.sender == *requester).count();
+        if sender_count >= CALL_SIGNAL_MAX_PER_SENDER {
+            let evict_idx = q
+                .iter()
+                .position(|p| p.sender == *requester && is_ice_pkt(p))
+                .or_else(|| q.iter().position(|p| p.sender == *requester));
+            if let Some(idx) = evict_idx
+                && let Some(dropped) = q.remove(idx)
+            {
+                dropped_bytes = dropped_bytes.saturating_add(dropped.signal_json.len());
+            }
+        }
+        if q.len() >= CALL_SIGNAL_MAX_PER_USER {
+            let evict_idx = q.iter().position(is_ice_pkt).unwrap_or(0);
+            if let Some(dropped) = q.remove(evict_idx) {
+                dropped_bytes = dropped_bytes.saturating_add(dropped.signal_json.len());
+            }
+        }
+        let pkt = CallSignalPacket {
             sender: *requester,
             room_id,
             signal_json,
             created_at: now,
-        });
+        };
+        q.push_back(pkt.clone());
+        live.total_signal_bytes = live
+            .total_signal_bytes
+            .saturating_sub(dropped_bytes)
+            .saturating_add(incoming_len);
+        drop(live);
+
+        // Push immediately to connected WS clients (`< 30 ms` signaling latency!).
+        self.hub
+            .publish_user(&target, NodePushEvent::CallSignal { packet: pkt })
+            .await;
         Ok(())
     }
 
@@ -663,9 +1015,11 @@ impl NodeService {
         } else {
             q.drain(..).collect()
         };
+        let drained_bytes: usize = out.iter().map(|p| p.signal_json.len()).sum();
         if q.is_empty() {
             live.signals.remove(requester);
         }
+        live.total_signal_bytes = live.total_signal_bytes.saturating_sub(drained_bytes);
         Ok(out)
     }
 
@@ -699,8 +1053,7 @@ impl NodeService {
         }
 
         let cfg = self
-            .storage
-            .get_latest_guild_config(&env.guild_id)
+            .load_guild_config_cached(&env.guild_id)
             .await?
             .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
 
@@ -751,16 +1104,43 @@ impl NodeService {
 
         {
             let mut cache = self.hot_cache.lock().await;
+            cache.guild_env_gen = cache.guild_env_gen.wrapping_add(1);
+            let added_bytes = saved.ciphertext.len();
+            let mut evicted_bytes = 0usize;
+            let mut remove_guild = false;
             if let Some((max_seq, list)) = cache.guild_envelopes.get_mut(&saved.guild_id) {
                 if saved.seq == max_seq.saturating_add(1) {
                     *max_seq = saved.seq;
                     list.push(saved.clone());
                     if list.len() > MAX_HOT_ENVELOPES_PER_GUILD {
                         let excess = list.len() - MAX_HOT_ENVELOPES_PER_GUILD;
-                        list.drain(0..excess);
+                        for dropped in list.drain(0..excess) {
+                            evicted_bytes = evicted_bytes.saturating_add(dropped.ciphertext.len());
+                        }
                     }
+                    cache.guild_envelopes_bytes = cache
+                        .guild_envelopes_bytes
+                        .saturating_sub(evicted_bytes)
+                        .saturating_add(added_bytes);
                 } else {
-                    cache.guild_envelopes.remove(&saved.guild_id);
+                    remove_guild = true;
+                }
+            }
+            if remove_guild
+                && let Some((_, old_list)) = cache.guild_envelopes.remove(&saved.guild_id)
+            {
+                let old_b: usize = old_list.iter().map(|e| e.ciphertext.len()).sum();
+                cache.guild_envelopes_bytes = cache.guild_envelopes_bytes.saturating_sub(old_b);
+            }
+            // Enforce hard RAM budget for hot envelope cache.
+            while cache.guild_envelopes_bytes > MAX_HOT_ENVELOPES_TOTAL_BYTES {
+                let Some(evict_gid) = cache.guild_envelopes.keys().next().copied() else {
+                    cache.guild_envelopes_bytes = 0;
+                    break;
+                };
+                if let Some((_, old_list)) = cache.guild_envelopes.remove(&evict_gid) {
+                    let old_b: usize = old_list.iter().map(|e| e.ciphertext.len()).sum();
+                    cache.guild_envelopes_bytes = cache.guild_envelopes_bytes.saturating_sub(old_b);
                 }
             }
         }
@@ -819,12 +1199,16 @@ impl NodeService {
         if need_purge {
             let shredded = self.storage.purge_expired_envelopes(now).await?;
             if shredded > 0 {
-                self.hot_cache.lock().await.guild_envelopes.clear();
+                let mut cache = self.hot_cache.lock().await;
+                cache.guild_env_gen = cache.guild_env_gen.wrapping_add(1);
+                cache.guild_envelopes.clear();
+                cache.guild_envelopes_bytes = 0;
             }
         }
 
         // Fast RAM hot-cache path for polling (`after_seq >= max_seq` or suffix inside hot cache)
-        {
+        // Always filters expired TTL envelopes even inside the 30s disk-shred throttle window!
+        let gen_before = {
             let cache = self.hot_cache.lock().await;
             if let Some((max_seq, list)) = cache.guild_envelopes.get(guild_id) {
                 if after_seq >= *max_seq {
@@ -835,28 +1219,58 @@ impl NodeService {
                 {
                     let slice: Vec<Envelope> = list
                         .iter()
-                        .filter(|e| e.seq > after_seq)
+                        .filter(|e| {
+                            e.seq > after_seq && e.expires_at.is_none_or(|exp| exp > now)
+                        })
                         .take(limit as usize)
                         .cloned()
                         .collect();
                     return Ok(slice);
                 }
             }
-        }
+            cache.guild_env_gen
+        };
 
         let rows = self.storage.fetch_envelopes(guild_id, after_seq, limit).await?;
+        let rows: Vec<Envelope> = rows
+            .into_iter()
+            .filter(|e| e.expires_at.is_none_or(|exp| exp > now))
+            .collect();
         if after_seq == 0 && (rows.len() as u32) < limit {
             let max_seq = rows.last().map(|e| e.seq).unwrap_or(0);
-            let mut cache = self.hot_cache.lock().await;
-            if cache.guild_envelopes.len() >= MAX_HOT_GUILDS {
-                cache.guild_envelopes.clear();
-            }
             let suffix = if rows.len() > MAX_HOT_ENVELOPES_PER_GUILD {
                 rows[rows.len() - MAX_HOT_ENVELOPES_PER_GUILD..].to_vec()
             } else {
                 rows.clone()
             };
-            cache.guild_envelopes.insert(*guild_id, (max_seq, suffix));
+            let suffix_bytes: usize = suffix.iter().map(|e| e.ciphertext.len()).sum();
+            let mut cache = self.hot_cache.lock().await;
+            // Generation check prevents a concurrent `delete_envelope` or `purge_expired_envelopes`
+            // from being overwritten with pre-delete ciphertext!
+            if cache.guild_env_gen == gen_before && suffix_bytes <= MAX_HOT_ENVELOPES_TOTAL_BYTES / 2
+            {
+                if let Some((_, old_list)) = cache.guild_envelopes.remove(guild_id) {
+                    let old_b: usize = old_list.iter().map(|e| e.ciphertext.len()).sum();
+                    cache.guild_envelopes_bytes = cache.guild_envelopes_bytes.saturating_sub(old_b);
+                }
+                while cache.guild_envelopes.len() >= MAX_HOT_GUILDS
+                    || cache.guild_envelopes_bytes.saturating_add(suffix_bytes)
+                        > MAX_HOT_ENVELOPES_TOTAL_BYTES
+                {
+                    let Some(evict_gid) = cache.guild_envelopes.keys().next().copied() else {
+                        cache.guild_envelopes_bytes = 0;
+                        break;
+                    };
+                    if let Some((_, old_list)) = cache.guild_envelopes.remove(&evict_gid) {
+                        let old_b: usize = old_list.iter().map(|e| e.ciphertext.len()).sum();
+                        cache.guild_envelopes_bytes =
+                            cache.guild_envelopes_bytes.saturating_sub(old_b);
+                    }
+                }
+                cache.guild_envelopes_bytes =
+                    cache.guild_envelopes_bytes.saturating_add(suffix_bytes);
+                cache.guild_envelopes.insert(*guild_id, (max_seq, suffix));
+            }
         }
         Ok(rows)
     }
@@ -866,7 +1280,10 @@ impl NodeService {
         self.ensure_storage_enabled()?;
         let n = self.storage.purge_expired_envelopes(now).await?;
         if n > 0 {
-            self.hot_cache.lock().await.guild_envelopes.clear();
+            let mut cache = self.hot_cache.lock().await;
+            cache.guild_env_gen = cache.guild_env_gen.wrapping_add(1);
+            cache.guild_envelopes.clear();
+            cache.guild_envelopes_bytes = 0;
         }
         Ok(n)
     }
@@ -876,8 +1293,7 @@ impl NodeService {
         self.ensure_not_tombstoned(&del.requested_by).await?;
 
         let cfg = self
-            .storage
-            .get_latest_guild_config(&del.guild_id)
+            .load_guild_config_cached(&del.guild_id)
             .await?
             .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
 
@@ -897,7 +1313,14 @@ impl NodeService {
                 del.deleted_at,
             )
             .await?;
-        self.hot_cache.lock().await.guild_envelopes.remove(&del.guild_id);
+        {
+            let mut cache = self.hot_cache.lock().await;
+            cache.guild_env_gen = cache.guild_env_gen.wrapping_add(1);
+            if let Some((_, old_list)) = cache.guild_envelopes.remove(&del.guild_id) {
+                let old_b: usize = old_list.iter().map(|e| e.ciphertext.len()).sum();
+                cache.guild_envelopes_bytes = cache.guild_envelopes_bytes.saturating_sub(old_b);
+            }
+        }
 
         self.hub
             .publish_guild(
@@ -1166,11 +1589,15 @@ impl NodeService {
             )
             .await;
 
-        self.hot_cache
-            .lock()
-            .await
-            .mailbox_max_seq
-            .insert(*recipient, seq);
+        {
+            let mut cache = self.hot_cache.lock().await;
+            cache.mailbox_gen = cache.mailbox_gen.wrapping_add(1);
+            cache
+                .mailbox_max_seq
+                .entry(*recipient)
+                .and_modify(|v| *v = (*v).max(seq))
+                .or_insert(seq);
+        }
 
         Ok(seq)
     }
@@ -1189,22 +1616,43 @@ impl NodeService {
                 "cannot fetch another user's mailbox".into(),
             ));
         }
-        if let Some(&max_seq) = self.hot_cache.lock().await.mailbox_max_seq.get(recipient)
-            && after_seq >= max_seq
-        {
-            return Ok(Vec::new());
-        }
+        let gen_before = {
+            let cache = self.hot_cache.lock().await;
+            if let Some(&max_seq) = cache.mailbox_max_seq.get(recipient)
+                && after_seq >= max_seq
+            {
+                return Ok(Vec::new());
+            }
+            cache.mailbox_gen
+        };
         let rows = self
             .storage
             .fetch_mailbox_messages(recipient, after_seq, limit)
             .await?;
         if (rows.len() as u32) < limit {
-            let max_seq = rows.last().map(|r| r.seq).unwrap_or(after_seq);
-            let mut cache = self.hot_cache.lock().await;
-            if cache.mailbox_max_seq.len() >= 1024 {
-                cache.mailbox_max_seq.clear();
+            // Only populate cache when generation didn't change (prevents racing with push_mailbox
+            // or purge_mailbox) and never poison cache with stale high `after_seq` on empty read!
+            let computed_max = rows.last().map(|r| r.seq).or(if after_seq == 0 {
+                Some(0)
+            } else {
+                None
+            });
+            if let Some(max_seq) = computed_max {
+                let mut cache = self.hot_cache.lock().await;
+                if cache.mailbox_gen == gen_before {
+                    if cache.mailbox_max_seq.len() >= 1024
+                        && !cache.mailbox_max_seq.contains_key(recipient)
+                        && let Some(evict) = cache.mailbox_max_seq.keys().next().copied()
+                    {
+                        cache.mailbox_max_seq.remove(&evict);
+                    }
+                    cache
+                        .mailbox_max_seq
+                        .entry(*recipient)
+                        .and_modify(|v| *v = (*v).max(max_seq))
+                        .or_insert(max_seq);
+                }
             }
-            cache.mailbox_max_seq.insert(*recipient, max_seq);
         }
         Ok(rows)
     }
@@ -1221,7 +1669,11 @@ impl NodeService {
                 "cannot purge another user's mailbox".into(),
             ));
         }
-        self.hot_cache.lock().await.mailbox_max_seq.remove(recipient);
+        {
+            let mut cache = self.hot_cache.lock().await;
+            cache.mailbox_gen = cache.mailbox_gen.wrapping_add(1);
+            cache.mailbox_max_seq.remove(recipient);
+        }
         self.storage.purge_mailbox(recipient).await
     }
 
@@ -1284,14 +1736,8 @@ impl NodeService {
         let mut state = self.ephemeral_relay.lock().await;
         state.prune(now);
 
-        if require_online {
-            let is_online = state
-                .last_poll
-                .get(recipient)
-                .is_some_and(|&ts| now.saturating_sub(ts) <= EPHEMERAL_RELAY_ONLINE_WINDOW_SECS);
-            if !is_online {
-                return Err(NodeError::NotFound("recipient is currently offline".into()));
-            }
+        if require_online && !state.is_user_online(recipient, now) {
+            return Err(NodeError::NotFound("recipient is currently offline".into()));
         }
 
         if !state.queues.contains_key(recipient) && state.queues.len() >= EPHEMERAL_RELAY_MAX_USERS
@@ -1300,16 +1746,43 @@ impl NodeService {
                 "ephemeral relay active user cap reached".into(),
             ));
         }
+        let incoming_len = payload.len();
+        if state.total_bytes.saturating_add(incoming_len) > EPHEMERAL_RELAY_MAX_TOTAL_BYTES {
+            return Err(NodeError::QuotaExceeded(
+                "ephemeral relay RAM budget reached".into(),
+            ));
+        }
 
+        let mut dropped_bytes = 0usize;
         let q = state.queues.entry(*recipient).or_default();
         while q.len() >= EPHEMERAL_RELAY_MAX_PER_USER {
-            q.pop_front();
+            if let Some(dropped) = q.pop_front() {
+                dropped_bytes = dropped_bytes.saturating_add(dropped.payload.len());
+            }
         }
-        q.push_back(EphemeralRelayPacket {
+        let relay_pkt = EphemeralRelayPacket {
             sender: *sender,
             payload,
             created_at: now,
-        });
+        };
+        q.push_back(relay_pkt.clone());
+        state.total_bytes = state
+            .total_bytes
+            .saturating_sub(dropped_bytes)
+            .saturating_add(incoming_len);
+        drop(state);
+
+        // Push immediately over WebSocket to online clients (`DaemonP2p::replay_cache` deduplicates if also polled).
+        self.hub
+            .publish_user(
+                recipient,
+                NodePushEvent::EphemeralRelayPacket {
+                    sender: relay_pkt.sender,
+                    payload: relay_pkt.payload,
+                    created_at: relay_pkt.created_at,
+                },
+            )
+            .await;
         Ok(())
     }
 
@@ -1330,6 +1803,18 @@ impl NodeService {
         announce_self: bool,
         now: i64,
     ) -> Result<Vec<EphemeralRelayPacket>, NodeError> {
+        self.poll_ephemeral_relay_with_device(requester, recipient, "default", announce_self, now)
+            .await
+    }
+
+    pub async fn poll_ephemeral_relay_with_device(
+        &self,
+        requester: &RuneId,
+        recipient: &RuneId,
+        device_key: &str,
+        announce_self: bool,
+        now: i64,
+    ) -> Result<Vec<EphemeralRelayPacket>, NodeError> {
         self.ensure_relay_enabled()?;
         self.ensure_not_tombstoned(requester).await?;
         if requester != recipient {
@@ -1341,15 +1826,17 @@ impl NodeService {
         let mut state = self.ephemeral_relay.lock().await;
         state.prune(now);
         if announce_self {
-            state.last_poll.insert(*recipient, now);
+            state.set_device_online(*recipient, device_key, now);
         } else {
-            state.last_poll.remove(recipient);
+            state.clear_device_presence(recipient, Some(device_key), Some(now));
         }
-        let packets = state
+        let packets: Vec<EphemeralRelayPacket> = state
             .queues
             .remove(recipient)
             .map(|q| q.into_iter().collect())
             .unwrap_or_default();
+        let drained_bytes: usize = packets.iter().map(|p| p.payload.len()).sum();
+        state.total_bytes = state.total_bytes.saturating_sub(drained_bytes);
         Ok(packets)
     }
 
@@ -1359,6 +1846,16 @@ impl NodeService {
         requester: &RuneId,
         recipient: &RuneId,
     ) -> Result<(), NodeError> {
+        self.clear_ephemeral_presence_device(requester, recipient, None)
+            .await
+    }
+
+    pub async fn clear_ephemeral_presence_device(
+        &self,
+        requester: &RuneId,
+        recipient: &RuneId,
+        device_key: Option<&str>,
+    ) -> Result<(), NodeError> {
         self.ensure_not_tombstoned(requester).await?;
         if requester != recipient {
             return Err(NodeError::Forbidden(
@@ -1366,7 +1863,7 @@ impl NodeService {
             ));
         }
         let mut state = self.ephemeral_relay.lock().await;
-        state.last_poll.remove(recipient);
+        state.clear_device_presence(recipient, device_key, None);
         Ok(())
     }
 
@@ -1390,34 +1887,126 @@ impl NodeService {
         announce_self: bool,
         now: i64,
     ) -> Result<Vec<RuneId>, NodeError> {
+        self.query_online_presence_full(requester, "default", peers, announce_self, None, now)
+            .await
+    }
+
+    pub async fn query_online_presence_full(
+        &self,
+        requester: &RuneId,
+        device_key: &str,
+        peers: &[RuneId],
+        announce_self: bool,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<Vec<RuneId>, NodeError> {
         self.ensure_not_tombstoned(requester).await?;
+        if matches!(self.config.relay.mode, RelayMode::Private)
+            && !self.config.is_owner(requester)
+            && !self.config.node.owners.is_empty()
+        {
+            let Some(t) = ticket else {
+                return Err(NodeError::Forbidden(
+                    "private relay requires owner identity or valid NodeAccessTicket".into(),
+                ));
+            };
+            verify_node_access_ticket(t, &self.node_id(), &self.config.node.owners, requester, now)
+                .map_err(|e| NodeError::Forbidden(e.to_string()))?;
+        }
         let mut relay_state = self.ephemeral_relay.lock().await;
         relay_state.prune(now);
         // Register requester's live RAM-only heartbeat immediately on presence query so friends
         // sharing a node see each other online right away without needing a prior message/connection.
         if announce_self {
-            relay_state.last_poll.insert(*requester, now);
+            relay_state.set_device_online(*requester, device_key, now);
         } else {
-            relay_state.last_poll.remove(requester);
+            relay_state.clear_device_presence(requester, Some(device_key), Some(now));
         }
         let mut voice_state = self.live_voice.lock().await;
         voice_state.prune(now);
 
         let mut online = Vec::new();
         for peer in peers.iter().take(MAX_PRESENCE_QUERY_PEERS) {
-            let relay_active = relay_state
-                .last_poll
-                .get(peer)
-                .is_some_and(|&ts| now.saturating_sub(ts) <= EPHEMERAL_RELAY_ONLINE_WINDOW_SECS);
-            let voice_active = voice_state
-                .rooms
-                .values()
-                .any(|room| room.get(peer).is_some_and(|(st, _)| st.active));
+            let relay_active = relay_state.is_user_online(peer, now);
+            // Respect explicit Invisible status: never leak `voice_active` for invisible users!
+            let voice_active = !relay_state.is_user_invisible(peer, now)
+                && voice_state.active_users.get(peer).copied().unwrap_or(0) > 0;
             if (relay_active || voice_active) && !online.contains(peer) {
                 online.push(*peer);
             }
         }
         Ok(online)
+    }
+
+    /// Marks a WebSocket-connected device online (or invisible) in RAM-only presence and broadcasts
+    /// `PresenceChanged` ONLY when the user's aggregate multi-device online status actually transitions.
+    pub async fn set_ws_device_presence(
+        &self,
+        user: RuneId,
+        device_key: &str,
+        invisible: bool,
+        now: i64,
+    ) {
+        let transition = {
+            let mut state = self.ephemeral_relay.lock().await;
+            state.prune(now);
+            let was_online = state.is_user_online(&user, now);
+            if invisible {
+                state.clear_device_presence(&user, Some(device_key), Some(now));
+            } else {
+                state.set_device_online(user, device_key, now);
+            }
+            let now_online = state.is_user_online(&user, now);
+            if was_online != now_online {
+                Some(now_online)
+            } else {
+                None
+            }
+        };
+        if let Some(online) = transition {
+            self.hub
+                .publish_presence(&user, NodePushEvent::PresenceChanged { rune_id: user, online })
+                .await;
+        }
+    }
+
+    /// Clears a disconnected WebSocket device from RAM-only presence and broadcasts offline if no
+    /// other device of this user remains active.
+    pub async fn clear_ws_device_presence(&self, user: &RuneId, device_key: &str, now: i64) {
+        let went_offline = {
+            let mut state = self.ephemeral_relay.lock().await;
+            state.prune(now);
+            let was_online = state.is_user_online(user, now);
+            state.clear_device_presence(user, Some(device_key), None);
+            was_online && !state.is_user_online(user, now)
+        };
+        if went_offline {
+            self.hub
+                .publish_presence(
+                    user,
+                    NodePushEvent::PresenceChanged {
+                        rune_id: *user,
+                        online: false,
+                    },
+                )
+                .await;
+        }
+    }
+
+    /// Snapshot check of whether a single peer is currently online (used on WS `SubscribePresence`).
+    pub async fn is_peer_online_now(&self, peer: &RuneId, now: i64) -> bool {
+        let mut relay_state = self.ephemeral_relay.lock().await;
+        relay_state.prune(now);
+        if relay_state.is_user_online(peer, now) {
+            return true;
+        }
+        if relay_state.is_user_invisible(peer, now) {
+            return false;
+        }
+        drop(relay_state);
+        let mut voice_state = self.live_voice.lock().await;
+        voice_state.prune(now);
+        voice_state.active_users.get(peer).copied().unwrap_or(0) > 0
     }
 
     // -------------------------------------------------------------------------
@@ -1459,7 +2048,13 @@ impl NodeService {
             }
         }
 
-        self.storage.put_vault(&self.config, &blob, now).await
+        let owner = blob.owner_pubkey;
+        let version = blob.version;
+        self.storage.put_vault(&self.config, &blob, now).await?;
+        self.hub
+            .publish_user(&owner, NodePushEvent::VaultUpdated { owner, version })
+            .await;
+        Ok(())
     }
 
     pub async fn get_vault(
@@ -1558,7 +2153,13 @@ impl NodeService {
                 max_allowed: 64 * 1024,
             });
         }
-        self.storage.put_user_profile(&card).await
+        let rune_id = card.rune_id;
+        let version = card.version;
+        self.storage.put_user_profile(&card).await?;
+        self.hub
+            .publish_presence(&rune_id, NodePushEvent::ProfileUpdated { rune_id, version })
+            .await;
+        Ok(())
     }
 
     pub async fn get_user_profile(
@@ -1631,7 +2232,13 @@ impl NodeService {
         if cfg.is_member(&req.applicant) {
             return Err(NodeError::Conflict("user is already a member of guild".into()));
         }
-        self.storage.put_knock_request(&req).await
+        let guild_id = req.guild_id;
+        let applicant = req.applicant;
+        self.storage.put_knock_request(&req).await?;
+        self.hub
+            .publish_guild(&guild_id, NodePushEvent::KnockUpdated { guild_id, applicant })
+            .await;
+        Ok(())
     }
 
     pub async fn list_knock_requests(
@@ -1775,9 +2382,12 @@ impl NodeService {
             .map_err(|e| NodeError::BadRequest(e.to_string()))
     }
 
-    /// Accepts a release artifact binary ONLY if its BLAKE3 hash appears in this node's currently
-    /// stored verified `latest.json` AND every chunk BLAKE3 + full BLAKE3 + SHA-256 verify!
-    pub fn put_release_artifact(&self, blake3_hex: &str, bytes: &[u8]) -> Result<(), NodeError> {
+    /// Pre-validates a release artifact upload BEFORE buffering any HTTP request body bytes
+    /// (prevents unauthenticated 128 MiB RAM OOM DoS).
+    pub fn prepare_release_artifact_upload(
+        &self,
+        blake3_hex: &str,
+    ) -> Result<(String, rune_updater::manifest::ReleaseArtifact), NodeError> {
         if !self.config.node.mirror_releases {
             return Err(NodeError::Forbidden(
                 "release mirroring is disabled on this node".into(),
@@ -1798,8 +2408,19 @@ impl NodeService {
             .ok_or_else(|| {
                 NodeError::NotFound("artifact blake3 not listed in current signed manifest".into())
             })?;
+        Ok((manifest.version.clone(), artifact.clone()))
+    }
+
+    /// Accepts a release artifact binary ONLY if its BLAKE3 hash appears in this node's currently
+    /// stored verified `latest.json` AND every chunk BLAKE3 + full BLAKE3 + SHA-256 verify!
+    pub fn put_release_artifact(&self, blake3_hex: &str, bytes: &[u8]) -> Result<(), NodeError> {
+        let (version, artifact) = self.prepare_release_artifact_upload(blake3_hex)?;
+        let cache = self
+            .release_cache
+            .as_ref()
+            .ok_or_else(|| NodeError::ServiceUnavailable("release cache unavailable".into()))?;
         cache
-            .store_verified_bytes(&manifest.version, artifact, bytes)
+            .store_verified_bytes(&version, &artifact, bytes)
             .map_err(|e| NodeError::BadRequest(e.to_string()))?;
         Ok(())
     }

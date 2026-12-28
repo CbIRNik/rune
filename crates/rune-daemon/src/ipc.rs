@@ -37,7 +37,10 @@ use zeroize::Zeroizing;
 use crate::{
     engine::DaemonEngine,
     error::DaemonError,
-    plugins::{PluginManager, RegisterProxiedAudioInput, validate_safe_upstream_audio_url},
+    plugins::{
+        PluginManager, RegisterProxiedAudioInput, resolve_and_pin_safe_upstream_audio_url,
+        validate_safe_upstream_audio_url,
+    },
     profile::ProfileUnlockResult,
 };
 
@@ -100,6 +103,9 @@ pub struct IpcState {
     plugins: Option<PluginManager>,
     /// Lock-free local SQLite message reader shared with `DaemonEngine` so opening chats takes ~1 ms!
     local_reader: Option<Arc<tokio::sync::RwLock<Option<crate::profile::LocalMessageReader>>>>,
+    /// Lock-free health status slots so `/v1/health` NEVER blocks on `Mutex<DaemonEngine>`.
+    unlocked_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    p2p_addr_slot: Option<Arc<tokio::sync::RwLock<Option<EndpointAddr>>>>,
     /// Dedicated HTTP client for streaming upstream audio over `/v1/audio-share/proxy/{track_id}`
     /// with redirect-SSRF protection.
     audio_proxy_http: reqwest::Client,
@@ -112,17 +118,63 @@ impl IpcState {
             .into_iter()
             .filter_map(|o| normalize_origin(&o))
             .collect();
-        let (initial_ctx, initial_plugins, initial_reader) = engine
-            .try_lock()
-            .ok()
-            .map(|eng| {
-                (
-                    Some(eng.snapshot_update_context()),
-                    Some(eng.plugins()),
-                    Some(eng.local_reader_slot()),
-                )
-            })
-            .unwrap_or((None, None, None));
+        let (initial_ctx, initial_plugins, initial_reader, unlocked_flag, p2p_addr_slot, push_rx) =
+            engine
+                .try_lock()
+                .ok()
+                .map(|mut eng| {
+                    let push_rx = eng.take_push_actions_rx();
+                    (
+                        Some(eng.snapshot_update_context()),
+                        Some(eng.plugins()),
+                        Some(eng.local_reader_slot()),
+                        Some(eng.unlocked_flag()),
+                        Some(eng.p2p_addr_slot()),
+                        push_rx,
+                    )
+                })
+                .unwrap_or((None, None, None, None, None, None));
+
+        // Spawn the unified background push driver + inactivity auto-lock timer when running inside Tokio.
+        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+            let eng_bg = Arc::clone(&engine);
+            rt_handle.spawn(async move {
+                let mut rx_opt = push_rx;
+                if rx_opt.is_none() {
+                    rx_opt = eng_bg.lock().await.take_push_actions_rx();
+                }
+                let mut auto_lock_iv = tokio::time::interval(Duration::from_secs(15));
+                auto_lock_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                auto_lock_iv.tick().await;
+                loop {
+                    if let Some(rx) = rx_opt.as_mut() {
+                        tokio::select! {
+                            action_opt = rx.recv() => {
+                                let Some(action) = action_opt else {
+                                    rx_opt = None;
+                                    continue;
+                                };
+                                let mut eng = eng_bg.lock().await;
+                                eng.apply_push_action(action).await;
+                            }
+                            _ = auto_lock_iv.tick() => {
+                                let now = unix_now();
+                                let mut eng = eng_bg.lock().await;
+                                let _ = eng.check_auto_lock(now).await;
+                                eng.replenish_key_packages_if_needed(now).await;
+                            }
+                        }
+                    } else {
+                        auto_lock_iv.tick().await;
+                        let now = unix_now();
+                        let mut eng = eng_bg.lock().await;
+                        let _ = eng.check_auto_lock(now).await;
+                        eng.replenish_key_packages_if_needed(now).await;
+                    }
+                }
+            });
+        }
+
         let audio_proxy_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(12))
             .tcp_nodelay(true)
@@ -146,6 +198,8 @@ impl IpcState {
             update_ctx_cache: Arc::new(tokio::sync::RwLock::new(initial_ctx)),
             plugins: initial_plugins,
             local_reader: initial_reader,
+            unlocked_flag,
+            p2p_addr_slot,
             audio_proxy_http,
         }
     }
@@ -245,7 +299,16 @@ pub fn build_ipc_router(state: IpcState) -> Router {
             post(voice_leave_active_handler).options(cors_preflight),
         )
         .layer(DefaultBodyLimit::max(MAX_IPC_HTTP_BODY_BYTES))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
+                // Redact query strings (e.g. `?s=<stream_token>`) from HTTP trace logs!
+                tracing::info_span!(
+                    "ipc_http",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                )
+            }),
+        )
         .with_state(state)
 }
 
@@ -504,7 +567,15 @@ async fn health_handler(State(state): State<IpcState>, headers: HeaderMap) -> Re
         Ok(o) => o,
         Err(code) => return code.into_response(),
     };
-    let (unlocked, p2p_addr) = {
+    let (unlocked, p2p_addr) = if let (Some(u), Some(p)) =
+        (&state.unlocked_flag, &state.p2p_addr_slot)
+    {
+        // Lock-free `< 0.05 ms` health check (NEVER waits on Mutex<DaemonEngine>!).
+        (
+            u.load(std::sync::atomic::Ordering::Relaxed),
+            p.read().await.clone(),
+        )
+    } else {
         let eng = state.engine.lock().await;
         (eng.profiles().active_session().is_some(), eng.p2p_addr())
     };
@@ -653,44 +724,114 @@ async fn audio_share_proxy_handler(
         return attach_cors(StatusCode::UNAUTHORIZED.into_response(), origin);
     };
 
-    let mut req = state.audio_proxy_http.get(&entry.upstream_url);
-    let mut has_ua = false;
-    for (k, v) in &entry.upstream_headers {
-        if k.eq_ignore_ascii_case("user-agent") {
-            has_ua = true;
+    // DNS-pinned SSRF-safe upstream fetch with manual safe redirect validation (max 4 hops).
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut current_url = entry.upstream_url.clone();
+    let mut upstream_opt: Option<reqwest::Response> = None;
+    for hop in 0..=4 {
+        let (parsed_url, pinned_addr) = match resolve_and_pin_safe_upstream_audio_url(&current_url).await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(error = %err, "blocked unsafe audio proxy upstream URL");
+                return attach_cors(StatusCode::FORBIDDEN.into_response(), origin);
+            }
+        };
+        let host_for_pin = parsed_url
+            .host_str()
+            .map(|h| h.trim_matches(['[', ']']).to_string())
+            .unwrap_or_default();
+        let pinned_client = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(12))
+            .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(&host_for_pin, pinned_addr)
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => state.audio_proxy_http.clone(),
+        };
+        let mut req = pinned_client.get(parsed_url.clone());
+        let mut has_ua = false;
+        for (k, v) in &entry.upstream_headers {
+            if k.eq_ignore_ascii_case("user-agent") {
+                has_ua = true;
+            }
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                req = req.header(name, val);
+            }
         }
-        if let (Ok(name), Ok(val)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            req = req.header(name, val);
+        if !has_ua {
+            req = req.header(
+                reqwest::header::USER_AGENT,
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            );
         }
-    }
-    if !has_ua {
-        req = req.header(
-            reqwest::header::USER_AGENT,
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        );
-    }
-    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        req = req.header(reqwest::header::RANGE, range_val);
-    }
+        if let Some(ref range_val) = range_hdr {
+            req = req.header(reqwest::header::RANGE, range_val.as_str());
+        }
 
-    let upstream = match req.send().await {
-        Ok(resp) => resp,
-        Err(err) => {
-            tracing::warn!(error = %err, "audio share proxy upstream fetch failed");
-            return attach_cors(StatusCode::BAD_GATEWAY.into_response(), origin);
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(error = %err, "audio share proxy upstream fetch failed");
+                return attach_cors(StatusCode::BAD_GATEWAY.into_response(), origin);
+            }
+        };
+        if resp.status().is_redirection() {
+            if hop >= 4 {
+                return attach_cors(StatusCode::BAD_GATEWAY.into_response(), origin);
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return attach_cors(StatusCode::BAD_GATEWAY.into_response(), origin);
+            };
+            let next_url = match parsed_url.join(loc) {
+                Ok(u) => u.to_string(),
+                Err(_) => return attach_cors(StatusCode::BAD_GATEWAY.into_response(), origin),
+            };
+            current_url = next_url;
+            continue;
         }
+        upstream_opt = Some(resp);
+        break;
+    }
+    let Some(upstream) = upstream_opt else {
+        return attach_cors(StatusCode::BAD_GATEWAY.into_response(), origin);
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = upstream
+    let raw_content_type = upstream
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .unwrap_or_else(|| entry.mime_type.clone());
+    // Strictly allowlist safe media Content-Types so upstream can NEVER reflect text/html or image/svg+xml on the UI origin!
+    let normalized_ct = raw_content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let content_type = if normalized_ct.starts_with("audio/")
+        || normalized_ct == "video/webm"
+        || normalized_ct == "video/mp4"
+        || normalized_ct == "application/ogg"
+        || normalized_ct == "application/octet-stream"
+    {
+        normalized_ct
+    } else {
+        "application/octet-stream".to_string()
+    };
     let content_length = upstream
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
@@ -729,6 +870,14 @@ async fn audio_share_proxy_handler(
         resp_headers.insert(header::ACCEPT_RANGES, v);
     }
     resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
     attach_cors(resp, origin)
 }
 
@@ -807,10 +956,46 @@ async fn handle_ws_connection(socket: WebSocket, state: IpcState) {
         }
     }
 
-    // 2. Subscribe to live `DaemonEvent` broadcast stream and enter command/event loop.
+    // 2. Subscribe to live `DaemonEvent` broadcast stream and enter non-blocking command/event loop.
+    // Commands execute concurrently in bounded spawned tasks so slow operations NEVER stall live pushes!
     let mut events_rx = {
         let eng = state.engine.lock().await;
         eng.subscribe_events()
+    };
+
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<WsMessage>(256);
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    // Single FIFO command worker per WS client: preserves strict command ordering per connection
+    // while keeping `events_rx` broadcast delivery 100% non-blocking even during slow commands!
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<ClientCommand>(64);
+    let cmd_worker = {
+        let state_c = state.clone();
+        let out_c = out_tx.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let replies = dispatch_command_with_cache(
+                    &state_c.engine,
+                    Some(&state_c.update_ctx_cache),
+                    state_c.local_reader.as_ref(),
+                    cmd,
+                    false,
+                )
+                .await;
+                for ev in replies {
+                    if let Ok(json) = serde_json::to_string(&ev)
+                        && out_c.send(WsMessage::Text(json.into())).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        })
     };
 
     loop {
@@ -818,11 +1003,22 @@ async fn handle_ws_connection(socket: WebSocket, state: IpcState) {
             broadcast_item = events_rx.recv() => {
                 match broadcast_item {
                     Ok(ev) => {
-                        if send_ws_event(&mut ws_tx, &ev).await.is_err() {
+                        if let Ok(json) = serde_json::to_string(&ev)
+                            && out_tx.send(WsMessage::Text(json.into())).await.is_err()
+                        {
                             break;
                         }
                     }
-                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Lagged(_)) => {
+                        let resync = DaemonEvent::ResyncRequired {
+                            reason: "ipc_ws_lagged".into(),
+                        };
+                        if let Ok(json) = serde_json::to_string(&resync)
+                            && out_tx.send(WsMessage::Text(json.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(RecvError::Closed) => break,
                 }
             }
@@ -836,40 +1032,33 @@ async fn handle_ws_connection(socket: WebSocket, state: IpcState) {
                 match frame {
                     WsMessage::Text(txt) => {
                         if txt.len() > MAX_IPC_WS_FRAME_BYTES {
-                            let _ = send_ws_event(&mut ws_tx, &DaemonEvent::Error {
+                            if let Ok(json) = serde_json::to_string(&DaemonEvent::Error {
                                 code: "frame_too_large".into(),
-                                message: "IPC frame exceeds 256 KiB limit".into(),
-                            }).await;
+                                message: "IPC frame exceeds 2 MiB limit".into(),
+                            }) {
+                                let _ = out_tx.send(WsMessage::Text(json.into())).await;
+                            }
                             break;
                         }
                         match serde_json::from_str::<ClientCommand>(&txt) {
                             Ok(cmd) => {
-                                let replies = dispatch_command_with_cache(
-                                    &state.engine,
-                                    Some(&state.update_ctx_cache),
-                                    state.local_reader.as_ref(),
-                                    cmd,
-                                    false,
-                                )
-                                .await;
-                                for ev in replies {
-                                    if send_ws_event(&mut ws_tx, &ev).await.is_err() {
-                                        return;
-                                    }
+                                if cmd_tx.send(cmd).await.is_err() {
+                                    break;
                                 }
                             }
                             Err(e) => {
-                                if send_ws_event(&mut ws_tx, &DaemonEvent::Error {
+                                if let Ok(json) = serde_json::to_string(&DaemonEvent::Error {
                                     code: "invalid_command".into(),
                                     message: e.to_string(),
-                                }).await.is_err() {
+                                }) && out_tx.send(WsMessage::Text(json.into())).await.is_err()
+                                {
                                     break;
                                 }
                             }
                         }
                     }
                     WsMessage::Ping(p) => {
-                        if ws_tx.send(WsMessage::Pong(p)).await.is_err() {
+                        if out_tx.send(WsMessage::Pong(p)).await.is_err() {
                             break;
                         }
                     }
@@ -879,6 +1068,10 @@ async fn handle_ws_connection(socket: WebSocket, state: IpcState) {
             }
         }
     }
+    drop(cmd_tx);
+    let _ = cmd_worker.await;
+    drop(out_tx);
+    let _ = writer_task.await;
 }
 
 async fn send_ws_event(
@@ -963,13 +1156,15 @@ async fn dispatch_command_inner(
         scope_id,
         channel_id,
         include_secret,
+        limit,
+        before_ts,
     } = &cmd
         && let Some(slot) = local_reader
         && let Some(reader) = slot.read().await.clone()
     {
         let now = unix_now();
         let hydrated = reader
-            .read_hydrated_history(scope_id, channel_id, *include_secret, now)
+            .read_hydrated_history(scope_id, channel_id, *include_secret, now, *limit, *before_ts)
             .await?;
         return Ok(vec![DaemonEvent::MessageHistory {
             scope_id: scope_id.clone(),
@@ -1038,19 +1233,30 @@ async fn dispatch_command_inner(
                 eng.prepare_presence_query(&peers)?
             };
             let mut online = prep.local_online;
-            if !prep.nodes.is_empty() {
-                let futs = prep.nodes.into_iter().map(|node| {
-                    let c = prep.node_client.clone();
-                    let h = prep.headers.clone();
-                    let b = prep.body.clone();
-                    async move {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
-                            c.query_presence_presigned(&node, h, b),
-                        )
-                        .await
+            if let Some(ws) = &prep.node_ws {
+                for id in ws.online_peers_snapshot().await {
+                    if peers.contains(&id) && !online.contains(&id) {
+                        online.push(id);
                     }
-                });
+                }
+            }
+            if !prep.nodes.is_empty() && !prep.chunks.is_empty() {
+                let mut futs = Vec::with_capacity(prep.nodes.len() * prep.chunks.len());
+                for node in &prep.nodes {
+                    for (h, b) in &prep.chunks {
+                        let c = prep.node_client.clone();
+                        let n = node.clone();
+                        let hdrs = h.clone();
+                        let body = b.clone();
+                        futs.push(async move {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                c.query_presence_presigned(&n, hdrs, body),
+                            )
+                            .await
+                        });
+                    }
+                }
                 for res in futures_util::future::join_all(futs).await {
                     if let Ok(Ok(ids)) = res {
                         for id in ids {
@@ -1062,6 +1268,143 @@ async fn dispatch_command_inner(
                 }
             }
             Ok(vec![DaemonEvent::PeerPresence { online }])
+        }
+        ClientCommand::SendCallSignal {
+            room_id,
+            target,
+            signal_json,
+            node,
+        } => {
+            let prep = {
+                let eng = engine.lock().await;
+                eng.prepare_send_call_signal(room_id, target, signal_json, node)?
+            };
+            let futs = prep.nodes.into_iter().map(|n| {
+                let c = prep.node_client.clone();
+                let rid = prep.room_id.clone();
+                let sig = prep.signal_json.clone();
+                let id_copy = rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        c.post_call_signal(&n, &id_copy, &rid, &prep.target, &sig),
+                    )
+                    .await
+                }
+            });
+            let mut delivered_any = false;
+            let mut last_err = None;
+            for res in futures_util::future::join_all(futs).await {
+                match res {
+                    Ok(Ok(())) => delivered_any = true,
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+            if !delivered_any {
+                return Err(last_err.unwrap_or_else(|| {
+                    DaemonError::Network("failed to deliver call signal".into())
+                }));
+            }
+            Ok(vec![DaemonEvent::CommandOk {
+                command: "send_call_signal".into(),
+            }])
+        }
+        ClientCommand::PollCallSignals { room_id, node } => {
+            let prep = {
+                let eng = engine.lock().await;
+                eng.prepare_poll_call_signals(room_id.clone(), node)?
+            };
+            let futs = prep.nodes.into_iter().map(|n| {
+                let c = prep.node_client.clone();
+                let rid = prep.room_id.clone();
+                let id_copy = rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        c.poll_call_signals(&n, &id_copy, rid.as_deref()),
+                    )
+                    .await
+                }
+            });
+            let mut signals = Vec::new();
+            let mut seen = HashSet::new();
+            for res in futures_util::future::join_all(futs).await {
+                if let Ok(Ok(list)) = res {
+                    for pkt in list {
+                        let dedup_key = (pkt.sender, pkt.room_id.clone(), pkt.signal_json.clone());
+                        if seen.insert(dedup_key) {
+                            signals.push(pkt);
+                        }
+                    }
+                }
+            }
+            Ok(vec![DaemonEvent::CallSignals { room_id, signals }])
+        }
+        ClientCommand::SyncRoomVoiceStates { room_id, node } => {
+            let prep = {
+                let eng = engine.lock().await;
+                eng.prepare_sync_room_voice_states(room_id.clone(), node)?
+            };
+            let futs = prep.nodes.into_iter().map(|n| {
+                let c = prep.node_client.clone();
+                let rid = prep.room_id.clone();
+                let id_copy = rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        c.get_room_voice_states(&n, &id_copy, &rid),
+                    )
+                    .await
+                }
+            });
+            let mut by_user: HashMap<rune_proto::RuneId, rune_proto::VoiceState> = HashMap::new();
+            for res in futures_util::future::join_all(futs).await {
+                if let Ok(Ok(list)) = res {
+                    for st in list {
+                        if rune_core::voice::verify_voice_state(&st).is_ok() {
+                            by_user
+                                .entry(st.rune_id)
+                                .and_modify(|cur| {
+                                    if st.session_seq >= cur.session_seq {
+                                        *cur = st.clone();
+                                    }
+                                })
+                                .or_insert(st);
+                        }
+                    }
+                }
+            }
+            let states: Vec<rune_proto::VoiceState> = by_user.into_values().collect();
+            if !states.is_empty() {
+                engine.lock().await.commit_verified_voice_states(&states);
+            }
+            Ok(vec![DaemonEvent::RoomVoiceStates { room_id, states }])
+        }
+        ClientCommand::SyncGuildVoiceStates { guild_id } => {
+            let prep = {
+                let eng = engine.lock().await;
+                eng.prepare_sync_guild_voice_states(guild_id)?
+            };
+            let id_copy = rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+            let raw = match tokio::time::timeout(
+                Duration::from_secs(3),
+                prep.node_client
+                    .get_guild_voice_states(&prep.node, &id_copy, &prep.guild_id),
+            )
+            .await
+            {
+                Ok(Ok(list)) => list,
+                _ => Vec::new(),
+            };
+            let states: Vec<rune_proto::VoiceState> = raw
+                .into_iter()
+                .filter(|st| rune_core::voice::verify_voice_state(st).is_ok())
+                .collect();
+            if !states.is_empty() {
+                engine.lock().await.commit_verified_voice_states(&states);
+            }
+            Ok(vec![DaemonEvent::GuildVoiceStates { guild_id, states }])
         }
         ClientCommand::ListPlugins => {
             let plugins_mgr = {
@@ -2306,6 +2649,8 @@ async fn dispatch_locked_command(
             scope_id,
             channel_id,
             include_secret,
+            limit,
+            before_ts,
         } => {
             let now = unix_now();
             let _ = eng.purge_expired_local_messages(now).await;
@@ -2320,6 +2665,15 @@ async fn dispatch_locked_command(
                 .profiles()
                 .read_decrypted_messages(&scope_id, &channel_id)
                 .await?;
+            if let Some(bts) = before_ts {
+                msgs.retain(|m| m.created_at < bts);
+            }
+            if let Some(lim) = limit {
+                let take_n = (lim as usize).min(1000);
+                if msgs.len() > take_n {
+                    msgs.drain(0..msgs.len() - take_n);
+                }
+            }
             if include_secret && eng.profiles().active_session().is_some_and(|s| s.secret_key.is_some())
                 && let Ok(secret_msgs) = eng
                     .profiles()

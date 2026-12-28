@@ -18,11 +18,16 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 
 const DOMAIN_NODE_AUTH: &[u8] = b"rune:v1:node-auth:";
+const DOMAIN_NODE_AUTH_V2: &[u8] = b"rune:v2:node-auth:";
 const HEADER_PUBKEY: &str = "x-rune-pubkey";
 const HEADER_TIMESTAMP: &str = "x-rune-timestamp";
 const HEADER_SIGNATURE: &str = "x-rune-signature";
+const HEADER_NONCE: &str = "x-rune-nonce";
+const HEADER_SIGNATURE_V2: &str = "x-rune-signature-v2";
 const HEADER_ACCESS_TICKET: &str = "x-rune-access-ticket";
+const HEADER_DEVICE_ID: &str = "x-rune-device-id";
 const MAX_DOWNLOAD_BLOB_BYTES: usize = 256 * 1024 * 1024; // 256 MiB OOM guard
+const MAX_BACKOFF_ENTRIES: usize = 512;
 
 /// Subset of `GET /v1/info` returned by a `rune-node`.
 #[derive(Clone, Debug, Deserialize)]
@@ -79,15 +84,19 @@ struct ClaimKeyPackageDto {
     raw_key_package: Vec<u8>,
 }
 
-const UNREACHABLE_NODE_BACKOFF: Duration = Duration::from_secs(2);
+#[derive(Clone, Copy, Debug)]
+struct NodeBackoffState {
+    failures: u32,
+    until: Instant,
+}
 
-/// Signed HTTP client for talking to any `rune-node` (`api_url`).
+/// Signed HTTP/2-capable client for talking to any `rune-node` (`api_url`).
 #[derive(Clone)]
 pub struct NodeHttpClient {
     http: Client,
-    /// Shared per-`base_url` circuit breaker so an offline/blackholed node (e.g. sleeping Tailnet VM)
-    /// does not stall background sync loops for seconds on every poll.
-    unreachable_until: Arc<StdMutex<HashMap<String, Instant>>>,
+    /// Shared per-`base_url` exponential circuit breaker (`2s -> 4s -> 8s -> 15s -> 30s`)
+    /// so an offline/blackholed node does not stall background sync loops.
+    unreachable_until: Arc<StdMutex<HashMap<String, NodeBackoffState>>>,
 }
 
 impl Default for NodeHttpClient {
@@ -99,8 +108,13 @@ impl Default for NodeHttpClient {
 impl NodeHttpClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .connect_timeout(Duration::from_millis(2000))
-            .timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_millis(2500))
+            .timeout(Duration::from_secs(8))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_while_idle(true)
             // Signed node API requests must NEVER silently follow HTTP redirects (prevents SSRF / credential forwarding).
             .redirect(redirect::Policy::none())
             .build()
@@ -111,17 +125,22 @@ impl NodeHttpClient {
         }
     }
 
+    pub fn reset_backoff_all(&self) {
+        if let Ok(mut map) = self.unreachable_until.lock() {
+            map.clear();
+        }
+    }
+
     fn check_backoff(&self, base: &str) -> Result<(), DaemonError> {
         let now = Instant::now();
-        if let Ok(mut map) = self.unreachable_until.lock()
-            && let Some(&until) = map.get(base)
+        // Keep failure count so the next immediate failure continues escalating; cleared on success.
+        if let Ok(map) = self.unreachable_until.lock()
+            && let Some(&st) = map.get(base)
+            && now < st.until
         {
-            if now < until {
-                return Err(DaemonError::Network(
-                    "node temporarily unreachable (cooldown)".into(),
-                ));
-            }
-            map.remove(base);
+            return Err(DaemonError::Network(
+                "node temporarily unreachable (cooldown)".into(),
+            ));
         }
         Ok(())
     }
@@ -136,7 +155,31 @@ impl NodeHttpClient {
         if (err.is_connect() || err.is_timeout())
             && let Ok(mut map) = self.unreachable_until.lock()
         {
-            map.insert(base.to_string(), Instant::now() + UNREACHABLE_NODE_BACKOFF);
+            if map.len() >= MAX_BACKOFF_ENTRIES && !map.contains_key(base) {
+                let now = Instant::now();
+                map.retain(|_, s| s.until > now);
+                if map.len() >= MAX_BACKOFF_ENTRIES
+                    && let Some(evict) = map.keys().next().cloned()
+                {
+                    map.remove(&evict);
+                }
+            }
+            let prev_failures = map.get(base).map(|s| s.failures).unwrap_or(0);
+            let failures = prev_failures.saturating_add(1);
+            let secs = match failures {
+                1 => 2,
+                2 => 4,
+                3 => 8,
+                4 => 15,
+                _ => 30,
+            };
+            map.insert(
+                base.to_string(),
+                NodeBackoffState {
+                    failures,
+                    until: Instant::now() + Duration::from_secs(secs),
+                },
+            );
         }
         DaemonError::Network(err.to_string())
     }
@@ -156,13 +199,25 @@ impl NodeHttpClient {
         body: &[u8],
         ticket: Option<&NodeAccessTicket>,
     ) -> Result<HeaderMap, DaemonError> {
+        Self::signed_headers_with_query(identity, method, path, path, body, ticket, true)
+    }
+
+    fn signed_headers_with_query(
+        identity: &IdentityKeyPair,
+        method: &str,
+        path_v1: &str,
+        path_and_query_v2: &str,
+        body: &[u8],
+        ticket: Option<&NodeAccessTicket>,
+        include_v2_nonce: bool,
+    ) -> Result<HeaderMap, DaemonError> {
         let ts = unix_now();
         let body_hash = Hash32::blake3(body);
-        let mut msg = Vec::with_capacity(DOMAIN_NODE_AUTH.len() + method.len() + path.len() + 44);
+        let mut msg = Vec::with_capacity(DOMAIN_NODE_AUTH.len() + method.len() + path_v1.len() + 44);
         msg.extend_from_slice(DOMAIN_NODE_AUTH);
         msg.extend_from_slice(method.as_bytes());
         msg.push(b'\n');
-        msg.extend_from_slice(path.as_bytes());
+        msg.extend_from_slice(path_v1.as_bytes());
         msg.push(b'\n');
         msg.extend_from_slice(&ts.to_le_bytes());
         msg.push(b'\n');
@@ -190,6 +245,37 @@ impl NodeHttpClient {
                 .parse()
                 .map_err(|_| DaemonError::InvalidState("header encode".into()))?,
         );
+        // Attach v2 query-bound anti-replay signature alongside v1 for zero-downtime rolling compatibility.
+        if include_v2_nonce {
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let mut msg_v2 = Vec::with_capacity(
+                DOMAIN_NODE_AUTH_V2.len() + method.len() + path_and_query_v2.len() + nonce.len() + 48,
+            );
+            msg_v2.extend_from_slice(DOMAIN_NODE_AUTH_V2);
+            msg_v2.extend_from_slice(method.as_bytes());
+            msg_v2.push(b'\n');
+            msg_v2.extend_from_slice(path_and_query_v2.as_bytes());
+            msg_v2.push(b'\n');
+            msg_v2.extend_from_slice(&ts.to_le_bytes());
+            msg_v2.push(b'\n');
+            msg_v2.extend_from_slice(nonce.as_bytes());
+            msg_v2.push(b'\n');
+            msg_v2.extend_from_slice(body_hash.as_bytes());
+            let sig_v2 = identity.sign(&msg_v2);
+            map.insert(
+                HEADER_NONCE,
+                nonce
+                    .parse()
+                    .map_err(|_| DaemonError::InvalidState("nonce header encode".into()))?,
+            );
+            map.insert(
+                HEADER_SIGNATURE_V2,
+                sig_v2
+                    .to_hex()
+                    .parse()
+                    .map_err(|_| DaemonError::InvalidState("v2 sig header encode".into()))?,
+            );
+        }
         if let Some(t) = ticket {
             let raw = postcard::to_allocvec(t)
                 .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
@@ -293,12 +379,29 @@ impl NodeHttpClient {
         recipient: &RuneId,
         announce_self: bool,
     ) -> Result<Vec<RemoteEphemeralRelayPacket>, DaemonError> {
+        self.poll_ephemeral_relay_with_device(node, identity, recipient, None, announce_self)
+            .await
+    }
+
+    pub async fn poll_ephemeral_relay_with_device(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        recipient: &RuneId,
+        device_id: Option<&str>,
+        announce_self: bool,
+    ) -> Result<Vec<RemoteEphemeralRelayPacket>, DaemonError> {
         let base = Self::base_url(node)?;
         self.check_backoff(&base)?;
         let path = format!("/v1/relay/{}/poll", recipient.to_hex());
         let mut headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
         if !announce_self {
             headers.insert("x-rune-presence", "invisible".parse().unwrap());
+        }
+        if let Some(did) = device_id
+            && let Ok(val) = did.parse()
+        {
+            headers.insert(HEADER_DEVICE_ID, val);
         }
         let resp = self
             .http
@@ -319,13 +422,27 @@ impl NodeHttpClient {
         peers: &[RuneId],
         announce_self: bool,
     ) -> Result<(HeaderMap, Vec<u8>), DaemonError> {
+        Self::prepare_presence_query_with_device(identity, None, peers, announce_self)
+    }
+
+    pub fn prepare_presence_query_with_device(
+        identity: &IdentityKeyPair,
+        device_id: Option<&str>,
+        peers: &[RuneId],
+        announce_self: bool,
+    ) -> Result<(HeaderMap, Vec<u8>), DaemonError> {
         let path = "/v1/presence/query";
         let body = serde_json::to_vec(&serde_json::json!({
             "rune_ids": peers,
             "announce_self": announce_self
         }))
         .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
-        let headers = Self::signed_headers(identity, "POST", path, &body, None)?;
+        let mut headers = Self::signed_headers(identity, "POST", path, &body, None)?;
+        if let Some(did) = device_id
+            && let Ok(val) = did.parse()
+        {
+            headers.insert(HEADER_DEVICE_ID, val);
+        }
         Ok((headers, body))
     }
 
@@ -370,8 +487,21 @@ impl NodeHttpClient {
         identity: &IdentityKeyPair,
         recipient: &RuneId,
     ) -> Result<(String, HeaderMap), DaemonError> {
+        Self::prepare_clear_presence_with_device(identity, recipient, None)
+    }
+
+    pub fn prepare_clear_presence_with_device(
+        identity: &IdentityKeyPair,
+        recipient: &RuneId,
+        device_id: Option<&str>,
+    ) -> Result<(String, HeaderMap), DaemonError> {
         let path = format!("/v1/relay/{}/presence", recipient.to_hex());
-        let headers = Self::signed_headers(identity, "DELETE", &path, &[], None)?;
+        let mut headers = Self::signed_headers(identity, "DELETE", &path, &[], None)?;
+        if let Some(did) = device_id
+            && let Ok(val) = did.parse()
+        {
+            headers.insert(HEADER_DEVICE_ID, val);
+        }
         Ok((path, headers))
     }
 
@@ -448,17 +578,26 @@ impl NodeHttpClient {
         ticket: Option<&NodeAccessTicket>,
     ) -> Result<Vec<GuildConfig>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/guilds/{}/config/history", guild_id.0.to_hex());
-        let mut req = self
-            .http
-            .get(format!("{base}{path}?after_version={after_version}"));
+        let path_and_query = format!("{path}?after_version={after_version}");
+        let mut req = self.http.get(format!("{base}{path_and_query}"));
         if let Some(id) = identity {
-            req = req.headers(Self::signed_headers(id, "GET", &path, &[], ticket)?);
+            req = req.headers(Self::signed_headers_with_query(
+                id,
+                "GET",
+                &path,
+                &path_and_query,
+                &[],
+                ticket,
+                true,
+            )?);
         }
         let resp = req
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await
@@ -473,6 +612,7 @@ impl NodeHttpClient {
         ticket: Option<&NodeAccessTicket>,
     ) -> Result<(), DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = "/v1/voice/state";
         let body = serde_json::to_vec(state)
             .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
@@ -484,7 +624,8 @@ impl NodeHttpClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let _ = Self::check_status(resp).await?;
         Ok(())
     }
@@ -498,11 +639,25 @@ impl NodeHttpClient {
         let base = Self::base_url(node)?;
         self.check_backoff(&base)?;
         let path = "/v1/voice/peers";
-        let headers = Self::signed_headers(identity, "GET", path, &[], None)?;
+        let mut url = reqwest::Url::parse(&format!("{base}{path}"))
+            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        url.query_pairs_mut().append_pair("room_id", room_id);
+        let path_and_query = match url.query() {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_string(),
+        };
+        let headers = Self::signed_headers_with_query(
+            identity,
+            "GET",
+            path,
+            &path_and_query,
+            &[],
+            None,
+            true,
+        )?;
         let resp = self
             .http
-            .get(format!("{base}{path}"))
-            .query(&[("room_id", room_id)])
+            .get(url)
             .headers(headers)
             .send()
             .await
@@ -547,6 +702,7 @@ impl NodeHttpClient {
         signal_json: &str,
     ) -> Result<(), DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = "/v1/voice/signal";
         let body = serde_json::to_vec(&serde_json::json!({
             "room_id": room_id,
@@ -562,7 +718,8 @@ impl NodeHttpClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let _ = Self::check_status(resp).await?;
         Ok(())
     }
@@ -576,12 +733,28 @@ impl NodeHttpClient {
         let base = Self::base_url(node)?;
         self.check_backoff(&base)?;
         let path = "/v1/voice/signal/poll";
-        let headers = Self::signed_headers(identity, "GET", path, &[], None)?;
-        let mut req = self.http.get(format!("{base}{path}")).headers(headers);
+        let mut url = reqwest::Url::parse(&format!("{base}{path}"))
+            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
         if let Some(rid) = room_id {
-            req = req.query(&[("room_id", rid)]);
+            url.query_pairs_mut().append_pair("room_id", rid);
         }
-        let resp = req
+        let path_and_query = match url.query() {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_string(),
+        };
+        let headers = Self::signed_headers_with_query(
+            identity,
+            "GET",
+            path,
+            &path_and_query,
+            &[],
+            None,
+            true,
+        )?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(headers)
             .send()
             .await
             .map_err(|e| self.note_transport_err(&base, &e))?;
@@ -599,6 +772,7 @@ impl NodeHttpClient {
         envelope: &Envelope,
     ) -> Result<Envelope, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = format!("/v1/guilds/{}/envelopes", envelope.guild_id.0.to_hex());
         let body = serde_json::to_vec(envelope)
             .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
@@ -610,7 +784,8 @@ impl NodeHttpClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await
@@ -628,10 +803,19 @@ impl NodeHttpClient {
         let base = Self::base_url(node)?;
         self.check_backoff(&base)?;
         let path = format!("/v1/guilds/{}/envelopes", guild_id.0.to_hex());
-        let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        let path_and_query = format!("{path}?after_seq={after_seq}&limit={limit}");
+        let headers = Self::signed_headers_with_query(
+            identity,
+            "GET",
+            &path,
+            &path_and_query,
+            &[],
+            None,
+            true,
+        )?;
         let resp = self
             .http
-            .get(format!("{base}{path}?after_seq={after_seq}&limit={limit}"))
+            .get(format!("{base}{path_and_query}"))
             .headers(headers)
             .send()
             .await
@@ -783,7 +967,15 @@ impl NodeHttpClient {
             guild_id.0.to_hex(),
             blob_id.0.to_hex()
         );
-        let headers = Self::signed_headers(identity, "PUT", &path, &ciphertext, ticket)?;
+        let headers = Self::signed_headers_with_query(
+            identity,
+            "PUT",
+            &path,
+            &path,
+            &ciphertext,
+            ticket,
+            false,
+        )?;
         let resp = self
             .http
             .put(format!("{base}{path}"))
@@ -885,10 +1077,19 @@ impl NodeHttpClient {
         let base = Self::base_url(node)?;
         self.check_backoff(&base)?;
         let path = format!("/v1/mailboxes/{}", recipient.to_hex());
-        let headers = Self::signed_headers(identity, "GET", &path, &[], None)?;
+        let path_and_query = format!("{path}?after_seq={after_seq}&limit={limit}");
+        let headers = Self::signed_headers_with_query(
+            identity,
+            "GET",
+            &path,
+            &path_and_query,
+            &[],
+            None,
+            true,
+        )?;
         let resp = self
             .http
-            .get(format!("{base}{path}?after_seq={after_seq}&limit={limit}"))
+            .get(format!("{base}{path_and_query}"))
             .headers(headers)
             .send()
             .await
@@ -1094,24 +1295,41 @@ impl NodeHttpClient {
         ticket: Option<&NodeAccessTicket>,
     ) -> Result<Vec<ExploreGuildEntry>, DaemonError> {
         let base = Self::base_url(node)?;
+        self.check_backoff(&base)?;
         let path = "/v1/explore";
-        let mut req = self
-            .http
-            .get(format!("{base}{path}"))
-            .query(&[("limit", limit.to_string())]);
-        if let Some(q) = query {
-            req = req.query(&[("q", q)]);
+        let mut url = reqwest::Url::parse(&format!("{base}{path}"))
+            .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("limit", &limit.to_string());
+            if let Some(q) = query {
+                qp.append_pair("q", q);
+            }
+            if let Some(t) = tag {
+                qp.append_pair("tag", t);
+            }
         }
-        if let Some(t) = tag {
-            req = req.query(&[("tag", t)]);
-        }
+        let path_and_query = match url.query() {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_string(),
+        };
+        let mut req = self.http.get(url);
         if let Some(id) = identity {
-            req = req.headers(Self::signed_headers(id, "GET", path, &[], ticket)?);
+            req = req.headers(Self::signed_headers_with_query(
+                id,
+                "GET",
+                path,
+                &path_and_query,
+                &[],
+                ticket,
+                true,
+            )?);
         }
         let resp = req
             .send()
             .await
-            .map_err(|e| DaemonError::Network(e.to_string()))?;
+            .map_err(|e| self.note_transport_err(&base, &e))?;
+        self.note_reachable(&base);
         let resp = Self::check_status(resp).await?;
         resp.json()
             .await

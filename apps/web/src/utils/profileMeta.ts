@@ -65,7 +65,7 @@ export function decodeGuildMeta(raw: string | null | undefined): GuildExtendedMe
         fc?: unknown[];
       };
       const avatarUrl =
-        typeof parsed.av === 'string' && parsed.av.startsWith('data:image/')
+        typeof parsed.av === 'string' && isSafeRasterAvatarDataUrl(parsed.av)
           ? parsed.av
           : undefined;
       const memberStatuses: Record<string, string> = {};
@@ -98,7 +98,7 @@ export function encodeGuildMeta(meta: GuildExtendedMeta): string {
     .split(AVATAR_SENTINEL)[0]
     .trimEnd();
   const payload: Record<string, unknown> = {};
-  if (meta.avatarUrl && meta.avatarUrl.startsWith('data:image/')) {
+  if (meta.avatarUrl && isSafeRasterAvatarDataUrl(meta.avatarUrl)) {
     payload.av = meta.avatarUrl;
   }
   const cleanedStatuses: Record<string, string> = {};
@@ -241,6 +241,11 @@ export function parseEncryptedClientPrefs(
   }
 }
 
+export function isSafeRasterAvatarDataUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return /^data:image\/(?:png|jpe?g|webp|gif|avif|bmp);base64,[A-Za-z0-9+/=]+$/i.test(raw.trim());
+}
+
 export function decodeBioWithAvatar(raw: string | null | undefined): {
   text: string;
   avatarUrl?: string;
@@ -258,7 +263,7 @@ export function decodeBioWithAvatar(raw: string | null | undefined): {
   if (idx < 0) return { text: cleaned, privacyModesEnabled };
   const text = cleaned.slice(0, idx).trimEnd();
   const payload = cleaned.slice(idx + AVATAR_SENTINEL.length).trim();
-  const avatarUrl = payload.startsWith('data:image/') ? payload : undefined;
+  const avatarUrl = isSafeRasterAvatarDataUrl(payload) ? payload : undefined;
   return { text, avatarUrl, privacyModesEnabled };
 }
 
@@ -275,7 +280,7 @@ export function encodeBioWithAvatar(
     .split(AVATAR_SENTINEL)[0]
     .trimEnd();
   const base = privacyModesEnabled ? `${cleanText}${PRIVACY_MODE_ON_TAG}` : cleanText;
-  if (!avatarUrl || !avatarUrl.startsWith('data:image/')) {
+  if (!avatarUrl || !isSafeRasterAvatarDataUrl(avatarUrl)) {
     return base;
   }
   return `${base}${AVATAR_SENTINEL}${avatarUrl}`;

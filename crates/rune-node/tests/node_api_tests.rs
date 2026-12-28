@@ -1038,3 +1038,217 @@ async fn node_hybrid_self_update_via_peer_mirror_snapshot_and_atomic_swap() {
 
     peer_handle.abort();
 }
+
+#[tokio::test]
+async fn audit_security_v2_anti_replay_vault_conflict_and_private_voice_authz() {
+    use rune_node::{
+        api::{HEADER_NONCE, HEADER_SIGNATURE_V2},
+        service::canonical_auth_v2_bytes,
+    };
+
+    let (owner_seed, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let owner_id = owner_seed.derive_identity_keypair().unwrap();
+    let (stranger_seed, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let stranger_id = stranger_seed.derive_identity_keypair().unwrap();
+
+    // 1. Private node: unticketed stranger MUST be rejected on voice room & call signal endpoints!
+    let priv_tmp = TempDir::new().unwrap();
+    let priv_cfg =
+        NodeConfig::private_preset(priv_tmp.path().to_path_buf(), Some(owner_id.rune_id()));
+    let (priv_addr, priv_kp, priv_handle) = spawn_test_node(priv_cfg).await;
+    let priv_base = format!("http://{priv_addr}");
+    let http = Client::new();
+
+    let voice_path = "/v1/voice/peers";
+    let res_voice = http
+        .get(format!("{priv_base}{voice_path}?room_id=dm-test-room"))
+        .headers(signed_headers(&stranger_id, "GET", voice_path, &[], None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res_voice.status(),
+        StatusCode::FORBIDDEN,
+        "stranger without ticket must not read private node voice room"
+    );
+
+    let sig_body = serde_json::to_vec(&serde_json::json!({
+        "room_id": "dm-test-room",
+        "target": owner_id.rune_id(),
+        "signal_json": "{\"type\":\"offer\"}",
+    }))
+    .unwrap();
+    let res_sig = http
+        .post(format!("{priv_base}/v1/voice/signal"))
+        .headers(signed_headers(
+            &stranger_id,
+            "POST",
+            "/v1/voice/signal",
+            &sig_body,
+            None,
+        ))
+        .body(sig_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res_sig.status(),
+        StatusCode::FORBIDDEN,
+        "stranger without ticket must not push call signals to private node"
+    );
+
+    // 2. V2 query-bound auth + anti-replay nonce check (same nonce rejected on replay, tampered query rejected!)
+    let ts = now_secs();
+    let nonce = "test-nonce-0123456789abcdef";
+    let path_and_query = "/v1/voice/peers?room_id=dm-room-alpha";
+    let v1_msg = canonical_auth_bytes("GET", "/v1/voice/peers", ts, &[]);
+    let v2_msg = canonical_auth_v2_bytes("GET", path_and_query, ts, nonce, &[]);
+    let mut v2_headers = reqwest::header::HeaderMap::new();
+    v2_headers.insert(HEADER_PUBKEY, owner_id.public_key().to_hex().parse().unwrap());
+    v2_headers.insert(HEADER_TIMESTAMP, ts.to_string().parse().unwrap());
+    v2_headers.insert(
+        HEADER_SIGNATURE,
+        owner_id.sign(&v1_msg).to_hex().parse().unwrap(),
+    );
+    v2_headers.insert(HEADER_NONCE, nonce.parse().unwrap());
+    v2_headers.insert(
+        HEADER_SIGNATURE_V2,
+        owner_id.sign(&v2_msg).to_hex().parse().unwrap(),
+    );
+
+    // Tampered query string with v2 signature signed for another query MUST fail!
+    let tampered_res = http
+        .get(format!("{priv_base}/v1/voice/peers?room_id=dm-room-tampered"))
+        .headers(v2_headers.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tampered_res.status(), StatusCode::UNAUTHORIZED);
+
+    // Exact query succeeds the first time...
+    let ok_res = http
+        .get(format!("{priv_base}{path_and_query}"))
+        .headers(v2_headers.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+
+    // ...and exact same nonce replayed a second time MUST be rejected!
+    let replay_res = http
+        .get(format!("{priv_base}{path_and_query}"))
+        .headers(v2_headers)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_res.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Vault same-version conflict check: idempotent retry -> 204, divergent same-version payload -> 409!
+    let vault_key = owner_seed.derive_vault_key().unwrap();
+    let mut g1 = SocialGraph::new("Owner", now_secs());
+    g1.version = 1;
+    let blob1 = encrypt_vault_blob(&owner_id, &vault_key, &g1).unwrap();
+
+    let put1 = http
+        .put(format!("{priv_base}/v1/vaults"))
+        .json(&blob1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put1.status(), StatusCode::NO_CONTENT);
+
+    // Idempotent exact retry at version 1 -> 204
+    let put1_retry = http
+        .put(format!("{priv_base}/v1/vaults"))
+        .json(&blob1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put1_retry.status(), StatusCode::NO_CONTENT);
+
+    // Divergent payload still claiming version 1 -> 409 Conflict!
+    let mut g1_div = SocialGraph::new("Owner-Diverged", now_secs());
+    g1_div.version = 1;
+    g1_div.known_nodes.push(NodeEndpoint {
+        node_id: priv_kp.node_id(),
+        relay_url: None,
+        api_url: Some("https://divergent.example".into()),
+        direct_addrs: vec![],
+    });
+    let blob1_div = encrypt_vault_blob(&owner_id, &vault_key, &g1_div).unwrap();
+    let put_conflict = http
+        .put(format!("{priv_base}/v1/vaults"))
+        .json(&blob1_div)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_conflict.status(), StatusCode::CONFLICT);
+
+    // 4. Call signaling queue must preserve SDP `offer` under heavy ICE candidate bursts (>130 ICE packets)!
+    let offer_body = serde_json::to_vec(&serde_json::json!({
+        "room_id": "voice:dm:burst-test",
+        "target": owner_id.rune_id(),
+        "signal_json": "{\"kind\":\"offer\",\"sdp\":{\"type\":\"offer\",\"sdp\":\"v=0\"}}",
+    }))
+    .unwrap();
+    let offer_res = http
+        .post(format!("{priv_base}/v1/voice/signal"))
+        .headers(signed_headers(
+            &owner_id,
+            "POST",
+            "/v1/voice/signal",
+            &offer_body,
+            None,
+        ))
+        .body(offer_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offer_res.status(), StatusCode::NO_CONTENT);
+
+    for i in 0..140 {
+        let ice_body = serde_json::to_vec(&serde_json::json!({
+            "room_id": "voice:dm:burst-test",
+            "target": owner_id.rune_id(),
+            "signal_json": format!("{{\"kind\":\"ice\",\"candidate\":{{\"candidate\":\"cand-{i}\"}}}}"),
+        }))
+        .unwrap();
+        let ice_res = http
+            .post(format!("{priv_base}/v1/voice/signal"))
+            .headers(signed_headers(
+                &owner_id,
+                "POST",
+                "/v1/voice/signal",
+                &ice_body,
+                None,
+            ))
+            .body(ice_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ice_res.status(), StatusCode::NO_CONTENT);
+    }
+
+    let poll_res = http
+        .get(format!("{priv_base}/v1/voice/signal/poll?room_id=voice:dm:burst-test"))
+        .headers(signed_headers(
+            &owner_id,
+            "GET",
+            "/v1/voice/signal/poll",
+            &[],
+            None,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll_res.status(), StatusCode::OK);
+    let polled: Vec<serde_json::Value> = poll_res.json().await.unwrap();
+    assert!(
+        polled.iter().any(|p| p["signal_json"]
+            .as_str()
+            .is_some_and(|s| s.contains("\"kind\":\"offer\""))),
+        "SDP offer must NEVER be evicted by an ICE candidate burst"
+    );
+
+    priv_handle.abort();
+}

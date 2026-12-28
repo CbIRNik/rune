@@ -6,6 +6,7 @@ pub mod engine;
 pub mod error;
 pub mod ipc;
 pub mod node_client;
+pub mod node_ws;
 pub mod p2p;
 pub mod plugins;
 pub mod profile;

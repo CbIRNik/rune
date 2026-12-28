@@ -104,6 +104,8 @@ impl DaemonStorage {
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .pragma("secure_delete", "ON")
+            .pragma("cache_size", "-16000")
+            .pragma("temp_store", "MEMORY")
             .busy_timeout(Duration::from_secs(5));
 
         let pool = SqlitePoolOptions::new()
@@ -351,6 +353,10 @@ impl DaemonStorage {
                 ciphertext  BLOB NOT NULL,
                 updated_at  INTEGER NOT NULL
             );
+            "#,
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_cached_envelopes_msg_id
+                ON cached_envelopes (profile_id, guild_id, msg_id);
             "#,
             r#"
             CREATE TABLE IF NOT EXISTS profile_update_settings (
@@ -799,7 +805,8 @@ impl DaemonStorage {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Marks a local message deleted and physically wipes its ciphertext (`secure_delete = ON`).
+    /// Marks a local message deleted and physically wipes its ciphertext (`secure_delete = ON`)
+    /// across BOTH `messages` and `secret_messages`.
     pub async fn mark_message_deleted(
         &self,
         profile_id: Uuid,
@@ -820,7 +827,20 @@ impl DaemonStorage {
         .bind(msg_id.0.as_bytes().as_slice())
         .execute(&self.pool)
         .await?;
-        Ok(res.rows_affected() > 0)
+        let res_sec = sqlx::query(
+            r#"
+            UPDATE secret_messages
+            SET ciphertext = X'', is_deleted = 1
+            WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3 AND msg_id = ?4
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(scope_id)
+        .bind(channel_id.0.as_bytes().as_slice())
+        .bind(msg_id.0.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0 || res_sec.rows_affected() > 0)
     }
 
     pub async fn list_messages(
@@ -829,21 +849,98 @@ impl DaemonStorage {
         scope_id: &str,
         channel_id: &ChannelId,
     ) -> Result<Vec<StoredEncryptedMessage>, DaemonError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT msg_id, scope_id, channel_id, privacy_level, sender_pubkey,
-                   nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
-            FROM messages
-            WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
-            ORDER BY created_at ASC
-            "#,
-        )
-        .bind(profile_id.as_bytes().as_slice())
-        .bind(scope_id)
-        .bind(channel_id.0.as_bytes().as_slice())
-        .fetch_all(&self.pool)
-        .await?;
+        self.list_messages_page(profile_id, scope_id, channel_id, None, None)
+            .await
+    }
 
+    /// Paginated fetch of encrypted messages (returns rows in ascending `created_at` order).
+    /// When `limit` is provided, fetches the latest `limit` messages (optionally strictly before `before_ts`).
+    pub async fn list_messages_page(
+        &self,
+        profile_id: Uuid,
+        scope_id: &str,
+        channel_id: &ChannelId,
+        limit: Option<u32>,
+        before_ts: Option<i64>,
+    ) -> Result<Vec<StoredEncryptedMessage>, DaemonError> {
+        let mut rows = match (limit, before_ts) {
+            (Some(lim), Some(bts)) => {
+                sqlx::query(
+                    r#"
+                    SELECT msg_id, scope_id, channel_id, privacy_level, sender_pubkey,
+                           nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+                    FROM messages
+                    WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
+                      AND is_deleted = 0 AND created_at < ?4
+                    ORDER BY created_at DESC
+                    LIMIT ?5
+                    "#,
+                )
+                .bind(profile_id.as_bytes().as_slice())
+                .bind(scope_id)
+                .bind(channel_id.0.as_bytes().as_slice())
+                .bind(bts)
+                .bind(i64::from(lim.min(1000)))
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (Some(lim), None) => {
+                sqlx::query(
+                    r#"
+                    SELECT msg_id, scope_id, channel_id, privacy_level, sender_pubkey,
+                           nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+                    FROM messages
+                    WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
+                      AND is_deleted = 0
+                    ORDER BY created_at DESC
+                    LIMIT ?4
+                    "#,
+                )
+                .bind(profile_id.as_bytes().as_slice())
+                .bind(scope_id)
+                .bind(channel_id.0.as_bytes().as_slice())
+                .bind(i64::from(lim.min(1000)))
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, Some(bts)) => {
+                sqlx::query(
+                    r#"
+                    SELECT msg_id, scope_id, channel_id, privacy_level, sender_pubkey,
+                           nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+                    FROM messages
+                    WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
+                      AND created_at < ?4
+                    ORDER BY created_at ASC
+                    "#,
+                )
+                .bind(profile_id.as_bytes().as_slice())
+                .bind(scope_id)
+                .bind(channel_id.0.as_bytes().as_slice())
+                .bind(bts)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, None) => {
+                sqlx::query(
+                    r#"
+                    SELECT msg_id, scope_id, channel_id, privacy_level, sender_pubkey,
+                           nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+                    FROM messages
+                    WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
+                    ORDER BY created_at ASC
+                    "#,
+                )
+                .bind(profile_id.as_bytes().as_slice())
+                .bind(scope_id)
+                .bind(channel_id.0.as_bytes().as_slice())
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        if limit.is_some() {
+            rows.reverse();
+        }
         rows.into_iter().map(row_to_message).collect()
     }
 

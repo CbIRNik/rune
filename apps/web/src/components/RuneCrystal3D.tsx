@@ -1178,9 +1178,38 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       canvas.addEventListener('wheel', onWheel, { passive: false });
     }
 
+    let rafActive = false;
+    const scheduleNextFrame = () => {
+      if (disposed || rafActive || document.hidden || !isVisible) return;
+      rafActive = true;
+      rafId = window.requestAnimationFrame(frame);
+    };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && isVisible) {
+        lastMs = 0;
+        scheduleNextFrame();
+      }
+    };
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      isVisible = false;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+        rafActive = false;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    canvas.addEventListener('webglcontextlost', onContextLost);
+
     const io = new IntersectionObserver(
       (entries) => {
         isVisible = entries[0]?.isIntersecting ?? true;
+        if (isVisible && !document.hidden) {
+          lastMs = 0;
+          scheduleNextFrame();
+        }
       },
       { threshold: 0.02 },
     );
@@ -1243,12 +1272,14 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     };
 
     const frame = (ms: number) => {
+      rafActive = false;
       if (disposed) return;
-      rafId = window.requestAnimationFrame(frame);
+      // Pause rAF completely when offscreen or hidden — ZERO 60-120 Hz CPU/GPU wakeups!
       if (document.hidden || !isVisible || !innerFbo || !sceneFbo || !bloomA || !bloomB) {
-        lastMs = ms;
+        lastMs = 0;
         return;
       }
+      scheduleNextFrame();
 
       const t = ms * 0.001;
       const dt = lastMs ? Math.min((ms - lastMs) * 0.001, 0.05) : 1 / 60;
@@ -1471,11 +1502,13 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
 
-    rafId = window.requestAnimationFrame(frame);
+    scheduleNextFrame();
 
     return () => {
       disposed = true;
-      window.cancelAnimationFrame(rafId);
+      if (rafId) window.cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      canvas.removeEventListener('webglcontextlost', onContextLost);
       roBounds.disconnect();
       io.disconnect();
       if (interactive) {

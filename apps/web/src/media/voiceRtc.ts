@@ -147,15 +147,16 @@ interface RemoteTrackMeta {
 }
 
 type SignalEnvelope =
-  | { kind: 'offer'; sdp: RTCSessionDescriptionInit; seq?: number }
-  | { kind: 'answer'; sdp: RTCSessionDescriptionInit; seq?: number }
-  | { kind: 'ice'; candidate: RTCIceCandidateInit }
-  | { kind: 'request_offer'; iceRestart?: boolean }
-  | { kind: 'stream_announce'; active: boolean; seq?: number }
-  | { kind: 'stream_watch'; watching: boolean; seq?: number }
+  | { kind: 'offer'; sdp: RTCSessionDescriptionInit; seq?: number; epoch?: number }
+  | { kind: 'answer'; sdp: RTCSessionDescriptionInit; seq?: number; epoch?: number }
+  | { kind: 'ice'; candidate: RTCIceCandidateInit; epoch?: number }
+  | { kind: 'request_offer'; iceRestart?: boolean; epoch?: number }
+  | { kind: 'stream_announce'; active: boolean; seq?: number; epoch?: number }
+  | { kind: 'stream_watch'; watching: boolean; seq?: number; epoch?: number }
   | {
       kind: 'track_meta';
       seq?: number;
+      epoch?: number;
       micMid?: string | null;
       micTrackId?: string | null;
       cameraMid?: string | null;
@@ -173,10 +174,10 @@ type SignalEnvelope =
       hasScreenAudio?: boolean;
       hasMusicAudio?: boolean;
     }
-  | { kind: 'music_state'; state: MusicRoomState | null; seq?: number }
-  | { kind: 'music_vol'; volume: number; seq?: number }
-  | { kind: 'music_cmd'; cmd: MusicControlCommand; seq?: number }
-  | { kind: 'music_listen'; listening: boolean; seq?: number }
+  | { kind: 'music_state'; state: MusicRoomState | null; seq?: number; epoch?: number }
+  | { kind: 'music_vol'; volume: number; seq?: number; epoch?: number }
+  | { kind: 'music_cmd'; cmd: MusicControlCommand; seq?: number; epoch?: number }
+  | { kind: 'music_listen'; listening: boolean; seq?: number; epoch?: number }
   | {
       kind: 'call_invite';
       callId?: string;
@@ -205,6 +206,7 @@ interface PeerSlot {
   pc: RTCPeerConnection;
   /** Direct P2P DTLS/SCTP control channel (`< 30 ms` music/volume/stream sync without node polling!). */
   ctrlChannel: RTCDataChannel | null;
+  remoteEpoch: number;
   lastMusicVolSeq: number;
   makingOffer: boolean;
   ignoreOffer: boolean;
@@ -219,6 +221,7 @@ interface PeerSlot {
   departTimer: number | null;
   signalQueue: Promise<void>;
   pendingIceCandidates: RTCIceCandidateInit[];
+  micTransceiver: RTCRtpTransceiver | null;
   micSender: RTCRtpSender | null;
   cameraSender: RTCRtpSender | null;
   screenSenders: RTCRtpSender[];
@@ -228,6 +231,7 @@ interface PeerSlot {
   musicSender: RTCRtpSender | null;
   musicSenderNegotiatedWithTrack: boolean;
   lastMusicListenSeq: number;
+  musicUnmuteBoundTrackId: string | null;
   watchingMyScreen: boolean;
   listeningMyMusic: boolean;
   remoteScreenAnnounced: boolean;
@@ -391,7 +395,9 @@ export class VoiceRtcManager {
   private musicMuted = false;
   private audioCtx: AudioContext | null = null;
   private localAnalyser: AnalyserNode | null = null;
+  private localAnalyserSource: MediaStreamAudioSourceNode | null = null;
   private localSpeaking = false;
+  private readonly sessionEpoch = Math.floor(Math.random() * 1_000_000_000) + 1;
   private muted = false;
   private deafened = false;
   private mediaSettings: MediaDeviceSettings = { ...DEFAULT_MEDIA_DEVICE_SETTINGS };
@@ -404,6 +410,15 @@ export class VoiceRtcManager {
   private speakingTimer: number | null = null;
   private seenSignals = new Set<string>();
   private signalSeq = 0;
+  private joinEpoch = 0;
+  /** Short-lived buffer for early WebRTC offer/ICE packets arriving right before `joinRoom()` finishes. */
+  private pendingEarlySignals = new Map<
+    string,
+    Array<{
+      packet: { sender: string; room_id: string; signal_json: string; created_at: number };
+      receivedAt: number;
+    }>
+  >();
 
   private sendSignalFn: (roomId: string, targetPeerId: string, signalJson: string) => void;
   private onUpdateFn: (snapshot: VoiceRtcSnapshot) => void;
@@ -473,8 +488,14 @@ export class VoiceRtcManager {
   }
 
   private buildRtcConfig(): RTCConfiguration {
-    const iceServers: RTCIceServer[] = [...DEFAULT_STUN_SERVERS];
     const turnUrl = this.mediaSettings.turnServerUrl?.trim();
+    const forceRelay = Boolean(this.mediaSettings.forceTurnRelay);
+    const iceServers: RTCIceServer[] = [];
+    // When IP-protection (`forceTurnRelay`) is active, NEVER query third-party public STUN servers
+    // and NEVER silently fail open to `iceTransportPolicy: 'all'` when TURN is unconfigured!
+    if (!forceRelay) {
+      iceServers.push(...DEFAULT_STUN_SERVERS);
+    }
     if (turnUrl) {
       iceServers.push({
         urls: turnUrl,
@@ -485,12 +506,14 @@ export class VoiceRtcManager {
           ? { credential: this.mediaSettings.turnCredential.trim() }
           : {}),
       });
+    } else if (forceRelay) {
+      this.micError =
+        'Защита IP активна: укажите TURN-сервер в настройках медиа (прямое P2P заблокировано)';
     }
-    const forceRelay = Boolean(turnUrl && this.mediaSettings.forceTurnRelay);
     return {
       iceServers: forceRelay ? iceServers.filter((s) => String(s.urls).startsWith('turn')) : iceServers,
       iceTransportPolicy: forceRelay ? 'relay' : 'all',
-      iceCandidatePoolSize: 4,
+      iceCandidatePoolSize: forceRelay && !turnUrl ? 0 : 4,
     };
   }
 
@@ -572,8 +595,8 @@ export class VoiceRtcManager {
     if (this.roomId && this.roomId !== roomId) {
       this.leaveRoom();
     }
+    const myJoinEpoch = ++this.joinEpoch;
     this.selfId = selfId;
-    this.roomId = roomId;
     this.muted = opts.muted;
     this.deafened = opts.deafened;
     this.screenStream = opts.screenStream ?? null;
@@ -586,9 +609,27 @@ export class VoiceRtcManager {
       void ctx.resume().catch(() => {});
     }
 
+    // Acquire microphone BEFORE exposing `this.roomId` so early offers never race into
+    // mic-less `recvonly` transceivers while the OS mic prompt/device open is in flight!
     const micRes = await this.acquireMicrophone();
+    if (this.joinEpoch !== myJoinEpoch) {
+      return micRes;
+    }
+    this.roomId = roomId;
     this.startSpeakingDetector();
     this.emitSnapshot();
+
+    // Replay any early offer/ICE/track_meta signals that arrived while we were accepting/acquiring mic!
+    const early = this.pendingEarlySignals.get(roomId);
+    if (early && early.length > 0) {
+      this.pendingEarlySignals.delete(roomId);
+      const now = Date.now();
+      for (const entry of early) {
+        if (now - entry.receivedAt <= 15_000) {
+          void this.handleSignalPacket(entry.packet);
+        }
+      }
+    }
     return micRes;
   }
 
@@ -601,9 +642,24 @@ export class VoiceRtcManager {
           if (slot.micSender) {
             void slot.micSender.replaceTrack(micTrack).catch(() => {});
           } else {
+            // Upgrade the existing m-line 0 recvonly transceiver instead of calling pc.addTrack(),
+            // which would append a duplicate audio m-line and break adoptRemoteMusicTransceiver().
+            const existingTr =
+              slot.micTransceiver ??
+              slot.pc
+                .getTransceivers()
+                .find((tr) => tr !== slot.musicTransceiver && tr.receiver.track?.kind === 'audio') ??
+              null;
             try {
               slot.suppressNegotiationNeeded = true;
-              slot.micSender = slot.pc.addTrack(micTrack, this.micStream);
+              if (existingTr) {
+                existingTr.direction = 'sendrecv';
+                await existingTr.sender.replaceTrack(micTrack);
+                slot.micTransceiver = existingTr;
+                slot.micSender = existingTr.sender;
+              } else {
+                slot.micSender = slot.pc.addTrack(micTrack, this.micStream);
+              }
               slot.suppressNegotiationNeeded = false;
               this.requestNegotiation(slot);
             } catch {
@@ -753,7 +809,9 @@ export class VoiceRtcManager {
   }
 
   public leaveRoom(): void {
+    this.joinEpoch += 1;
     this.roomId = null;
+    this.pendingEarlySignals.clear();
     if (this.speakingTimer !== null) {
       window.clearInterval(this.speakingTimer);
       this.speakingTimer = null;
@@ -1070,6 +1128,16 @@ export class VoiceRtcManager {
     }
   }
 
+  /** Keeps cached local music playback position current so late-joining listeners receive accurate progress. */
+  public updateLocalMusicPosition(positionMs: number, updatedAtMs: number): void {
+    if (!this.localMusicState) return;
+    this.localMusicState = {
+      ...this.localMusicState,
+      positionMs,
+      updatedAtMs,
+    };
+  }
+
   /** Synchronizes the mesh peer list with the live room roster from `rune-node` (with 6s grace window). */
   public syncPeers(remotePeerIds: string[]): void {
     if (!this.roomId) return;
@@ -1082,6 +1150,10 @@ export class VoiceRtcManager {
           slot.departTimer = window.setTimeout(() => {
             slot.departTimer = null;
             if (this.peers.get(peerId) === slot) {
+              if (this.listenedMusicHostId === peerId) {
+                this.listenedMusicHostId = null;
+              }
+              this.onMusicStateFn?.(peerId, null);
               this.disposeSlot(slot);
               this.peers.delete(peerId);
               this.watchedRemoteStreams.delete(peerId);
@@ -1226,27 +1298,6 @@ export class VoiceRtcManager {
       return Promise.resolve();
     }
 
-    const dedupKey = `${packet.sender}|${packet.room_id}|${packet.signal_json}`;
-    if (
-      parsed.kind !== 'call_invite' &&
-      parsed.kind !== 'call_accept' &&
-      parsed.kind !== 'call_decline' &&
-      parsed.kind !== 'call_cancel' &&
-      parsed.kind !== 'call_leave' &&
-      parsed.kind !== 'call_end' &&
-      parsed.kind !== 'stream_watch' &&
-      parsed.kind !== 'stream_announce' &&
-      parsed.kind !== 'track_meta' &&
-      parsed.kind !== 'music_state' &&
-      parsed.kind !== 'music_vol' &&
-      parsed.kind !== 'music_cmd' &&
-      parsed.kind !== 'music_listen' &&
-      parsed.kind !== 'request_offer' &&
-      !this.rememberSignalKey(dedupKey)
-    ) {
-      return Promise.resolve();
-    }
-
     if (parsed.kind === 'call_invite') {
       this.onInviteFn({
         callId: parsed.callId,
@@ -1295,6 +1346,7 @@ export class VoiceRtcManager {
     }
 
     if (parsed.kind === 'call_leave' || parsed.kind === 'call_end') {
+      this.pendingEarlySignals.delete(packet.room_id);
       const existing = this.peers.get(packet.sender);
       if (existing && (!this.roomId || packet.room_id === this.roomId)) {
         this.disposeSlot(existing);
@@ -1315,7 +1367,41 @@ export class VoiceRtcManager {
       return Promise.resolve();
     }
 
-    if (!this.roomId || packet.room_id !== this.roomId) return Promise.resolve();
+    if (!this.roomId) {
+      // Buffer early room signals (offer/ICE/track_meta) arriving while `call_accept` or
+      // `getUserMedia` is still resolving so zero SDP offers or ICE candidates are lost!
+      const now = Date.now();
+      const list = (this.pendingEarlySignals.get(packet.room_id) ?? []).filter(
+        (e) => now - e.receivedAt <= 15_000,
+      );
+      if (list.length >= 64) list.shift();
+      list.push({ packet, receivedAt: now });
+      this.pendingEarlySignals.set(packet.room_id, list);
+      if (this.pendingEarlySignals.size > 8) {
+        const oldestKey = this.pendingEarlySignals.keys().next().value;
+        if (oldestKey && oldestKey !== packet.room_id) {
+          this.pendingEarlySignals.delete(oldestKey);
+        }
+      }
+      return Promise.resolve();
+    }
+    if (packet.room_id !== this.roomId) return Promise.resolve();
+
+    const dedupKey = `${packet.sender}|${packet.room_id}|${packet.signal_json}`;
+    if (
+      parsed.kind !== 'stream_watch' &&
+      parsed.kind !== 'stream_announce' &&
+      parsed.kind !== 'track_meta' &&
+      parsed.kind !== 'music_state' &&
+      parsed.kind !== 'music_vol' &&
+      parsed.kind !== 'music_cmd' &&
+      parsed.kind !== 'music_listen' &&
+      parsed.kind !== 'request_offer' &&
+      !this.rememberSignalKey(dedupKey)
+    ) {
+      return Promise.resolve();
+    }
+
     const slot = this.ensurePeerSlot(packet.sender);
     if (slot.departTimer !== null) {
       window.clearTimeout(slot.departTimer);
@@ -1334,6 +1420,18 @@ export class VoiceRtcManager {
   private async processPeerSignal(slot: PeerSlot, parsed: SignalEnvelope): Promise<void> {
     if (!this.roomId || this.peers.get(slot.peerId) !== slot) return;
     const { pc } = slot;
+
+    // Reset per-peer monotonic seq guards whenever the remote peer starts a new session epoch
+    // (e.g. reload/rejoin within the 6s departTimer grace window).
+    const incomingEpoch = 'epoch' in parsed ? parsed.epoch : undefined;
+    if (incomingEpoch && incomingEpoch !== slot.remoteEpoch) {
+      slot.remoteEpoch = incomingEpoch;
+      slot.lastMusicVolSeq = 0;
+      slot.lastMusicListenSeq = 0;
+      if (slot.remoteMeta) {
+        slot.remoteMeta.seq = 0;
+      }
+    }
 
     if (parsed.kind === 'stream_announce') {
       slot.remoteScreenAnnounced = parsed.active;
@@ -1640,7 +1738,8 @@ export class VoiceRtcManager {
    * ICE/DTLS is still handshaking or when talking to an older peer without `rune-ctrl`.
    */
   private sendPeerControl(slot: PeerSlot, env: SignalEnvelope): void {
-    const payload = JSON.stringify(env);
+    const withEpoch = { ...env, epoch: this.sessionEpoch } as SignalEnvelope;
+    const payload = JSON.stringify(withEpoch);
     if (slot.ctrlChannel && slot.ctrlChannel.readyState === 'open') {
       try {
         slot.ctrlChannel.send(payload);
@@ -2137,7 +2236,10 @@ export class VoiceRtcManager {
               });
           }
         };
-        musicAudioTrack.addEventListener('unmute', retryPlay);
+        if (slot.musicUnmuteBoundTrackId !== musicAudioTrack.id) {
+          slot.musicUnmuteBoundTrackId = musicAudioTrack.id;
+          musicAudioTrack.addEventListener('unmute', retryPlay);
+        }
       }
 
       if (isListeningMusic) {
@@ -2238,10 +2340,19 @@ export class VoiceRtcManager {
       void ctx.resume().catch(() => {});
     }
     try {
+      if (this.localAnalyserSource) {
+        try {
+          this.localAnalyserSource.disconnect();
+        } catch {
+          // Ignore disconnect error.
+        }
+        this.localAnalyserSource = null;
+      }
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       src.connect(analyser);
+      this.localAnalyserSource = src;
       this.localAnalyser = analyser;
     } catch {
       this.localAnalyser = null;
@@ -2288,6 +2399,7 @@ export class VoiceRtcManager {
       peerId,
       pc,
       ctrlChannel: null,
+      remoteEpoch: 0,
       lastMusicVolSeq: 0,
       makingOffer: false,
       ignoreOffer: false,
@@ -2302,6 +2414,7 @@ export class VoiceRtcManager {
       departTimer: null,
       signalQueue: Promise.resolve(),
       pendingIceCandidates: [],
+      micTransceiver: null,
       micSender: null,
       cameraSender: null,
       screenSenders: [],
@@ -2311,6 +2424,7 @@ export class VoiceRtcManager {
       musicSender: null,
       musicSenderNegotiatedWithTrack: false,
       lastMusicListenSeq: 0,
+      musicUnmuteBoundTrackId: null,
       watchingMyScreen: false,
       listeningMyMusic: false,
       remoteScreenAnnounced: false,
@@ -2342,9 +2456,11 @@ export class VoiceRtcManager {
       const micTrack = this.micStream.getAudioTracks()[0];
       if (micTrack) {
         slot.micSender = pc.addTrack(micTrack, this.micStream);
+        slot.micTransceiver =
+          pc.getTransceivers().find((tr) => tr.sender === slot.micSender) ?? null;
       }
     } else {
-      pc.addTransceiver('audio', { direction: 'recvonly' });
+      slot.micTransceiver = pc.addTransceiver('audio', { direction: 'recvonly' });
     }
 
     // 2. Pre-allocate persistent stereo music audio transceiver (m-line 1) & direct P2P control
@@ -2474,34 +2590,87 @@ export class VoiceRtcManager {
       );
     }
 
-    // Impolite peer initiates first offer; polite peer runs a fast 750ms handshake watchdog
-    // in case the impolite peer's initial offer arrived before we joined!
+    // Impolite peer initiates first offer immediately; BOTH sides run a continuous handshake &
+    // ICE recovery watchdog (every 2.5s up to 30s) so slow mic prompts, dropped signals, or
+    // asymmetric join timing NEVER leave a call stuck on infinite "Connecting..."!
     if (!slot.polite) {
       this.requestNegotiation(slot);
-    } else {
-      if (this.cameraStream) {
-        this.sendLocalTrackMeta(slot);
+    } else if (this.cameraStream) {
+      this.sendLocalTrackMeta(slot);
+    }
+
+    let watchdogTicks = 0;
+    slot.handshakeWatchdog = window.setInterval(() => {
+      if (!this.roomId || this.peers.get(peerId) !== slot) {
+        if (slot.handshakeWatchdog !== null) {
+          window.clearInterval(slot.handshakeWatchdog);
+          slot.handshakeWatchdog = null;
+        }
+        return;
       }
-      slot.handshakeWatchdog = window.setTimeout(() => {
-        slot.handshakeWatchdog = null;
-        if (!this.roomId || this.peers.get(peerId) !== slot) return;
-        if (!slot.pc.remoteDescription && slot.pc.signalingState === 'stable') {
+      const eff = effectiveConnectionState(slot.pc);
+      if (eff === 'connected') {
+        this.clearSlotReconnectTimers(slot);
+        return;
+      }
+      watchdogTicks += 1;
+      if (watchdogTicks > 12) {
+        if (slot.handshakeWatchdog !== null) {
+          window.clearInterval(slot.handshakeWatchdog);
+          slot.handshakeWatchdog = null;
+        }
+        return;
+      }
+      if (!slot.pc.remoteDescription && slot.pc.signalingState === 'stable') {
+        if (!slot.polite) {
+          // Impolite peer re-sends fresh offer in case the peer joined after our first offer!
+          this.requestNegotiation(slot, watchdogTicks >= 3);
+        } else if (watchdogTicks <= 2) {
           this.sendSignalFn(
             this.roomId,
             peerId,
             JSON.stringify({ kind: 'request_offer' } satisfies SignalEnvelope),
           );
-          // Fast fallback: if still no reply after 1.1s more, offer directly
-          slot.handshakeWatchdog = window.setTimeout(() => {
-            slot.handshakeWatchdog = null;
-            if (!this.roomId || this.peers.get(peerId) !== slot) return;
-            if (!slot.pc.remoteDescription && slot.pc.signalingState === 'stable') {
-              this.requestNegotiation(slot);
+        } else {
+          // Symmetric fallback offer if impolite peer hasn't responded after 5s
+          if (!slot.musicTransceiver) {
+            try {
+              const musicTr = slot.pc.addTransceiver('audio', { direction: 'sendrecv' });
+              slot.musicTransceiver = musicTr;
+              slot.musicSender = musicTr.sender;
+              this.applyMusicReceiverJitterBuffer(musicTr.receiver);
+            } catch {
+              // Ignore.
             }
-          }, 1100);
+          }
+          if (!slot.ctrlChannel) {
+            try {
+              const dc = slot.pc.createDataChannel('rune-ctrl', { ordered: true });
+              this.bindControlChannel(slot, dc);
+            } catch {
+              // Ignore.
+            }
+          }
+          this.requestNegotiation(slot, watchdogTicks >= 5);
         }
-      }, 750);
-    }
+      } else if (
+        slot.pc.remoteDescription &&
+        watchdogTicks >= 3 &&
+        watchdogTicks % 3 === 0 &&
+        (slot.pc.iceConnectionState === 'new' || slot.pc.iceConnectionState === 'checking')
+      ) {
+        // ICE stuck on checking/new for >7.5s -> force a fresh ICE restart!
+        if (!slot.polite) {
+          this.requestNegotiation(slot, true);
+        } else {
+          this.sendSignalFn(
+            this.roomId,
+            peerId,
+            JSON.stringify({ kind: 'request_offer', iceRestart: true } satisfies SignalEnvelope),
+          );
+        }
+      }
+    }, 2200);
 
     return slot;
   }
@@ -2537,7 +2706,7 @@ export class VoiceRtcManager {
       slot.disconnectTimer = null;
     }
     if (slot.handshakeWatchdog !== null) {
-      window.clearTimeout(slot.handshakeWatchdog);
+      window.clearInterval(slot.handshakeWatchdog);
       slot.handshakeWatchdog = null;
     }
   }

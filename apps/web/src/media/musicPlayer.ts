@@ -23,9 +23,11 @@
  */
 
 const HOST_AUDIO_SINK_ID = 'rune-music-host-sink';
-const MAX_DECODE_BYTES = 48 * 1024 * 1024; // 48 MiB compressed input cap for decodeAudioData
-const MAX_CACHED_TRACKS = 5;
-const MAX_CACHED_PCM_BYTES = 160 * 1024 * 1024; // ~160 MiB decoded stereo float32 (~7.5 min x 5)
+const IS_MOBILE_WEBVIEW =
+  typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+const MAX_DECODE_BYTES = IS_MOBILE_WEBVIEW ? 24 * 1024 * 1024 : 48 * 1024 * 1024;
+const MAX_CACHED_TRACKS = IS_MOBILE_WEBVIEW ? 2 : 5;
+const MAX_CACHED_PCM_BYTES = IS_MOBILE_WEBVIEW ? 48 * 1024 * 1024 : 160 * 1024 * 1024;
 
 function ensureHostAudioContainer(): HTMLElement | null {
   if (typeof document === 'undefined' || !document.body) return null;

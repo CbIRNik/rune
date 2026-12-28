@@ -472,6 +472,23 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
     send_cmd(&mut bob_ws, &ClientCommand::ImportRuneLink { link: alice_rune }).await;
     let _ = recv_until(&mut bob_ws, |ev| matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())).await;
 
+    // Explicitly opt out of relay-only IP hiding for this direct-iroh P2P test
+    // (`RegisterPeerAddr` must NEVER silently disable `hide_ip_relay_only`).
+    for ws in [&mut alice_ws, &mut bob_ws] {
+        send_cmd(
+            ws,
+            &ClientCommand::SaveClientPrefs {
+                prefs_json: r#"{"hideIpViaRelay":false}"#.into(),
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| {
+            matches!(ev, DaemonEvent::CommandOk { command } if command == "save_client_prefs")
+                .then_some(())
+        })
+        .await;
+    }
+
     send_cmd(
         &mut alice_ws,
         &ClientCommand::RegisterPeerAddr {
@@ -905,6 +922,8 @@ async fn full_backend_e2e_over_websocket_ipc_two_daemons_one_node() {
             scope_id: scope_id.clone(),
             channel_id: chan_id,
             include_secret: false,
+            limit: None,
+            before_ts: None,
         },
     )
     .await;
@@ -1580,8 +1599,12 @@ async fn v013_ephemeral_relay_privacy_tiers_read_receipts_node_url_blobs_and_del
         },
     )
     .await;
-    let bob_id = recv_until(&mut bob_ws, |ev| match ev {
-        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+    let (bob_pid, bob_id) = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated {
+            profile_id,
+            rune_id,
+            ..
+        } => Some((profile_id, rune_id)),
         _ => None,
     })
     .await;
@@ -1651,7 +1674,14 @@ async fn v013_ephemeral_relay_privacy_tiers_read_receipts_node_url_blobs_and_del
     })
     .await;
 
-    // 4. SuperSecret MUST fail with `peer_offline` before Bob polls the RAM-only ephemeral relay!
+    // 4. SuperSecret MUST fail with `peer_offline` while Bob is locked/offline (disconnects his push WS)!
+    send_cmd(&mut bob_ws, &ClientCommand::LockProfile).await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::ProfileLocked).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
     send_cmd(
         &mut alice_ws,
         &ClientCommand::CreateDmChat {
@@ -1690,7 +1720,19 @@ async fn v013_ephemeral_relay_privacy_tiers_read_receipts_node_url_blobs_and_del
     .await;
     assert_eq!(err_code, "peer_offline");
 
-    // 5. Bob polls the RAM-only ephemeral relay -> Bob is now live online!
+    // 5. Bob unlocks & polls the RAM-only ephemeral relay -> Bob is now live online!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::UnlockProfile {
+            profile_id: Some(bob_pid),
+            password: "bob-pass".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::ProfileUnlocked { .. }).then_some(())
+    })
+    .await;
     send_cmd(
         &mut bob_ws,
         &ClientCommand::PollEphemeralRelay {
@@ -1699,7 +1741,8 @@ async fn v013_ephemeral_relay_privacy_tiers_read_receipts_node_url_blobs_and_del
     )
     .await;
     let _ = recv_until(&mut bob_ws, |ev| {
-        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "poll_ephemeral_relay")
+            .then_some(())
     })
     .await;
 
@@ -1873,6 +1916,8 @@ async fn v013_ephemeral_relay_privacy_tiers_read_receipts_node_url_blobs_and_del
             scope_id: alice_scope.clone(),
             channel_id: DEFAULT_DM_CHANNEL_ID,
             include_secret: false,
+            limit: None,
+            before_ts: None,
         },
     )
     .await;
@@ -1951,6 +1996,8 @@ async fn v013_ephemeral_relay_privacy_tiers_read_receipts_node_url_blobs_and_del
             scope_id: alice_scope,
             channel_id: DEFAULT_DM_CHANNEL_ID,
             include_secret: false,
+            limit: None,
+            before_ts: None,
         },
     )
     .await;
@@ -2481,6 +2528,8 @@ async fn v014_guild_config_chain_jump_live_voice_rooms_whispers_and_roles_e2e() 
             scope_id: guild_scope.clone(),
             channel_id: default_ch_id,
             include_secret: false,
+            limit: None,
+            before_ts: None,
         },
     )
     .await;
@@ -2665,16 +2714,20 @@ async fn live_ram_only_peer_presence_and_instant_offline_on_lock() {
     })
     .await;
 
-    for ws in [&mut alice_ws, &mut bob_ws] {
-        send_cmd(ws, &ClientCommand::AddKnownNode { node: node_ep.clone() }).await;
-        let _ = recv_until(ws, |ev| {
-            matches!(ev, DaemonEvent::CommandOk { command } if command == "add_known_node")
-                .then_some(())
-        })
-        .await;
-    }
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "add_known_node")
+            .then_some(())
+    })
+    .await;
 
-    // 1. Before Bob polls the node's ephemeral relay, Alice sees Bob as OFFLINE!
+    // 1. Before Bob connects to the node, Alice sees Bob as OFFLINE!
     send_cmd(
         &mut alice_ws,
         &ClientCommand::QueryPeerPresence {
@@ -2689,32 +2742,39 @@ async fn live_ram_only_peer_presence_and_instant_offline_on_lock() {
     .await;
     assert!(initial_online.is_empty(), "Bob should start offline");
 
-    // 2. Bob polls the ephemeral relay -> Alice immediately sees Bob ONLINE!
+    // 2. Bob connects to the node -> persistent Push WS automatically marks Bob ONLINE (zero polling)!
     send_cmd(
         &mut bob_ws,
-        &ClientCommand::PollEphemeralRelay {
+        &ClientCommand::AddKnownNode {
             node: node_ep.clone(),
         },
     )
     .await;
     let _ = recv_until(&mut bob_ws, |ev| {
-        matches!(ev, DaemonEvent::CommandOk { command } if command == "poll_ephemeral_relay")
+        matches!(ev, DaemonEvent::CommandOk { command } if command == "add_known_node")
             .then_some(())
     })
     .await;
 
-    send_cmd(
-        &mut alice_ws,
-        &ClientCommand::QueryPeerPresence {
-            peers: vec![bob_id],
-        },
-    )
-    .await;
-    let active_online = recv_until(&mut alice_ws, |ev| match ev {
-        DaemonEvent::PeerPresence { online } => Some(online),
-        _ => None,
-    })
-    .await;
+    let mut active_online = Vec::new();
+    for _ in 0..20 {
+        send_cmd(
+            &mut alice_ws,
+            &ClientCommand::QueryPeerPresence {
+                peers: vec![bob_id],
+            },
+        )
+        .await;
+        active_online = recv_until(&mut alice_ws, |ev| match ev {
+            DaemonEvent::PeerPresence { online } => Some(online),
+            _ => None,
+        })
+        .await;
+        if active_online == vec![bob_id] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(active_online, vec![bob_id]);
 
     // 3. Bob locks/closes Rune -> presence clears IMMEDIATELY (no waiting 30s!)

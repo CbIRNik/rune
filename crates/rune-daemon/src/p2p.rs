@@ -325,24 +325,34 @@ impl PeerConnTracker {
     }
 }
 
+const MAX_HOSTED_P2P_BLOB_BYTES: usize = 256 * 1024 * 1024; // 256 MiB hard RAM cap
+
 #[derive(Default)]
 struct HostedBlobStore {
     blobs: HashMap<BlobId, Vec<u8>>,
     order: VecDeque<BlobId>,
+    total_bytes: usize,
 }
 
 impl HostedBlobStore {
     fn insert(&mut self, blob_id: BlobId, ciphertext: Vec<u8>) {
-        if self.blobs.contains_key(&blob_id) {
+        if self.blobs.contains_key(&blob_id) || ciphertext.len() > MAX_HOSTED_P2P_BLOB_BYTES {
             return;
         }
-        while self.blobs.len() >= MAX_HOSTED_P2P_BLOBS {
+        let incoming = ciphertext.len();
+        while self.blobs.len() >= MAX_HOSTED_P2P_BLOBS
+            || self.total_bytes.saturating_add(incoming) > MAX_HOSTED_P2P_BLOB_BYTES
+        {
             if let Some(oldest) = self.order.pop_front() {
-                self.blobs.remove(&oldest);
+                if let Some(removed) = self.blobs.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                }
             } else {
+                self.total_bytes = 0;
                 break;
             }
         }
+        self.total_bytes = self.total_bytes.saturating_add(incoming);
         self.order.push_back(blob_id);
         self.blobs.insert(blob_id, ciphertext);
     }
@@ -367,6 +377,8 @@ pub struct DaemonP2p {
     hosted_blobs: Arc<RwLock<HostedBlobStore>>,
     release_seeder: Arc<RwLock<Option<PeerReleaseSeeder>>>,
     replay_cache: Arc<Mutex<HashMap<Hash32, i64>>>,
+    /// Persistent QUIC connection pool per `EndpointId` (eliminates per-RPC QUIC/TLS handshake churn!).
+    conn_pool: Arc<Mutex<HashMap<EndpointId, iroh::endpoint::Connection>>>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -485,6 +497,7 @@ impl DaemonP2p {
                 hosted_blobs,
                 release_seeder,
                 replay_cache,
+                conn_pool: Arc::new(Mutex::new(HashMap::new())),
                 accept_task,
             },
             rx,
@@ -518,12 +531,23 @@ impl DaemonP2p {
         self.hosted_blobs.write().await.insert(blob_id, ciphertext);
     }
 
-    /// Sends a direct P2P wire request to another peer's `EndpointAddr`.
-    pub async fn send_request(
+    /// Acquires a pooled live QUIC `Connection` to `peer_addr` (zero handshake on cache hit),
+    /// or dials a fresh one and caches it for subsequent RPCs.
+    async fn get_or_connect(
         &self,
         peer_addr: EndpointAddr,
-        req: &PeerWireRequest,
-    ) -> Result<PeerWireResponse, DaemonError> {
+    ) -> Result<iroh::endpoint::Connection, DaemonError> {
+        const MAX_POOLED_CONNS: usize = 64;
+        let peer_id = peer_addr.id;
+        {
+            let mut pool = self.conn_pool.lock().await;
+            if let Some(existing) = pool.get(&peer_id) {
+                if existing.close_reason().is_none() {
+                    return Ok(existing.clone());
+                }
+                pool.remove(&peer_id);
+            }
+        }
         let conn = tokio::time::timeout(
             PEER_CONNECT_TIMEOUT,
             self.endpoint.connect(peer_addr, RUNE_PEER_ALPN),
@@ -531,24 +555,69 @@ impl DaemonP2p {
         .await
         .map_err(|_| DaemonError::PeerOffline)?
         .map_err(|_| DaemonError::PeerOffline)?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| DaemonError::Network(format!("P2P open_bi failed: {e}")))?;
+        {
+            let mut pool = self.conn_pool.lock().await;
+            pool.retain(|_, c| c.close_reason().is_none());
+            if pool.len() >= MAX_POOLED_CONNS
+                && let Some(evict) = pool.keys().next().copied()
+            {
+                pool.remove(&evict);
+            }
+            pool.insert(peer_id, conn.clone());
+        }
+        Ok(conn)
+    }
 
+    /// Sends a direct P2P wire request to another peer's `EndpointAddr` reusing pooled QUIC connections.
+    pub async fn send_request(
+        &self,
+        peer_addr: EndpointAddr,
+        req: &PeerWireRequest,
+    ) -> Result<PeerWireResponse, DaemonError> {
         let req_bytes = postcard::to_allocvec(req)
             .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
-        tokio::time::timeout(PEER_STREAM_TIMEOUT, write_frame(&mut send, &req_bytes))
-            .await
-            .map_err(|_| DaemonError::Network("P2P write timeout".into()))??;
+        let peer_id = peer_addr.id;
 
-        let resp_bytes = tokio::time::timeout(PEER_STREAM_TIMEOUT, read_frame(&mut recv))
-            .await
-            .map_err(|_| DaemonError::Network("P2P read timeout".into()))??;
-        let resp: PeerWireResponse = postcard::from_bytes(&resp_bytes)
-            .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
-        conn.close(0u32.into(), b"done");
-        Ok(resp)
+        // Attempt 1 (pooled connection) + 1 transparent reconnect attempt if pooled socket went stale.
+        for attempt in 0..2 {
+            let conn = self.get_or_connect(peer_addr.clone()).await?;
+            let open_res = conn.open_bi().await;
+            let (mut send, mut recv) = match open_res {
+                Ok(pair) => pair,
+                Err(_) if attempt == 0 => {
+                    self.conn_pool.lock().await.remove(&peer_id);
+                    continue;
+                }
+                Err(e) => return Err(DaemonError::Network(format!("P2P open_bi failed: {e}"))),
+            };
+
+            let io_res: Result<Vec<u8>, DaemonError> = async {
+                tokio::time::timeout(PEER_STREAM_TIMEOUT, write_frame(&mut send, &req_bytes))
+                    .await
+                    .map_err(|_| DaemonError::Network("P2P write timeout".into()))??;
+                let resp_bytes =
+                    tokio::time::timeout(PEER_STREAM_TIMEOUT, read_frame(&mut recv))
+                        .await
+                        .map_err(|_| DaemonError::Network("P2P read timeout".into()))??;
+                Ok(resp_bytes)
+            }
+            .await;
+
+            match io_res {
+                Ok(resp_bytes) => {
+                    let resp: PeerWireResponse = postcard::from_bytes(&resp_bytes).map_err(|e| {
+                        DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string()))
+                    })?;
+                    return Ok(resp);
+                }
+                Err(_) if attempt == 0 => {
+                    self.conn_pool.lock().await.remove(&peer_id);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(DaemonError::PeerOffline)
     }
 
     /// Cryptographically verifies a `PeerWireRequest` delivered through a node's RAM-only
@@ -593,9 +662,9 @@ impl DaemonP2p {
                     timestamp,
                 )?;
                 verify_ed25519(&sender_rune_id.0, &canonical, &signature)?;
-                let mut rk = Vec::with_capacity(20);
+                let mut rk = Vec::with_capacity(68);
                 rk.extend_from_slice(b"dm:");
-                rk.extend_from_slice(msg_id.0.as_bytes());
+                rk.extend_from_slice(signature.as_bytes());
                 if !record_replay_key(&self.replay_cache, Hash32::blake3(&rk), timestamp, now).await
                 {
                     return Err(DaemonError::InvalidState("replayed DM".into()));
@@ -675,6 +744,11 @@ impl DaemonP2p {
 
     pub async fn shutdown(&self) {
         self.accept_task.abort();
+        let conns: Vec<iroh::endpoint::Connection> =
+            self.conn_pool.lock().await.drain().map(|(_, c)| c).collect();
+        for c in conns {
+            c.close(0u32.into(), b"shutdown");
+        }
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.endpoint.close(),
@@ -696,6 +770,15 @@ async fn record_replay_key(
     }
     if cache.contains_key(&key) {
         return false;
+    }
+    // Hard O(1) memory bound even under high-rate burst floods within the 5-minute window.
+    if cache.len() >= MAX_REPLAY_CACHE_ENTRIES {
+        let mut by_ts: Vec<(Hash32, i64)> = cache.iter().map(|(k, v)| (*k, *v)).collect();
+        by_ts.sort_by_key(|(_, ts)| *ts);
+        let drop_n = (MAX_REPLAY_CACHE_ENTRIES / 4).max(1);
+        for (old_k, _) in by_ts.into_iter().take(drop_n) {
+            cache.remove(&old_k);
+        }
     }
     cache.insert(key, timestamp);
     true
@@ -746,9 +829,9 @@ async fn handle_peer_request(
                 return PeerWireResponse::Error("invalid sender signature".into());
             }
 
-            let mut rk = Vec::with_capacity(20);
+            let mut rk = Vec::with_capacity(68);
             rk.extend_from_slice(b"dm:");
-            rk.extend_from_slice(msg_id.0.as_bytes());
+            rk.extend_from_slice(signature.as_bytes());
             if !record_replay_key(replay_cache, Hash32::blake3(&rk), timestamp, now).await {
                 return PeerWireResponse::Error("duplicate/replayed message id".into());
             }

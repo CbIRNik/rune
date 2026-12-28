@@ -607,6 +607,8 @@ export type ClientCommand =
       scope_id: string;
       channel_id: string;
       include_secret: boolean;
+      limit?: number | null;
+      before_ts?: number | null;
     }
   | { type: 'set_duress_password'; primary_password: string; duress_password: string }
   | { type: 'add_known_node'; node: NodeEndpointWire }
@@ -662,6 +664,8 @@ export type DaemonEvent =
   | { type: 'account_created'; profile_id: string; rune_id: string; mnemonic: string }
   | { type: 'profile_unlocked'; profile_id: string; rune_id: string; display_name: string }
   | { type: 'profile_locked' }
+  | { type: 'secret_layer_locked' }
+  | { type: 'resync_required'; reason: string }
   | { type: 'account_wiped'; reason: string }
   | { type: 'contact_rune_generated'; link: string }
   | { type: 'guild_created'; guild_id: string; default_channel_id: string }
@@ -897,9 +901,23 @@ function toWsUrl(httpBaseUrl: string): string {
   return `ws://${clean}/v1/ws`;
 }
 
+const WS_BROADCAST_DEDUP_TYPES = new Set<DaemonEvent['type']>([
+  'receipt_updated',
+  'guild_config_updated',
+  'friend_added',
+  'super_secret_burned',
+  'profile_locked',
+  'secret_layer_locked',
+]);
+
 export class RuneDaemonClient {
   private config: DaemonConnectionConfig;
   private ws: WebSocket | null = null;
+  private wsOpen = false;
+  private hasOpenedWsOnce = false;
+  private intentionalDisconnect = false;
+  private reconnectTimer: number | null = null;
+  private reconnectAttempt = 0;
   private eventListeners = new Set<(event: DaemonEvent) => void>();
   private statusListeners = new Set<(status: DaemonConnectionStatus, detail?: string) => void>();
   private status: DaemonConnectionStatus = 'preview';
@@ -918,6 +936,10 @@ export class RuneDaemonClient {
 
   isConnected(): boolean {
     return this.status === 'connected';
+  }
+
+  isWsOpen(): boolean {
+    return this.wsOpen;
   }
 
   onEvent(listener: (event: DaemonEvent) => void): () => void {
@@ -980,6 +1002,9 @@ export class RuneDaemonClient {
         );
       }
       saveSessionDaemonConfig(this.config);
+      this.intentionalDisconnect = false;
+      this.hasOpenedWsOnce = false;
+      this.reconnectAttempt = 0;
       this.openWebSocket();
       this.setStatus('connected', `v${health.daemon_version}`);
       return health;
@@ -991,6 +1016,12 @@ export class RuneDaemonClient {
   }
 
   disconnect(resetToPreview = true): void {
+    this.intentionalDisconnect = true;
+    this.wsOpen = false;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
       try {
         this.ws.close(1000, 'client disconnect');
@@ -1004,18 +1035,40 @@ export class RuneDaemonClient {
     }
   }
 
+  private scheduleWsReconnect(): void {
+    if (this.intentionalDisconnect || this.reconnectTimer !== null || !this.config.token) return;
+    const delayMs = Math.min(5000, 500 * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.intentionalDisconnect && !this.ws) {
+        this.openWebSocket();
+      }
+    }, delayMs);
+  }
+
   private openWebSocket(): void {
     const wsUrl = toWsUrl(this.config.baseUrl);
     const socket = new WebSocket(wsUrl, ['rune-ipc.v1', `rune-bearer.${this.config.token}`]);
     this.ws = socket;
 
     socket.onopen = () => {
+      if (this.ws !== socket) return;
+      this.wsOpen = true;
+      this.reconnectAttempt = 0;
       const handshake: ClientCommand = {
         type: 'handshake',
         client_name: getDesktopBootstrap() ? 'rune-desktop' : 'rune-web',
         ipc_version: IPC_PROTOCOL_VERSION,
       };
       socket.send(JSON.stringify(handshake));
+      if (this.status !== 'connected') {
+        this.setStatus('connected');
+      }
+      if (this.hasOpenedWsOnce) {
+        this.emitEvent({ type: 'resync_required', reason: 'ws_reconnected' });
+      }
+      this.hasOpenedWsOnce = true;
     };
 
     socket.onmessage = (evt) => {
@@ -1028,16 +1081,15 @@ export class RuneDaemonClient {
     };
 
     socket.onerror = () => {
-      if (this.ws === socket) {
-        this.setStatus('error', 'Соединение с демоном прервано');
-      }
+      // Transient error handled cleanly by `onclose` auto-reconnect.
     };
 
     socket.onclose = () => {
       if (this.ws === socket) {
         this.ws = null;
-        if (this.status === 'connected') {
-          this.setStatus('preview', 'Демон отключён');
+        this.wsOpen = false;
+        if (!this.intentionalDisconnect) {
+          this.scheduleWsReconnect();
         }
       }
     };
@@ -1097,6 +1149,10 @@ export class RuneDaemonClient {
     const events = (await resp.json()) as DaemonEvent[];
     for (const ev of events) {
       if (opts?.silent && ev.type === 'error') {
+        continue;
+      }
+      // When live WS is open, skip re-emitting broadcast events already delivered via WS to prevent double-handling.
+      if (this.wsOpen && WS_BROADCAST_DEDUP_TYPES.has(ev.type)) {
         continue;
       }
       this.emitEvent(ev);

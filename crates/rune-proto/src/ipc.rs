@@ -582,6 +582,10 @@ pub enum ClientCommand {
         channel_id: ChannelId,
         #[serde(default)]
         include_secret: bool,
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        before_ts: Option<i64>,
     },
     /// Sets a decoy duress password requiring the current primary local password.
     SetDuressPassword {
@@ -710,6 +714,10 @@ pub enum DaemonEvent {
         display_name: String,
     },
     ProfileLocked,
+    SecretLayerLocked,
+    ResyncRequired {
+        reason: String,
+    },
     AccountWiped {
         reason: String,
     },

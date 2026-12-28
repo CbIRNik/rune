@@ -247,6 +247,59 @@ fn mime_type_for_path(path: &Path) -> &'static str {
     }
 }
 
+/// Opens an external `http://` or `https://` URL in the system browser without ever invoking
+/// a shell interpreter (`cmd.exe` on Windows is vulnerable to shell metacharacter injection).
+fn open_safe_external_url(raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(|c| c.is_control()) {
+        return;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return;
+    }
+    let safe_url = parsed.as_str();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg(safe_url)
+        .spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open")
+        .arg(safe_url)
+        .spawn();
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(safe_url).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            );
+        }
+    }
+}
+
 async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
     let rel_path = if raw_path.is_empty() {
@@ -275,13 +328,32 @@ async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> R
     match tokio::fs::read(&target).await {
         Ok(bytes) => {
             let mut resp = Response::new(axum::body::Body::from(bytes));
-            resp.headers_mut().insert(
+            let headers = resp.headers_mut();
+            headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(mime_type_for_path(&target)),
             );
-            resp.headers_mut().insert(
+            headers.insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("no-cache"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            headers.insert(
+                header::X_FRAME_OPTIONS,
+                HeaderValue::from_static("DENY"),
+            );
+            headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+                ),
             );
             resp
         }
@@ -733,7 +805,9 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)?;
 
-    let allowed_ui_origin = backend.ui_url.clone();
+    let allowed_ui_origin = backend.ui_url.trim_end_matches('/').to_string();
+    let allowed_ui_prefix = format!("{allowed_ui_origin}/");
+    let allowed_ui_query = format!("{allowed_ui_origin}?");
     let webview_builder = WebViewBuilder::new()
         .with_background_color((0, 0, 0, 255))
         .with_autoplay(true)
@@ -741,24 +815,16 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(&init_script)
         .with_navigation_handler(move |url| {
-            // Strictly prevent dropped files (`file://`) or untrusted origins from navigating
-            // the desktop WebView away from the embedded Rune SPA.
-            url.starts_with(&allowed_ui_origin)
+            // Strictly prevent dropped files (`file://`), `data:`, or untrusted origins from
+            // navigating the desktop WebView away from the embedded Rune SPA.
+            url == allowed_ui_origin
+                || url.starts_with(&allowed_ui_prefix)
+                || url.starts_with(&allowed_ui_query)
                 || url == "about:blank"
                 || url.starts_with("blob:")
-                || url.starts_with("data:")
         })
         .with_new_window_req_handler(|url| {
-            if url.starts_with("https://") || url.starts_with("http://") {
-                #[cfg(target_os = "macos")]
-                let _ = std::process::Command::new("/usr/bin/open").arg(&url).spawn();
-                #[cfg(target_os = "linux")]
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-                #[cfg(target_os = "windows")]
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &url])
-                    .spawn();
-            }
+            open_safe_external_url(&url);
             false
         })
         .with_url(&backend.ui_url);
