@@ -110,11 +110,12 @@ interface VoiceRoomStageProps {
   musicVolume: number;
   musicMuted: boolean;
   musicSyncHostVolume: boolean;
-  musicResolving: boolean;
   musicError: string | null;
   youtubePlugin: PluginStatusWire | null;
   pluginBusy: boolean;
   openMusicDrawerSignal?: number;
+  isStageFullscreen: boolean;
+  onToggleStageFullscreen: () => void;
   onInstallYoutubePlugin: () => void;
   onAddMusicUrl: (hostPeerId: string, url: string) => void;
   onAddLocalAudioFiles: (files: File[]) => void;
@@ -311,11 +312,12 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   musicVolume,
   musicMuted,
   musicSyncHostVolume,
-  musicResolving,
   musicError,
   youtubePlugin,
   pluginBusy,
   openMusicDrawerSignal,
+  isStageFullscreen,
+  onToggleStageFullscreen,
   onInstallYoutubePlugin,
   onAddMusicUrl,
   onAddLocalAudioFiles,
@@ -353,7 +355,6 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const [volumeOpenId, setVolumeOpenId] = useState<string | null>(null);
   const [focusedFeedKey, setFocusedFeedKey] = useState<string | null>(null);
   const [hideLocalScreenPreview, setHideLocalScreenPreview] = useState(false);
-  const [isStageFullscreen, setIsStageFullscreen] = useState(false);
   const [showMusicPanel, setShowMusicPanel] = useState(false);
   const [showAddTrackModal, setShowAddTrackModal] = useState(false);
   const [selectedDrawerHostId, setSelectedDrawerHostId] = useState<string>(selfRuneId);
@@ -475,7 +476,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   const handleSubmitMusicUrl = (e?: React.FormEvent) => {
     e?.preventDefault();
     const trimmed = musicUrlInput.trim();
-    if (!trimmed || musicResolving) return;
+    if (!trimmed) return;
     onAddMusicUrl(viewedHostId, trimmed);
     setMusicUrlInput('');
     setShowAddTrackModal(false);
@@ -492,9 +493,10 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   };
 
   const handleDockMusicClick = () => {
-    if (localMusicState?.current && !showMusicPanel && !listenedMusicHostId) {
-      // Host already sharing with drawer closed: clicking opens drawer to manage queue, or stops via explicit button?
-      // User requested: dock button toggles music sharing on/off when hosting, and opens queue panel otherwise.
+    const hasLocalTracks = Boolean(
+      localMusicState?.current || (localMusicState?.queue.length ?? 0) > 0,
+    );
+    if (hasLocalTracks && !showMusicPanel && !listenedMusicHostId) {
       setShowMusicPanel(false);
       onMusicStopLocal();
       return;
@@ -502,7 +504,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     if (!showMusicPanel) {
       if (listenedMusicHostId && remoteMusicSessions[listenedMusicHostId]) {
         setSelectedDrawerHostId(listenedMusicHostId);
-      } else if (localMusicState?.current) {
+      } else if (hasLocalTracks) {
         setSelectedDrawerHostId(selfRuneId);
       } else if (activeRemoteSessions.length > 0) {
         setSelectedDrawerHostId(activeRemoteSessions[0].hostPeerId);
@@ -575,33 +577,30 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
             {locale === 'en' ? 'Queue' : 'Очередь'}
             {queueList.length > 0 ? ` · ${queueList.length}` : ''}
           </span>
-          {canControlViewed && (
+          {canControlViewed && queueList.length > 0 && (
             <button
               type="button"
               className="ytm-add-trigger-btn"
               onClick={() => setShowAddTrackModal(true)}
             >
               <Plus size={13.5} />
-              <span>{locale === 'en' ? 'Add to queue' : 'Добавить в очередь'}</span>
+              <span>{locale === 'en' ? 'Add' : 'Добавить'}</span>
             </button>
           )}
         </div>
 
         {queueList.length === 0 ? (
           <div className="ytm-queue-empty">
-            <div className="ytm-queue-empty-icon">
-              <Music size={22} color="var(--gold-hover)" strokeWidth={1.6} />
-            </div>
             <div className="ytm-queue-empty-title">
-              {locale === 'en' ? 'Queue is empty' : 'Очередь пока пуста'}
+              {locale === 'en' ? 'Queue is empty' : 'Очередь пуста'}
             </div>
             <div className="ytm-queue-empty-sub">
               {isViewingSelfStream
                 ? locale === 'en'
-                  ? 'Add a YouTube link or local audio file to start broadcasting.'
-                  : 'Добавьте ссылку YouTube или файл с устройства, чтобы запустить трансляцию.'
+                  ? 'Add a YouTube link or audio file to play together.'
+                  : 'Добавьте ссылку YouTube или аудиофайл для совместного прослушивания.'
                 : locale === 'en'
-                  ? 'No tracks queued in this stream yet.'
+                  ? 'No tracks in this stream yet.'
                   : 'В этой трансляции пока нет треков.'}
             </div>
             {canControlViewed && (
@@ -611,7 +610,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                 onClick={() => setShowAddTrackModal(true)}
               >
                 <Plus size={14} />
-                <span>{locale === 'en' ? 'Add first track' : 'Добавить первый трек'}</span>
+                <span>{locale === 'en' ? 'Add track' : 'Добавить трек'}</span>
               </button>
             )}
           </div>
@@ -619,14 +618,17 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
           <div className="ytm-queue-list">
             {queueList.map((tr, idx) => {
               const isCurrent =
-                idx === activeIdx || (activeIdx < 0 && viewedTrack?.id === tr.id);
+                !tr.resolving &&
+                (idx === activeIdx || (activeIdx < 0 && viewedTrack?.id === tr.id));
               return (
                 <div
                   key={tr.id}
                   className={`ytm-queue-item ${isCurrent ? 'playing-now' : ''} ${
+                    tr.resolving ? 'resolving' : ''
+                  } ${
                     dragOverQueueIdx === idx && dragQueueIdx !== idx ? 'drop-target' : ''
                   } ${dragQueueIdx === idx ? 'dragging' : ''}`}
-                  draggable={canControlViewed}
+                  draggable={canControlViewed && !tr.resolving}
                   onDragStart={() => setDragQueueIdx(idx)}
                   onDragOver={(e) => {
                     if (!canControlViewed || dragQueueIdx === null) return;
@@ -661,18 +663,26 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                   <button
                     type="button"
                     className="ytm-queue-main-btn"
-                    disabled={!canControlViewed}
-                    onClick={() => canControlViewed && onMusicPlayQueueItem(viewedHostId, tr.id)}
+                    disabled={!canControlViewed || Boolean(tr.resolving)}
+                    onClick={() =>
+                      canControlViewed && !tr.resolving && onMusicPlayQueueItem(viewedHostId, tr.id)
+                    }
                     title={
-                      canControlViewed
+                      tr.resolving
                         ? locale === 'en'
-                          ? 'Play now'
-                          : 'Включить сейчас'
-                        : tr.title
+                          ? 'Loading track…'
+                          : 'Загрузка трека…'
+                        : canControlViewed
+                          ? locale === 'en'
+                            ? 'Play now'
+                            : 'Включить сейчас'
+                          : tr.title
                     }
                   >
                     <div className="ytm-queue-thumb">
-                      {tr.thumbnailUrl ? (
+                      {tr.resolving ? (
+                        <Loader2 size={13} className="spin" color="var(--gold-hover)" />
+                      ) : tr.thumbnailUrl ? (
                         <img src={tr.thumbnailUrl} alt="" />
                       ) : (
                         <Music
@@ -691,20 +701,11 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                     <div className="ytm-queue-meta">
                       <span className="ytm-queue-title">{tr.title}</span>
                       <span className="ytm-queue-sub">
-                        {isCurrent && (
-                          <span className="ytm-now-label">
-                            {viewedSession?.playing
-                              ? locale === 'en'
-                                ? 'Playing'
-                                : 'Играет'
-                              : locale === 'en'
-                                ? 'Paused'
-                                : 'Пауза'}
-                            {' · '}
-                          </span>
-                        )}
-                        {tr.author}
-                        {tr.durationSec > 0 ? ` · ${formatTrackTime(tr.durationSec)}` : ''}
+                        {tr.resolving
+                          ? locale === 'en'
+                            ? 'Loading…'
+                            : 'Загрузка…'
+                          : `${tr.author}${tr.durationSec > 0 ? ` · ${formatTrackTime(tr.durationSec)}` : ''}`}
                       </span>
                     </div>
                   </button>
@@ -895,83 +896,20 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     : null;
 
   useEffect(() => {
-    const syncFs = () => {
-      const doc = document as Document & { webkitFullscreenElement?: Element | null };
-      const nativeActive = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
-      if (!nativeActive) {
-        setIsStageFullscreen(false);
-      }
-    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (showAddTrackModal) {
           setShowAddTrackModal(false);
         } else if (isStageFullscreen) {
-          setIsStageFullscreen(false);
+          onToggleStageFullscreen();
         }
       }
     };
-    document.addEventListener('fullscreenchange', syncFs);
-    document.addEventListener('webkitfullscreenchange', syncFs as EventListener);
     window.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('fullscreenchange', syncFs);
-      document.removeEventListener('webkitfullscreenchange', syncFs as EventListener);
       window.removeEventListener('keydown', onKey);
     };
-  }, [isStageFullscreen, showAddTrackModal]);
-
-  const requestElementFullscreen = (
-    el: (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null,
-  ): Promise<boolean> => {
-    if (!el) return Promise.resolve(false);
-    try {
-      if (typeof el.requestFullscreen === 'function') {
-        const res = el.requestFullscreen();
-        if (res && typeof res.then === 'function') {
-          return res.then(() => true).catch(() => false);
-        }
-        return Promise.resolve(true);
-      }
-      if (typeof el.webkitRequestFullscreen === 'function') {
-        const res = el.webkitRequestFullscreen();
-        if (res && typeof (res as Promise<void>).then === 'function') {
-          return (res as Promise<void>).then(() => true).catch(() => false);
-        }
-        return Promise.resolve(true);
-      }
-    } catch {
-      return Promise.resolve(false);
-    }
-    return Promise.resolve(false);
-  };
-
-  const toggleFullscreenStage = () => {
-    const doc = document as Document & {
-      webkitFullscreenElement?: Element | null;
-      webkitExitFullscreen?: () => Promise<void> | void;
-    };
-    const nativeEl = doc.fullscreenElement || doc.webkitFullscreenElement;
-    if (nativeEl) {
-      if (typeof doc.exitFullscreen === 'function') {
-        void doc.exitFullscreen().catch(() => {});
-      } else if (typeof doc.webkitExitFullscreen === 'function') {
-        doc.webkitExitFullscreen();
-      }
-      setIsStageFullscreen(false);
-      return;
-    }
-    if (isStageFullscreen) {
-      setIsStageFullscreen(false);
-      return;
-    }
-    setIsStageFullscreen(true);
-    void requestElementFullscreen(
-      stageRootRef.current as
-        | (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void })
-        | null,
-    );
-  };
+  }, [isStageFullscreen, onToggleStageFullscreen, showAddTrackModal]);
 
   const getParticipantCameraFeed = (p: VoiceStageParticipant): StageFeed | null => {
     const key = p.isSelf ? 'local:camera' : `remote:${p.id}:camera`;
@@ -1620,9 +1558,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
               {/* Companion Invite Card when sitting alone in a Guild Voice Channel */}
               {isGuildVoiceChannel && participants.length === 1 && !hasScreenCards && (
                 <div className="voice-full-card voice-full-invite-card">
-                  <div className="voice-invite-emblem">
-                    <UserPlus size={26} color="var(--gold-hover)" strokeWidth={1.6} />
-                  </div>
+                  <UserPlus size={22} color="var(--text-muted)" strokeWidth={1.5} />
                   <div className="voice-invite-caption">
                     {locale === 'en'
                       ? 'You are alone in this voice channel'
@@ -1633,12 +1569,8 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                     className="btn-ghost voice-invite-cta"
                     onClick={() => setShowInvitePopover(true)}
                   >
-                    <UserPlus size={14} color="var(--gold-hover)" />
-                    <span>
-                      {locale === 'en'
-                        ? 'Invite to voice chat'
-                        : 'Пригласить в голосовой чат'}
-                    </span>
+                    <UserPlus size={14} color="var(--gold-hover)" style={{ flexShrink: 0 }} />
+                    <span>{locale === 'en' ? 'Invite' : 'Пригласить'}</span>
                   </button>
                 </div>
               )}
@@ -1967,14 +1899,13 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                     value={musicUrlInput}
                     onChange={(e) => setMusicUrlInput(e.target.value)}
                     placeholder="https://youtube.com/watch?v=…"
-                    disabled={musicResolving}
                   />
                   <button
                     type="submit"
                     className="btn-primary ytm-url-add-btn"
-                    disabled={!musicUrlInput.trim() || musicResolving}
+                    disabled={!musicUrlInput.trim()}
                   >
-                    {musicResolving ? <Loader2 size={14} className="spin" /> : <Plus size={15} />}
+                    <Plus size={15} />
                     <span>{locale === 'en' ? 'Add' : 'Добавить'}</span>
                   </button>
                 </form>
@@ -2370,7 +2301,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
               <button
                 type="button"
                 className={`voice-dock-icon-btn desktop-only-btn ${isStageFullscreen ? 'active-gold' : ''}`}
-                onClick={toggleFullscreenStage}
+                onClick={onToggleStageFullscreen}
                 title={
                   isStageFullscreen
                     ? locale === 'en'

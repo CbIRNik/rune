@@ -98,6 +98,8 @@ pub struct IpcState {
     update_ctx_cache: Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>,
     /// Lock-free platform plugin manager & loopback audio proxy store.
     plugins: Option<PluginManager>,
+    /// Lock-free local SQLite message reader shared with `DaemonEngine` so opening chats takes ~1 ms!
+    local_reader: Option<Arc<tokio::sync::RwLock<Option<crate::profile::LocalMessageReader>>>>,
     /// Dedicated HTTP client for streaming upstream audio over `/v1/audio-share/proxy/{track_id}`
     /// with redirect-SSRF protection.
     audio_proxy_http: reqwest::Client,
@@ -110,11 +112,17 @@ impl IpcState {
             .into_iter()
             .filter_map(|o| normalize_origin(&o))
             .collect();
-        let (initial_ctx, initial_plugins) = engine
+        let (initial_ctx, initial_plugins, initial_reader) = engine
             .try_lock()
             .ok()
-            .map(|eng| (Some(eng.snapshot_update_context()), Some(eng.plugins())))
-            .unwrap_or((None, None));
+            .map(|eng| {
+                (
+                    Some(eng.snapshot_update_context()),
+                    Some(eng.plugins()),
+                    Some(eng.local_reader_slot()),
+                )
+            })
+            .unwrap_or((None, None, None));
         let audio_proxy_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(12))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -136,6 +144,7 @@ impl IpcState {
             ws_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_WS)),
             update_ctx_cache: Arc::new(tokio::sync::RwLock::new(initial_ctx)),
             plugins: initial_plugins,
+            local_reader: initial_reader,
             audio_proxy_http,
         }
     }
@@ -532,6 +541,7 @@ async fn command_handler(
     let events = dispatch_command_with_cache(
         &state.engine,
         Some(&state.update_ctx_cache),
+        state.local_reader.as_ref(),
         cmd,
         true,
     )
@@ -836,6 +846,7 @@ async fn handle_ws_connection(socket: WebSocket, state: IpcState) {
                                 let replies = dispatch_command_with_cache(
                                     &state.engine,
                                     Some(&state.update_ctx_cache),
+                                    state.local_reader.as_ref(),
                                     cmd,
                                     false,
                                 )
@@ -889,17 +900,24 @@ pub async fn dispatch_command(
     cmd: ClientCommand,
     include_broadcast_events: bool,
 ) -> Vec<DaemonEvent> {
-    dispatch_command_with_cache(engine, None, cmd, include_broadcast_events).await
+    dispatch_command_with_cache(engine, None, None, cmd, include_broadcast_events).await
 }
 
 async fn dispatch_command_with_cache(
     engine: &Arc<Mutex<DaemonEngine>>,
     update_ctx_cache: Option<&Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>>,
+    local_reader: Option<&Arc<tokio::sync::RwLock<Option<crate::profile::LocalMessageReader>>>>,
     cmd: ClientCommand,
     include_broadcast_events: bool,
 ) -> Vec<DaemonEvent> {
-    let res =
-        dispatch_command_inner(engine, update_ctx_cache, cmd, include_broadcast_events).await;
+    let res = dispatch_command_inner(
+        engine,
+        update_ctx_cache,
+        local_reader,
+        cmd,
+        include_broadcast_events,
+    )
+    .await;
     match res {
         Ok(events) => events,
         Err(err) => vec![daemon_error_to_event(err)],
@@ -935,9 +953,30 @@ async fn acquire_update_ctx(
 async fn dispatch_command_inner(
     engine: &Arc<Mutex<DaemonEngine>>,
     update_ctx_cache: Option<&Arc<tokio::sync::RwLock<Option<crate::updater::UpdateExecutionContext>>>>,
+    local_reader: Option<&Arc<tokio::sync::RwLock<Option<crate::profile::LocalMessageReader>>>>,
     cmd: ClientCommand,
     include_broadcast: bool,
 ) -> Result<Vec<DaemonEvent>, DaemonError> {
+    // Fast lock-free SQLite message history read (~1 ms, NEVER waits on slow node syncs!)
+    if let ClientCommand::ListMessages {
+        scope_id,
+        channel_id,
+        include_secret,
+    } = &cmd
+        && let Some(slot) = local_reader
+        && let Some(reader) = slot.read().await.clone()
+    {
+        let now = unix_now();
+        let hydrated = reader
+            .read_hydrated_history(scope_id, channel_id, *include_secret, now)
+            .await?;
+        return Ok(vec![DaemonEvent::MessageHistory {
+            scope_id: scope_id.clone(),
+            channel_id: *channel_id,
+            messages: hydrated,
+        }]);
+    }
+
     // Long-running or latency-sensitive network commands execute completely outside
     // `Mutex<DaemonEngine>` so chat, voice, sync, and shutdown NEVER freeze during updates or
     // offline node probes.
@@ -2222,6 +2261,7 @@ async fn dispatch_locked_command(
             eng.profiles_mut()
                 .configure_secret_layer(&secret_password)
                 .await?;
+            eng.refresh_local_reader().await;
             Ok(vec![DaemonEvent::CommandOk {
                 command: "configure_secret_layer".into(),
             }])
@@ -2230,6 +2270,7 @@ async fn dispatch_locked_command(
             eng.profiles_mut()
                 .unlock_secret_layer(&secret_password)
                 .await?;
+            eng.refresh_local_reader().await;
             // Immediately process any deferred `Secret` P2P messages that arrived while locked!
             let _ = eng
                 .process_incoming_p2p_events(DEFAULT_DM_CHANNEL_ID)
@@ -2240,6 +2281,7 @@ async fn dispatch_locked_command(
         }
         ClientCommand::LockSecretLayer => {
             eng.profiles_mut().lock_secret_layer();
+            eng.refresh_local_reader().await;
             Ok(vec![DaemonEvent::CommandOk {
                 command: "lock_secret_layer".into(),
             }])

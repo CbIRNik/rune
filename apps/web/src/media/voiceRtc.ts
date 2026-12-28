@@ -31,6 +31,9 @@ export interface MusicTrackMeta {
   thumbnailUrl?: string | null;
   sourceUrl?: string;
   addedByName?: string;
+  /** Optimistic UI state while a YouTube URL is resolving in the background. */
+  resolving?: boolean;
+  error?: string;
 }
 
 export interface MusicRoomState {
@@ -1990,9 +1993,9 @@ export class VoiceRtcManager {
         this.clearSlotReconnectTimers(slot);
         this.unlockAudioPlayback();
       } else if (st === 'failed') {
-        this.scheduleIceRestart(slot, 600);
+        this.scheduleIceRestart(slot, 200);
       } else if (st === 'disconnected') {
-        this.scheduleIceRestart(slot, 3500);
+        this.scheduleIceRestart(slot, 1200);
       }
       this.emitSnapshot();
     };
@@ -2049,7 +2052,7 @@ export class VoiceRtcManager {
       );
     }
 
-    // Impolite peer initiates first offer; polite peer runs a 3.5s handshake watchdog
+    // Impolite peer initiates first offer; polite peer runs a fast 750ms handshake watchdog
     // in case the impolite peer's initial offer arrived before we joined!
     if (!slot.polite) {
       this.requestNegotiation(slot);
@@ -2066,19 +2069,43 @@ export class VoiceRtcManager {
             peerId,
             JSON.stringify({ kind: 'request_offer' } satisfies SignalEnvelope),
           );
-          // Fallback: if still no reply after 2.5s more, offer directly
+          // Fast fallback: if still no reply after 1.1s more, offer directly
           slot.handshakeWatchdog = window.setTimeout(() => {
             slot.handshakeWatchdog = null;
             if (!this.roomId || this.peers.get(peerId) !== slot) return;
             if (!slot.pc.remoteDescription && slot.pc.signalingState === 'stable') {
               this.requestNegotiation(slot);
             }
-          }, 2500);
+          }, 1100);
         }
-      }, 3000);
+      }, 750);
     }
 
     return slot;
+  }
+
+  /** Immediately triggers fast ICE restarts for all non-connected peers (e.g. on network recovery). */
+  public kickReconnectAll(): void {
+    if (!this.roomId) return;
+    for (const slot of this.peers.values()) {
+      const eff = effectiveConnectionState(slot.pc);
+      if (eff !== 'connected') {
+        slot.iceRestartCount = 0;
+        if (slot.disconnectTimer !== null) {
+          window.clearTimeout(slot.disconnectTimer);
+          slot.disconnectTimer = null;
+        }
+        if (!slot.polite) {
+          this.requestNegotiation(slot, true);
+        } else {
+          this.sendSignalFn(
+            this.roomId,
+            slot.peerId,
+            JSON.stringify({ kind: 'request_offer', iceRestart: true } satisfies SignalEnvelope),
+          );
+        }
+      }
+    }
   }
 
   private clearSlotReconnectTimers(slot: PeerSlot): void {
@@ -2094,7 +2121,7 @@ export class VoiceRtcManager {
   }
 
   private scheduleIceRestart(slot: PeerSlot, delayMs: number): void {
-    if (slot.iceRestartCount >= 4) return;
+    if (slot.iceRestartCount >= 10) return;
     if (slot.disconnectTimer !== null) return;
     slot.disconnectTimer = window.setTimeout(() => {
       slot.disconnectTimer = null;

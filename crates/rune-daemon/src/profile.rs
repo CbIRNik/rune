@@ -1231,6 +1231,17 @@ impl ProfileManager {
             .await
     }
 
+    pub fn local_message_reader(&self) -> Option<LocalMessageReader> {
+        let s = self.active.as_ref()?;
+        Some(LocalMessageReader {
+            storage: self.storage.clone(),
+            profile_id: s.profile_id,
+            my_id: s.identity.rune_id(),
+            dek: s.dek.clone(),
+            secret_key: s.secret_key.clone(),
+        })
+    }
+
     pub async fn read_decrypted_messages(
         &self,
         scope_id: &str,
@@ -1557,5 +1568,148 @@ impl ProfileManager {
             return self.storage.purge_profile_completely(row.profile_id).await;
         }
         Ok(false)
+    }
+}
+
+/// Lock-free snapshot of the active profile's read handle (SQLite pool + zeroized-on-drop keys)
+/// so `ListMessages` serves local chat history in ~1 ms even while slow network syncs hold `DaemonEngine`.
+#[derive(Clone)]
+pub struct LocalMessageReader {
+    storage: DaemonStorage,
+    profile_id: Uuid,
+    my_id: RuneId,
+    dek: DataEncryptionKey,
+    secret_key: Option<SecretLayerKey>,
+}
+
+impl LocalMessageReader {
+    pub async fn read_hydrated_history(
+        &self,
+        scope_id: &str,
+        channel_id: &ChannelId,
+        include_secret: bool,
+        now: i64,
+    ) -> Result<Vec<rune_proto::HydratedMessage>, DaemonError> {
+        let rows = self
+            .storage
+            .list_messages(self.profile_id, scope_id, channel_id)
+            .await?;
+        let mut msgs = Vec::with_capacity(rows.len());
+        for r in rows {
+            if r.is_deleted || r.expires_at.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            let body = if r.ciphertext.is_empty() {
+                String::new()
+            } else {
+                let aad = message_aad(
+                    AAD_LOCAL_MSG,
+                    &r.msg_id,
+                    &r.scope_id,
+                    &r.channel_id,
+                    &r.sender_pubkey,
+                    r.privacy_level,
+                );
+                let plain = self.dek.decrypt(&r.nonce, &r.ciphertext, &aad)?;
+                String::from_utf8(plain)
+                    .map_err(|_| DaemonError::InvalidState("invalid UTF-8 in message".into()))?
+            };
+            msgs.push(DecryptedLocalMessage {
+                msg_id: r.msg_id,
+                scope_id: r.scope_id,
+                channel_id: r.channel_id,
+                privacy_level: r.privacy_level,
+                sender_pubkey: r.sender_pubkey,
+                body,
+                created_at: r.created_at,
+                edited_at: r.edited_at,
+                is_deleted: r.is_deleted,
+                expires_at: r.expires_at,
+            });
+        }
+
+        if include_secret
+            && let Some(sk) = &self.secret_key
+            && let Ok(sec_rows) = self
+                .storage
+                .list_secret_messages(self.profile_id, scope_id, channel_id)
+                .await
+        {
+            for r in sec_rows {
+                if r.is_deleted || r.expires_at.is_some_and(|exp| exp <= now) {
+                    continue;
+                }
+                let body = if r.ciphertext.is_empty() {
+                    String::new()
+                } else {
+                    let aad = message_aad(
+                        AAD_SECRET_MSG,
+                        &r.msg_id,
+                        &r.scope_id,
+                        &r.channel_id,
+                        &r.sender_pubkey,
+                        PrivacyLevel::Secret,
+                    );
+                    let plain = sk.decrypt(&r.nonce, &r.ciphertext, &aad)?;
+                    String::from_utf8(plain).map_err(|_| {
+                        DaemonError::InvalidState("invalid UTF-8 in secret message".into())
+                    })?
+                };
+                msgs.push(DecryptedLocalMessage {
+                    msg_id: r.msg_id,
+                    scope_id: r.scope_id,
+                    channel_id: r.channel_id,
+                    privacy_level: PrivacyLevel::Secret,
+                    sender_pubkey: r.sender_pubkey,
+                    body,
+                    created_at: r.created_at,
+                    edited_at: r.edited_at,
+                    is_deleted: r.is_deleted,
+                    expires_at: r.expires_at,
+                });
+            }
+        }
+
+        let scope_receipts = self
+            .storage
+            .list_receipts_for_scope(self.profile_id, scope_id)
+            .await
+            .unwrap_or_default();
+        let mut receipt_map: std::collections::HashMap<MessageId, rune_proto::ReceiptStatus> =
+            std::collections::HashMap::new();
+        for r in scope_receipts {
+            if r.by_pubkey == self.my_id {
+                continue;
+            }
+            receipt_map
+                .entry(r.msg_id)
+                .and_modify(|cur| {
+                    if matches!(r.status, rune_proto::ReceiptStatus::Read) {
+                        *cur = rune_proto::ReceiptStatus::Read;
+                    }
+                })
+                .or_insert(r.status);
+        }
+
+        msgs.sort_by_key(|m| m.created_at);
+        Ok(msgs
+            .into_iter()
+            .map(|m| {
+                let receipt_status = receipt_map.get(&m.msg_id).copied();
+                rune_proto::HydratedMessage {
+                    msg_id: m.msg_id,
+                    scope_id: m.scope_id,
+                    channel_id: m.channel_id,
+                    privacy_level: m.privacy_level,
+                    sender: m.sender_pubkey,
+                    body: m.body,
+                    created_at: m.created_at,
+                    edited_at: m.edited_at,
+                    is_deleted: m.is_deleted,
+                    expires_at: m.expires_at,
+                    receipt_status,
+                }
+            })
+            .collect())
     }
 }

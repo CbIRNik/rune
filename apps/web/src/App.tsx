@@ -495,6 +495,62 @@ export const App: React.FC = () => {
   const [hideIpViaRelay, setHideIpViaRelay] = useState<boolean>(true);
   const [invisibleStatus, setInvisibleStatus] = useState<boolean>(false);
   const [openMusicDrawerSignal, setOpenMusicDrawerSignal] = useState<number>(0);
+  const [isVoiceFullscreen, setIsVoiceFullscreen] = useState<boolean>(false);
+  const lastAutoPublishedSigRef = useRef<string>('');
+  const prefetchedScopesRef = useRef<Set<string>>(new Set());
+
+  const handleToggleVoiceFullscreen = useCallback(() => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const root = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    const nativeEl = doc.fullscreenElement || doc.webkitFullscreenElement;
+    if (isVoiceFullscreen || nativeEl) {
+      setIsVoiceFullscreen(false);
+      if (nativeEl) {
+        if (typeof doc.exitFullscreen === 'function') {
+          void doc.exitFullscreen().catch(() => {});
+        } else if (typeof doc.webkitExitFullscreen === 'function') {
+          try {
+            doc.webkitExitFullscreen();
+          } catch {
+            // Ignore.
+          }
+        }
+      }
+      return;
+    }
+    setVoiceViewMode('room');
+    setMobilePane('chat');
+    setIsVoiceFullscreen(true);
+    try {
+      if (typeof root.requestFullscreen === 'function') {
+        void root.requestFullscreen().catch(() => {});
+      } else if (typeof root.webkitRequestFullscreen === 'function') {
+        root.webkitRequestFullscreen();
+      }
+    } catch {
+      // CSS `.stage-fullscreen` fallback remains active even if native fullscreen is unavailable.
+    }
+  }, [isVoiceFullscreen]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      if (!doc.fullscreenElement && !doc.webkitFullscreenElement) {
+        setIsVoiceFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange as EventListener);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange as EventListener);
+    };
+  }, []);
 
   const [localMusicState, setLocalMusicState] = useState<MusicRoomState | null>(null);
   const localMusicStateRef = useRef<MusicRoomState | null>(null);
@@ -533,7 +589,6 @@ export const App: React.FC = () => {
   useEffect(() => {
     musicAllowEveryonePrefRef.current = musicAllowEveryonePref;
   }, [musicAllowEveryonePref]);
-  const [musicResolving, setMusicResolving] = useState<boolean>(false);
   const [musicError, setMusicError] = useState<string | null>(null);
   const musicPlayerRef = useRef<RuneMusicPlayer | null>(null);
   const hostTrackUrlsRef = useRef<Map<string, { playUrl: string; isObjectUrl: boolean }>>(new Map());
@@ -1445,7 +1500,139 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [locked, mode, activeGuild, activeChannel, activeDm, activeGroup, secretUnlocked, daemonStatus]);
+  }, [
+    locked,
+    mode,
+    activeGuild?.id,
+    activeChannel?.id,
+    activeDm?.id,
+    activeDm?.peerRuneId,
+    activeDm?.chatType,
+    activeGroup?.id,
+    secretUnlocked,
+    daemonStatus,
+  ]);
+
+  // Eager lock-free chat history warm-up right after unlock so opening any recent chat renders in 0ms
+  useEffect(() => {
+    if (locked || !daemonClient.isConnected()) {
+      prefetchedScopesRef.current.clear();
+      return;
+    }
+    const targets: Array<{ wireScopeId: string; wireChannelId: string; uiScopeKey: string }> = [];
+    for (const dm of dmChats.slice(0, 10)) {
+      if (dm.chatType === 'super_secret' || !dm.peerRuneId || !isHex64(dm.peerRuneId)) continue;
+      if (prefetchedScopesRef.current.has(dm.id)) continue;
+      targets.push({
+        wireScopeId: dmWireScopeId(dm.peerRuneId, isUuid(dm.id) ? dm.id : null),
+        wireChannelId: DEFAULT_DM_CHANNEL_ID,
+        uiScopeKey: dm.id,
+      });
+    }
+    for (const grp of groups.slice(0, 6)) {
+      if (!isHex64(grp.id) || prefetchedScopesRef.current.has(grp.id)) continue;
+      targets.push({
+        wireScopeId: groupWireScopeId(grp.id),
+        wireChannelId: DEFAULT_DM_CHANNEL_ID,
+        uiScopeKey: grp.id,
+      });
+    }
+    if (activeGuild && isHex64(activeGuild.id)) {
+      for (const ch of activeGuild.channels.slice(0, 8)) {
+        if (!isUuid(ch.id) || prefetchedScopesRef.current.has(ch.id)) continue;
+        targets.push({
+          wireScopeId: guildWireScopeId(activeGuild.id),
+          wireChannelId: ch.id,
+          uiScopeKey: ch.id,
+        });
+      }
+    }
+    if (targets.length === 0) return;
+
+    let cancelled = false;
+    for (const tgt of targets) prefetchedScopesRef.current.add(tgt.uiScopeKey);
+    void Promise.all(
+      targets.map((tgt) =>
+        daemonClient
+          .sendCommand(
+            {
+              type: 'list_messages',
+              scope_id: tgt.wireScopeId,
+              channel_id: tgt.wireChannelId,
+              include_secret: secretUnlocked,
+            },
+            { silent: true, timeoutMs: 4000 },
+          )
+          .then((evs) => {
+            if (cancelled) return;
+            const hist = evs.find((e) => e.type === 'message_history');
+            if (hist && hist.type === 'message_history') {
+              const mapped = hydrateMessages(
+                hist.messages,
+                tgt.uiScopeKey,
+                currentUserRef.current.runeId,
+                currentUserRef.current.displayName,
+                contactsRef.current,
+                guildsRef.current,
+              );
+              setMessagesByScope((prev) => ({ ...prev, [tgt.uiScopeKey]: mapped }));
+            }
+          })
+          .catch(() => {
+            prefetchedScopesRef.current.delete(tgt.uiScopeKey);
+          }),
+      ),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [locked, daemonStatus, dmChats.length, groups.length, activeGuild?.id, secretUnlocked]);
+
+  // Automatic debounced publishing of profile edits (name / bio / avatar / privacy flag) to all nodes
+  useEffect(() => {
+    if (locked || !daemonClient.isConnected() || !isHex64(currentUser.runeId)) return;
+    const encodedBio = encodeBioWithAvatar(
+      currentUser.bio,
+      currentUser.avatarUrl,
+      privacyModesEnabled,
+    );
+    const sig = `${currentUser.runeId}|${currentUser.displayName}|${encodedBio}`;
+    if (!lastAutoPublishedSigRef.current) {
+      lastAutoPublishedSigRef.current = sig;
+      return;
+    }
+    if (lastAutoPublishedSigRef.current === sig) return;
+    const timer = window.setTimeout(() => {
+      lastAutoPublishedSigRef.current = sig;
+      const publishNodes = nodesRef.current
+        .map((n) => n.nodeEndpoint)
+        .filter((ep): ep is NodeEndpointWire => Boolean(ep));
+      void daemonClient
+        .sendCommand(
+          {
+            type: 'update_profile',
+            display_name: currentUserRef.current.displayName,
+            bio: encodeBioWithAvatar(
+              currentUserRef.current.bio,
+              currentUserRef.current.avatarUrl,
+              privacyModesEnabled,
+            ),
+            publish_to_nodes: publishNodes,
+          },
+          { silent: true, timeoutMs: 6000 },
+        )
+        .catch(() => {});
+    }, 1100);
+    return () => window.clearTimeout(timer);
+  }, [
+    locked,
+    daemonStatus,
+    currentUser.runeId,
+    currentUser.displayName,
+    currentUser.bio,
+    currentUser.avatarUrl,
+    privacyModesEnabled,
+  ]);
 
   // Load hybrid update settings & run one optional background check when unlocked
   useEffect(() => {
@@ -1905,12 +2092,12 @@ export const App: React.FC = () => {
           .sendCommand({ type: 'drain_p2p_inbox' }, { silent: true, timeoutMs: 5000 })
           .catch(() => {});
 
-        // Skip nodes currently known unreachable on most ticks (retry every ~30s)
+        // Retry previously unreachable external nodes aggressively (~4-5s) for rapid network recovery
         const externalNodes = nodesRef.current.filter(
           (n) =>
             n.nodeEndpoint &&
             !isLoopbackEndpoint(n.nodeEndpoint) &&
-            (n.reachable !== false || tickCounter % 12 === 0),
+            (n.reachable !== false || tickCounter % 2 === 0),
         );
 
         await Promise.all(
@@ -2058,9 +2245,16 @@ export const App: React.FC = () => {
       () => void syncTick(),
       joinedVoiceChannelId || outgoingCall ? 1400 : 2500,
     );
+    const onBrowserOnline = () => {
+      voiceRtcRef.current?.kickReconnectAll();
+      queryPresenceNow();
+      void syncTick();
+    };
+    window.addEventListener('online', onBrowserOnline);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      window.removeEventListener('online', onBrowserOnline);
     };
   }, [locked, mode, activeGuild, daemonStatus, joinedVoiceChannelId, outgoingCall, micMuted, deafened, applyGuildVoiceStates, toWireVoiceRoomId, queryPresenceNow]);
 
@@ -3360,6 +3554,22 @@ export const App: React.FC = () => {
       voiceLifecycleEpochRef.current += 1;
       joinedVoiceChannelIdRef.current = null;
       outgoingCallRef.current = null;
+      setIsVoiceFullscreen(false);
+      const fsDoc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+        webkitExitFullscreen?: () => Promise<void> | void;
+      };
+      if (fsDoc.fullscreenElement || fsDoc.webkitFullscreenElement) {
+        if (typeof fsDoc.exitFullscreen === 'function') {
+          void fsDoc.exitFullscreen().catch(() => {});
+        } else if (typeof fsDoc.webkitExitFullscreen === 'function') {
+          try {
+            fsDoc.webkitExitFullscreen();
+          } catch {
+            // Ignore.
+          }
+        }
+      }
 
       if (soloDmAutoCloseTimerRef.current !== null) {
         window.clearTimeout(soloDmAutoCloseTimerRef.current);
@@ -3851,6 +4061,7 @@ export const App: React.FC = () => {
     async (index: number, queue: MusicTrackMeta[], allowEveryone: boolean) => {
       if (index < 0 || index >= queue.length) return;
       const track = queue[index];
+      if (track.resolving) return;
       const entry = hostTrackUrlsRef.current.get(track.id);
       if (!entry) {
         setMusicError(
@@ -3944,13 +4155,60 @@ export const App: React.FC = () => {
 
   const resolveAndEnqueueYoutubeOnHost = useCallback(
     async (rawUrl: string, requesterName?: string) => {
-      setMusicResolving(true);
       setMusicError(null);
+      const pendingId = `pending-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      let optimisticTitle = rawUrl.trim();
+      try {
+        const u = new URL(rawUrl.trim());
+        const vid =
+          u.searchParams.get('v') ||
+          (u.hostname.includes('youtu.be') ? u.pathname.replace(/^\/+/, '').split('/')[0] : '');
+        optimisticTitle = vid ? `YouTube · ${vid}` : `${u.hostname}${u.pathname.slice(0, 28)}`;
+      } catch {
+        optimisticTitle = rawUrl.trim().slice(0, 40) || 'YouTube';
+      }
+
+      const placeholder: MusicTrackMeta = {
+        id: pendingId,
+        title: optimisticTitle,
+        author: locale === 'en' ? 'Loading…' : 'Загрузка…',
+        durationSec: 0,
+        source: 'youtube',
+        sourceUrl: rawUrl.trim(),
+        addedByName: requesterName ?? currentUserRef.current.displayName,
+        resolving: true,
+      };
+
+      // Optimistic non-blocking insertion: appears in queue immediately and never blocks new additions
+      const existing = localMusicStateRef.current;
+      if (!existing) {
+        publishHostMusicState({
+          seq: ++musicSeqRef.current,
+          hostPeerId: currentUserRef.current.runeId,
+          hostDisplayName: currentUserRef.current.displayName,
+          allowEveryoneControl: musicAllowEveryonePrefRef.current,
+          hostVolume: musicVolumeRef.current,
+          playing: false,
+          positionMs: 0,
+          updatedAtMs: Date.now(),
+          current: null,
+          queue: [placeholder],
+          currentIndex: -1,
+        });
+      } else {
+        publishHostMusicState({
+          ...existing,
+          seq: ++musicSeqRef.current,
+          updatedAtMs: Date.now(),
+          queue: [...existing.queue, placeholder],
+        });
+      }
+
       try {
         const resolved = await daemonClient.resolveAudioUrl(rawUrl);
         const playUrl = daemonClient.resolveAudioProxyFullUrl(resolved.proxy_path);
         const track: MusicTrackMeta = {
-          id: resolved.track_id,
+          id: `${resolved.track_id}-${Math.random().toString(16).slice(2, 5)}`,
           title: resolved.title,
           author: resolved.author,
           durationSec: resolved.duration_sec,
@@ -3959,15 +4217,60 @@ export const App: React.FC = () => {
           sourceUrl: resolved.source_url,
           addedByName: requesterName ?? currentUserRef.current.displayName,
         };
-        await enqueueResolvedOnHost(track, playUrl, false);
+        hostTrackUrlsRef.current.set(track.id, { playUrl, isObjectUrl: false });
+
+        const latest = localMusicStateRef.current;
+        if (!latest) {
+          await playHostQueueIndex(0, [track], musicAllowEveryonePrefRef.current);
+          return;
+        }
+        const pendingIdx = latest.queue.findIndex((t) => t.id === pendingId);
+        if (pendingIdx < 0) {
+          // User already removed this pending track while it was resolving.
+          hostTrackUrlsRef.current.delete(track.id);
+          return;
+        }
+        const nextQueue = latest.queue.map((t, i) => (i === pendingIdx ? track : t));
+        const shouldAutoPlay = !latest.current || latest.currentIndex < 0;
+        if (shouldAutoPlay) {
+          await playHostQueueIndex(pendingIdx, nextQueue, latest.allowEveryoneControl);
+        } else {
+          publishHostMusicState({
+            ...latest,
+            seq: ++musicSeqRef.current,
+            updatedAtMs: Date.now(),
+            queue: nextQueue,
+          });
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Не удалось загрузить трек с YouTube';
-        setMusicError(msg.replace(/^PLUGIN_NOT_INSTALLED:\s*/i, ''));
-      } finally {
-        setMusicResolving(false);
+        const cleanMsg = msg.replace(/^PLUGIN_NOT_INSTALLED:\s*/i, '');
+        setMusicError(cleanMsg);
+        notify(cleanMsg);
+        const latest = localMusicStateRef.current;
+        if (latest) {
+          const nextQueue = latest.queue.filter((t) => t.id !== pendingId);
+          if (nextQueue.length === 0) {
+            stopLocalMusicBroadcast();
+          } else {
+            const removedIdx = latest.queue.findIndex((t) => t.id === pendingId);
+            const nextCurIdx =
+              removedIdx >= 0 && removedIdx < latest.currentIndex
+                ? latest.currentIndex - 1
+                : latest.currentIndex;
+            publishHostMusicState({
+              ...latest,
+              seq: ++musicSeqRef.current,
+              updatedAtMs: Date.now(),
+              queue: nextQueue,
+              currentIndex: nextCurIdx,
+              current: nextCurIdx >= 0 ? (nextQueue[nextCurIdx] ?? null) : null,
+            });
+          }
+        }
       }
     },
-    [enqueueResolvedOnHost],
+    [locale, notify, playHostQueueIndex, publishHostMusicState, stopLocalMusicBroadcast],
   );
 
   const handleAddMusicUrl = useCallback(
@@ -7602,6 +7905,8 @@ export const App: React.FC = () => {
           setVoiceViewMode('room');
           setMobilePane('chat');
         }}
+        isVoiceFullscreen={isVoiceFullscreen}
+        onToggleVoiceFullscreen={handleToggleVoiceFullscreen}
         onLeaveVoice={() => leaveActiveVoiceRoom()}
         onToggleMic={handleToggleMic}
         onToggleDeafen={handleToggleDeafen}
@@ -7709,7 +8014,7 @@ export const App: React.FC = () => {
         onOpenCreateChannel={(kind) => setCreateChannelKind(kind)}
         onOpenGuildManage={() => setShowGuildManage(true)}
         onOpenProfile={() => setProfileOverlaySection('card')}
-        onOpenSettings={() => setProfileOverlaySection('privacy')}
+        onOpenSettings={() => setProfileOverlaySection('card')}
         onOpenMediaSettings={() => setProfileOverlaySection('media')}
       />
 
@@ -7760,11 +8065,12 @@ export const App: React.FC = () => {
         musicVolume={musicVolume}
         musicMuted={musicMuted}
         musicSyncHostVolume={musicSyncHostVolume}
-        musicResolving={musicResolving}
         musicError={musicError}
         youtubePlugin={youtubePlugin}
         pluginBusy={pluginBusyId !== null}
         openMusicDrawerSignal={openMusicDrawerSignal}
+        isVoiceFullscreen={isVoiceFullscreen}
+        onToggleVoiceFullscreen={handleToggleVoiceFullscreen}
         onInstallYoutubePlugin={() => {
           if (youtubePlugin) void handleInstallPlugin(youtubePlugin.id);
         }}
@@ -8055,24 +8361,6 @@ export const App: React.FC = () => {
             setProfileOverlaySection(null);
           }}
           onUpdateProfile={handleUpdateProfile}
-          onPublishProfileCard={() => {
-            if (daemonClient.isConnected()) {
-              const publishNodes = nodes
-                .map((n) => n.nodeEndpoint)
-                .filter((ep): ep is NodeEndpointWire => Boolean(ep));
-              void daemonClient.sendCommand({
-                type: 'update_profile',
-                display_name: currentUser.displayName,
-                bio: encodeBioWithAvatar(
-                  currentUser.bio,
-                  currentUser.avatarUrl,
-                  privacyModesEnabled,
-                ),
-                publish_to_nodes: publishNodes,
-              });
-            }
-            notify(t('toastProfilePublished'));
-          }}
           onAddDevice={handleAddDevice}
           onRevokeDevice={handleRevokeDevice}
           onToggleAntiSpyDefault={() =>

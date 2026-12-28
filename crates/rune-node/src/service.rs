@@ -175,6 +175,23 @@ pub fn verify_signed_request(
     Ok(RuneId(*pubkey))
 }
 
+/// Bounded RAM hot-cache for `rune-node` so repeated guild config, timeline polling, and
+/// mailbox polling hit memory in `< 0.1 ms` instead of hammering SQLite on every client tick.
+#[derive(Default)]
+struct NodeHotCache {
+    guild_configs: HashMap<GuildId, GuildConfig>,
+    /// Per-guild `(max_seq, suffix_envelopes)` cache (up to 256 latest envelopes per guild).
+    guild_envelopes: HashMap<GuildId, (u64, Vec<Envelope>)>,
+    /// Highest known mailbox `seq` per recipient for O(1) empty-delta short-circuit.
+    mailbox_max_seq: HashMap<RuneId, u64>,
+    /// Last Unix timestamp when expired TTL envelopes were shredded on read (throttled to 30s).
+    last_ttl_purge_at: i64,
+}
+
+const MAX_HOT_GUILDS: usize = 128;
+const MAX_HOT_ENVELOPES_PER_GUILD: usize = 256;
+const TTL_PURGE_READ_THROTTLE_SECS: i64 = 30;
+
 /// Transport-agnostic blind Delivery Service + Storage domain layer for `rune-node`.
 ///
 /// Reused by both the `axum` HTTP/WS API (Step 2) and the `iroh` QUIC handler (Step 3).
@@ -186,6 +203,7 @@ pub struct NodeService {
     hub: EventHub,
     ephemeral_relay: Arc<tokio::sync::Mutex<EphemeralRelayState>>,
     live_voice: Arc<tokio::sync::Mutex<LiveVoiceState>>,
+    hot_cache: Arc<tokio::sync::Mutex<NodeHotCache>>,
     release_cache: Option<Arc<ReleaseCache>>,
     trusted_release_keys: Arc<Vec<TrustedReleaseKey>>,
 }
@@ -204,6 +222,7 @@ impl NodeService {
             hub: EventHub::new(),
             ephemeral_relay: Arc::new(tokio::sync::Mutex::new(EphemeralRelayState::default())),
             live_voice: Arc::new(tokio::sync::Mutex::new(LiveVoiceState::default())),
+            hot_cache: Arc::new(tokio::sync::Mutex::new(NodeHotCache::default())),
             release_cache,
             trusted_release_keys: Arc::new(builtin_trusted_keys()),
         }
@@ -343,6 +362,15 @@ impl NodeService {
         }
 
         self.storage.put_guild_config(&config).await?;
+        {
+            let mut cache = self.hot_cache.lock().await;
+            if cache.guild_configs.len() >= MAX_HOT_GUILDS
+                && !cache.guild_configs.contains_key(&config.guild_id)
+            {
+                cache.guild_configs.clear();
+            }
+            cache.guild_configs.insert(config.guild_id, config.clone());
+        }
         self.hub
             .publish_guild(
                 &config.guild_id,
@@ -353,6 +381,21 @@ impl NodeService {
             )
             .await;
         Ok(config)
+    }
+
+    async fn load_guild_config_cached(&self, guild_id: &GuildId) -> Result<Option<GuildConfig>, NodeError> {
+        if let Some(hit) = self.hot_cache.lock().await.guild_configs.get(guild_id).cloned() {
+            return Ok(Some(hit));
+        }
+        let loaded = self.storage.get_latest_guild_config(guild_id).await?;
+        if let Some(ref cfg) = loaded {
+            let mut cache = self.hot_cache.lock().await;
+            if cache.guild_configs.len() >= MAX_HOT_GUILDS {
+                cache.guild_configs.clear();
+            }
+            cache.guild_configs.insert(*guild_id, cfg.clone());
+        }
+        Ok(loaded)
     }
 
     pub async fn get_latest_guild_config(
@@ -367,8 +410,7 @@ impl NodeService {
             self.ensure_not_tombstoned(u).await?;
         }
         let cfg = self
-            .storage
-            .get_latest_guild_config(guild_id)
+            .load_guild_config_cached(guild_id)
             .await?
             .ok_or_else(|| NodeError::NotFound("guild config not found".into()))?;
 
@@ -707,6 +749,22 @@ impl NodeService {
         to_store.created_at = now;
         let saved = self.storage.append_envelope(to_store).await?;
 
+        {
+            let mut cache = self.hot_cache.lock().await;
+            if let Some((max_seq, list)) = cache.guild_envelopes.get_mut(&saved.guild_id) {
+                if saved.seq == max_seq.saturating_add(1) {
+                    *max_seq = saved.seq;
+                    list.push(saved.clone());
+                    if list.len() > MAX_HOT_ENVELOPES_PER_GUILD {
+                        let excess = list.len() - MAX_HOT_ENVELOPES_PER_GUILD;
+                        list.drain(0..excess);
+                    }
+                } else {
+                    cache.guild_envelopes.remove(&saved.guild_id);
+                }
+            }
+        }
+
         self.hub
             .publish_guild(
                 &saved.guild_id,
@@ -730,8 +788,7 @@ impl NodeService {
         self.ensure_not_tombstoned(requester).await?;
 
         let cfg = self
-            .storage
-            .get_latest_guild_config(guild_id)
+            .load_guild_config_cached(guild_id)
             .await?
             .ok_or_else(|| NodeError::NotFound("guild not found".into()))?;
 
@@ -745,20 +802,73 @@ impl NodeService {
             return Err(NodeError::Forbidden("not a member of private guild".into()));
         }
 
-        // Automatically shred any expired TTL envelopes before serving timeline data.
+        // Throttle background TTL shredding on reads to once every 30s so polling hits RAM!
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let _ = self.storage.purge_expired_envelopes(now).await?;
+        let need_purge = {
+            let mut cache = self.hot_cache.lock().await;
+            if now.saturating_sub(cache.last_ttl_purge_at) >= TTL_PURGE_READ_THROTTLE_SECS {
+                cache.last_ttl_purge_at = now;
+                true
+            } else {
+                false
+            }
+        };
+        if need_purge {
+            let shredded = self.storage.purge_expired_envelopes(now).await?;
+            if shredded > 0 {
+                self.hot_cache.lock().await.guild_envelopes.clear();
+            }
+        }
 
-        self.storage.fetch_envelopes(guild_id, after_seq, limit).await
+        // Fast RAM hot-cache path for polling (`after_seq >= max_seq` or suffix inside hot cache)
+        {
+            let cache = self.hot_cache.lock().await;
+            if let Some((max_seq, list)) = cache.guild_envelopes.get(guild_id) {
+                if after_seq >= *max_seq {
+                    return Ok(Vec::new());
+                }
+                if let Some(first) = list.first()
+                    && (after_seq.saturating_add(1) >= first.seq || first.seq == 1)
+                {
+                    let slice: Vec<Envelope> = list
+                        .iter()
+                        .filter(|e| e.seq > after_seq)
+                        .take(limit as usize)
+                        .cloned()
+                        .collect();
+                    return Ok(slice);
+                }
+            }
+        }
+
+        let rows = self.storage.fetch_envelopes(guild_id, after_seq, limit).await?;
+        if after_seq == 0 && (rows.len() as u32) < limit {
+            let max_seq = rows.last().map(|e| e.seq).unwrap_or(0);
+            let mut cache = self.hot_cache.lock().await;
+            if cache.guild_envelopes.len() >= MAX_HOT_GUILDS {
+                cache.guild_envelopes.clear();
+            }
+            let suffix = if rows.len() > MAX_HOT_ENVELOPES_PER_GUILD {
+                rows[rows.len() - MAX_HOT_ENVELOPES_PER_GUILD..].to_vec()
+            } else {
+                rows.clone()
+            };
+            cache.guild_envelopes.insert(*guild_id, (max_seq, suffix));
+        }
+        Ok(rows)
     }
 
     /// Explicitly shreds expired TTL envelopes (also called on read and by background timers).
     pub async fn purge_expired_envelopes(&self, now: i64) -> Result<u64, NodeError> {
         self.ensure_storage_enabled()?;
-        self.storage.purge_expired_envelopes(now).await
+        let n = self.storage.purge_expired_envelopes(now).await?;
+        if n > 0 {
+            self.hot_cache.lock().await.guild_envelopes.clear();
+        }
+        Ok(n)
     }
 
     pub async fn delete_envelope(&self, del: EnvelopeDelete) -> Result<(), NodeError> {
@@ -787,6 +897,7 @@ impl NodeService {
                 del.deleted_at,
             )
             .await?;
+        self.hot_cache.lock().await.guild_envelopes.remove(&del.guild_id);
 
         self.hub
             .publish_guild(
@@ -1055,6 +1166,12 @@ impl NodeService {
             )
             .await;
 
+        self.hot_cache
+            .lock()
+            .await
+            .mailbox_max_seq
+            .insert(*recipient, seq);
+
         Ok(seq)
     }
 
@@ -1072,9 +1189,24 @@ impl NodeService {
                 "cannot fetch another user's mailbox".into(),
             ));
         }
-        self.storage
+        if let Some(&max_seq) = self.hot_cache.lock().await.mailbox_max_seq.get(recipient)
+            && after_seq >= max_seq
+        {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .storage
             .fetch_mailbox_messages(recipient, after_seq, limit)
-            .await
+            .await?;
+        if (rows.len() as u32) < limit {
+            let max_seq = rows.last().map(|r| r.seq).unwrap_or(after_seq);
+            let mut cache = self.hot_cache.lock().await;
+            if cache.mailbox_max_seq.len() >= 1024 {
+                cache.mailbox_max_seq.clear();
+            }
+            cache.mailbox_max_seq.insert(*recipient, max_seq);
+        }
+        Ok(rows)
     }
 
     pub async fn purge_mailbox(
@@ -1089,6 +1221,7 @@ impl NodeService {
                 "cannot purge another user's mailbox".into(),
             ));
         }
+        self.hot_cache.lock().await.mailbox_max_seq.remove(recipient);
         self.storage.purge_mailbox(recipient).await
     }
 

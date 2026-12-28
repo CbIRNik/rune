@@ -127,8 +127,8 @@ export const GuildRail: React.FC<GuildRailProps> = ({
         </div>
       </div>
 
-      <div className="rail-bottom" style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'center' }}>
-        {advancedMode && (
+      {advancedMode && (
+        <div className="rail-extra-bottom">
           <button
             type="button"
             className="icon-btn"
@@ -139,7 +139,10 @@ export const GuildRail: React.FC<GuildRailProps> = ({
             <Server size={15} color={externalNodesCount > 0 ? 'var(--gold-hover)' : undefined} />
             {externalNodesCount > 0 && <span className="mini-dot-badge" />}
           </button>
-        )}
+        </div>
+      )}
+
+      <div className="rail-bottom">
         <button
           type="button"
           className="icon-btn"

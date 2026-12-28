@@ -153,11 +153,12 @@ interface ChatHallProps {
   musicVolume: number;
   musicMuted: boolean;
   musicSyncHostVolume: boolean;
-  musicResolving: boolean;
   musicError: string | null;
   youtubePlugin: PluginStatusWire | null;
   pluginBusy: boolean;
   openMusicDrawerSignal?: number;
+  isVoiceFullscreen: boolean;
+  onToggleVoiceFullscreen: () => void;
   onInstallYoutubePlugin: () => void;
   onAddMusicUrl: (hostPeerId: string, url: string) => void;
   onAddLocalAudioFiles: (files: File[]) => void;
@@ -915,11 +916,12 @@ export const ChatHall: React.FC<ChatHallProps> = ({
   musicVolume,
   musicMuted,
   musicSyncHostVolume,
-  musicResolving,
   musicError,
   youtubePlugin,
   pluginBusy,
   openMusicDrawerSignal,
+  isVoiceFullscreen,
+  onToggleVoiceFullscreen,
   onInstallYoutubePlugin,
   onAddMusicUrl,
   onAddLocalAudioFiles,
@@ -1617,11 +1619,12 @@ export const ChatHall: React.FC<ChatHallProps> = ({
           musicVolume={musicVolume}
           musicMuted={musicMuted}
           musicSyncHostVolume={musicSyncHostVolume}
-          musicResolving={musicResolving}
           musicError={musicError}
           youtubePlugin={youtubePlugin}
           pluginBusy={pluginBusy}
           openMusicDrawerSignal={openMusicDrawerSignal}
+          isStageFullscreen={isVoiceFullscreen}
+          onToggleStageFullscreen={onToggleVoiceFullscreen}
           onInstallYoutubePlugin={onInstallYoutubePlugin}
           onAddMusicUrl={onAddMusicUrl}
           onAddLocalAudioFiles={onAddLocalAudioFiles}

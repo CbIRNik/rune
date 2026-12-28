@@ -3,7 +3,6 @@ import {
   Camera,
   Headphones,
   Mic,
-  RefreshCw,
   Sliders,
   Volume2,
   Waves,
@@ -32,7 +31,6 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
 }) => {
   const { locale, t } = useI18n();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
-  const [loadingDevices, setLoadingDevices] = useState(false);
 
   // Live microphone test state
   const [micTesting, setMicTesting] = useState(false);
@@ -60,7 +58,6 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
     ) {
       return;
     }
-    setLoadingDevices(true);
     try {
       if (requestLabels && typeof navigator.mediaDevices.getUserMedia === 'function') {
         try {
@@ -72,8 +69,8 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
       }
       const list = await navigator.mediaDevices.enumerateDevices();
       setDevices(list);
-    } finally {
-      setLoadingDevices(false);
+    } catch {
+      // Ignore transient enumeration errors.
     }
   }, []);
 
@@ -326,34 +323,15 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
 
   return (
     <div className="profile-section-view" key="media" style={{ maxWidth: 700 }}>
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          justifyContent: 'space-between',
-          gap: 12,
-        }}
-      >
-        <div>
-          <h1 className="profile-page-heading">
-            {locale === 'en' ? 'Voice & Video' : 'Голос и видео'}
-          </h1>
-          <p className="profile-page-lead" style={{ marginBottom: 20 }}>
-            {locale === 'en'
-              ? 'Select your microphone, headphones, camera, noise suppression, and audio/video codecs.'
-              : 'Выбор микрофона, наушников, камеры, шумоподавления и кодеков для звонков и голосовых.'}
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn-ghost"
-          style={{ height: 32, padding: '0 11px', fontSize: 12, flexShrink: 0 }}
-          disabled={loadingDevices}
-          onClick={() => void loadDevices(true)}
-        >
-          <RefreshCw size={12.5} className={loadingDevices ? 'spin-icon' : undefined} />
-          <span>{locale === 'en' ? 'Refresh devices' : 'Обновить'}</span>
-        </button>
+      <div>
+        <h1 className="profile-page-heading">
+          {locale === 'en' ? 'Voice & Video' : 'Голос и видео'}
+        </h1>
+        <p className="profile-page-lead" style={{ marginBottom: 20 }}>
+          {locale === 'en'
+            ? 'Select your microphone, headphones, camera, noise suppression, and audio/video codecs. Device lists update automatically.'
+            : 'Выбор микрофона, наушников, камеры, шумоподавления и кодеков. Список устройств обновляется автоматически.'}
+        </p>
       </div>
 
       {/* 1. Hardware devices */}

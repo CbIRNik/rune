@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Ban,
   Check,
@@ -17,6 +18,7 @@ import {
   MessagesSquare,
   Mic,
   MicOff,
+  Minimize2,
   MonitorUp,
   MoreHorizontal,
   Music,
@@ -35,6 +37,7 @@ import {
   Video,
   VideoOff,
   Volume2,
+  X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import {
@@ -52,6 +55,7 @@ import {
 import { ActiveChatMode } from './ChatHall';
 import { ContextMenu, ContextMenuState } from './ContextMenu';
 import { PrivacyIcon } from './PrivacyIcon';
+import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark } from './RuneEmblem';
 
 interface ChannelSidebarProps {
@@ -91,6 +95,8 @@ interface ChannelSidebarProps {
   onInviteToChannel: (channel: GuildChannel) => void;
   onOpenChannelSettings: (channel: GuildChannel) => void;
   onOpenVoiceRoom: () => void;
+  isVoiceFullscreen?: boolean;
+  onToggleVoiceFullscreen?: () => void;
   onLeaveVoice: () => void;
   onToggleMic: () => void;
   onToggleDeafen: () => void;
@@ -153,6 +159,8 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   onInviteToChannel,
   onOpenChannelSettings,
   onOpenVoiceRoom,
+  isVoiceFullscreen = false,
+  onToggleVoiceFullscreen,
   onLeaveVoice,
   onToggleMic,
   onToggleDeafen,
@@ -194,22 +202,27 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
   });
 
   const qosRef = useRef<HTMLDivElement | null>(null);
-  const miniProfileRef = useRef<HTMLDivElement | null>(null);
   const friendMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!showQosPopover && !showMiniProfile && !friendMenuId && !volumePeerId) return;
+    if (!showQosPopover && !friendMenuId && !volumePeerId) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (qosRef.current && !qosRef.current.contains(target)) setShowQosPopover(false);
-      if (miniProfileRef.current && !miniProfileRef.current.contains(target)) {
-        setShowMiniProfile(false);
-      }
       if (friendMenuRef.current && !friendMenuRef.current.contains(target)) setFriendMenuId(null);
     };
     window.addEventListener('mousedown', onDown);
     return () => window.removeEventListener('mousedown', onDown);
-  }, [showQosPopover, showMiniProfile, friendMenuId, volumePeerId]);
+  }, [showQosPopover, friendMenuId, volumePeerId]);
+
+  useEffect(() => {
+    if (!showMiniProfile) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowMiniProfile(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showMiniProfile]);
 
   const groupedChannels = useMemo(() => {
     const textChs = (guild?.channels ?? []).filter((c) => c.kind === 'text');
@@ -1185,7 +1198,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
         </>
       )}
 
-      {/* Discord-style Stacked Bottom Voice Connection + User Profile Dock */}
+      {/* Minimalist Seamless Voice Connection + Flush 58px User Profile Footer */}
       <div className="sidebar-bottom-dock">
         {joinedVoiceChannelId && (
           <div className="voice-dock-card" ref={qosRef}>
@@ -1196,12 +1209,10 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                 onClick={onOpenVoiceRoom}
                 title={locale === 'en' ? 'Open voice room' : 'Открыть голосовую комнату'}
               >
-                <span className="voice-dock-signal-badge" aria-hidden="true">
-                  <Signal size={14} color="var(--status-online)" />
-                </span>
+                <Signal size={14} color="var(--status-online)" style={{ flexShrink: 0 }} />
                 <div className="voice-dock-card-text">
                   <div className="voice-dock-card-status">
-                    {locale === 'en' ? 'Voice Connected' : 'Голосовая связь подключена'}
+                    {locale === 'en' ? 'Voice Connected' : 'Голосовая связь'}
                   </div>
                   <div className="voice-dock-card-sub">
                     {activeVoiceLabel ?? activeVoiceChannel?.name ?? t('voiceHallDefault')}
@@ -1272,11 +1283,25 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               </button>
               <button
                 type="button"
-                className="voice-dock-action-tile"
-                onClick={onOpenVoiceRoom}
-                title={locale === 'en' ? 'Open voice room' : 'Открыть комнату'}
+                className={`voice-dock-action-tile ${isVoiceFullscreen ? 'active' : ''}`}
+                onClick={() => {
+                  if (onToggleVoiceFullscreen) {
+                    onToggleVoiceFullscreen();
+                  } else {
+                    onOpenVoiceRoom();
+                  }
+                }}
+                title={
+                  isVoiceFullscreen
+                    ? locale === 'en'
+                      ? 'Exit fullscreen'
+                      : 'Свернуть экран'
+                    : locale === 'en'
+                      ? 'Fullscreen voice room'
+                      : 'Комната на весь экран'
+                }
               >
-                <Maximize2 size={14.5} />
+                {isVoiceFullscreen ? <Minimize2 size={14.5} /> : <Maximize2 size={14.5} />}
               </button>
             </div>
 
@@ -1402,86 +1427,11 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           </div>
         )}
 
-        <div className="user-footer" ref={miniProfileRef}>
-          {showMiniProfile && (
-            <div className="user-mini-profile-popover" role="dialog" aria-label={t('openProfileTitle')}>
-              <div className="mini-profile-head">
-                <div className="avatar-wrap">
-                  <AvatarMark
-                    name={currentUser.displayName}
-                    crystalSeed={currentUser.runeId}
-                    avatarUrl={currentUser.avatarUrl}
-                    size={44}
-                  />
-                  <span className={`status-dot ${invisibleStatus ? 'offline' : currentUser.status}`} />
-                </div>
-                <div className="mini-profile-ident">
-                  <div className="mini-profile-name">{currentUser.displayName}</div>
-                  <div className="mini-profile-title">
-                    {currentUser.title || (invisibleStatus ? (locale === 'en' ? 'Invisible' : 'Невидимый') : t('onlineShort'))}
-                  </div>
-                </div>
-              </div>
-
-              <div className="mini-profile-status-row">
-                <button
-                  type="button"
-                  className={`mini-status-opt ${!invisibleStatus ? 'active' : ''}`}
-                  onClick={() => onToggleInvisibleStatus?.(false)}
-                >
-                  <span className="status-dot-inline online" />
-                  <span>{locale === 'en' ? 'Online' : 'В сети'}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`mini-status-opt ${invisibleStatus ? 'active' : ''}`}
-                  onClick={() => onToggleInvisibleStatus?.(true)}
-                >
-                  <span className="status-dot-inline offline" />
-                  <span>{locale === 'en' ? 'Invisible' : 'Невидимый'}</span>
-                </button>
-              </div>
-
-              <div className="mini-profile-actions">
-                <button
-                  type="button"
-                  className="btn-ghost mini-profile-action-btn"
-                  onClick={() => {
-                    onCopyOwnRuneId?.();
-                    setCopiedId(true);
-                    window.setTimeout(() => setCopiedId(false), 1400);
-                  }}
-                >
-                  {copiedId ? <Check size={13} color="var(--gold-hover)" /> : <Copy size={13} />}
-                  <span>
-                    {copiedId
-                      ? locale === 'en'
-                        ? 'Copied'
-                        : 'Скопировано'
-                      : locale === 'en'
-                        ? 'Copy Rune ID'
-                        : 'Копировать ID'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="btn-primary mini-profile-action-btn"
-                  onClick={() => {
-                    setShowMiniProfile(false);
-                    onOpenProfile();
-                  }}
-                >
-                  <User size={13} />
-                  <span>{locale === 'en' ? 'Full profile' : 'Открыть профиль'}</span>
-                </button>
-              </div>
-            </div>
-          )}
-
+        <div className="user-footer">
           <button
             type="button"
             className={`user-footer-btn ${showMiniProfile ? 'active' : ''}`}
-            onClick={() => setShowMiniProfile((v) => !v)}
+            onClick={() => setShowMiniProfile(true)}
             title={t('openProfileTitle')}
           >
             <div className="avatar-wrap">
@@ -1489,7 +1439,7 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
                 name={currentUser.displayName}
                 crystalSeed={currentUser.runeId}
                 avatarUrl={currentUser.avatarUrl}
-                size={34}
+                size={32}
               />
               <span className={`status-dot ${invisibleStatus ? 'offline' : currentUser.status}`} />
             </div>
@@ -1506,38 +1456,42 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
           </button>
 
           <div className="user-footer-controls">
-            <button
-              type="button"
-              className={`user-dock-icon-btn ${effectiveMicMuted ? 'muted' : ''}`}
-              onClick={onToggleMic}
-              title={
-                effectiveMicMuted
-                  ? locale === 'en'
-                    ? 'Unmute microphone'
-                    : 'Включить микрофон'
-                  : locale === 'en'
-                    ? 'Mute microphone'
-                    : 'Выключить микрофон'
-              }
-            >
-              {effectiveMicMuted ? <MicOff size={15.5} /> : <Mic size={15.5} />}
-            </button>
-            <button
-              type="button"
-              className={`user-dock-icon-btn ${deafened ? 'muted' : ''}`}
-              onClick={onToggleDeafen}
-              title={
-                deafened
-                  ? locale === 'en'
-                    ? 'Undeafen audio'
-                    : 'Включить звук'
-                  : locale === 'en'
-                    ? 'Deafen audio'
-                    : 'Выключить звук'
-              }
-            >
-              {deafened ? <HeadphoneOff size={15.5} /> : <Headphones size={15.5} />}
-            </button>
+            {joinedVoiceChannelId && (
+              <>
+                <button
+                  type="button"
+                  className={`user-dock-icon-btn ${effectiveMicMuted ? 'muted' : ''}`}
+                  onClick={onToggleMic}
+                  title={
+                    effectiveMicMuted
+                      ? locale === 'en'
+                        ? 'Unmute microphone'
+                        : 'Включить микрофон'
+                      : locale === 'en'
+                        ? 'Mute microphone'
+                        : 'Выключить микрофон'
+                  }
+                >
+                  {effectiveMicMuted ? <MicOff size={15} /> : <Mic size={15} />}
+                </button>
+                <button
+                  type="button"
+                  className={`user-dock-icon-btn ${deafened ? 'muted' : ''}`}
+                  onClick={onToggleDeafen}
+                  title={
+                    deafened
+                      ? locale === 'en'
+                        ? 'Undeafen audio'
+                        : 'Включить звук'
+                      : locale === 'en'
+                        ? 'Deafen audio'
+                        : 'Выключить звук'
+                  }
+                >
+                  {deafened ? <HeadphoneOff size={15} /> : <Headphones size={15} />}
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="user-dock-icon-btn"
@@ -1547,11 +1501,160 @@ export const ChannelSidebar: React.FC<ChannelSidebarProps> = ({
               }}
               title={t('settingsTitle')}
             >
-              <Settings size={15.5} />
+              <Settings size={15} />
             </button>
           </div>
         </div>
       </div>
+
+      {showMiniProfile &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="modal-backdrop mini-profile-backdrop"
+            onClick={() => setShowMiniProfile(false)}
+          >
+            <div
+              className="mini-profile-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={t('openProfileTitle')}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mini-profile-banner">
+                <div className="mini-profile-crystal">
+                  <RuneCrystal3D
+                    seed={currentUser.runeId}
+                    cameraDistance={10.2}
+                    minDistance={8.4}
+                    interactive
+                    ariaLabel={`${t('crystalPersonalRelicTag')} — ${currentUser.displayName}`}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="mini-profile-close-btn"
+                  onClick={() => setShowMiniProfile(false)}
+                  aria-label={locale === 'en' ? 'Close' : 'Закрыть'}
+                >
+                  <X size={15} />
+                </button>
+                <div className="mini-profile-avatar-anchor">
+                  <div className="avatar-wrap">
+                    <AvatarMark
+                      name={currentUser.displayName}
+                      crystalSeed={currentUser.runeId}
+                      avatarUrl={currentUser.avatarUrl}
+                      size={64}
+                      ringColor="rgba(160, 132, 71, 0.42)"
+                    />
+                    <span
+                      className={`status-dot ${invisibleStatus ? 'offline' : currentUser.status}`}
+                      style={{ width: 13, height: 13, borderWidth: 2.5 }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="mini-profile-body">
+                <div className="mini-profile-ident">
+                  <div className="mini-profile-name">{currentUser.displayName}</div>
+                  <div className="mini-profile-subline">
+                    {currentUser.title && <span>{currentUser.title}</span>}
+                    {currentUser.title && <span>·</span>}
+                    <span>
+                      {invisibleStatus
+                        ? locale === 'en'
+                          ? 'Invisible'
+                          : 'Невидимый'
+                        : t('onlineShort')}
+                    </span>
+                    {currentUser.devices.length > 0 && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          {locale === 'en'
+                            ? `${currentUser.devices.length} device${currentUser.devices.length === 1 ? '' : 's'}`
+                            : `Устройств: ${currentUser.devices.length}`}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {currentUser.bio && <p className="mini-profile-bio">{currentUser.bio}</p>}
+
+                <div className="mini-profile-id-block">
+                  <div className="mini-profile-field-label">Rune ID</div>
+                  <div className="mini-profile-id-row">
+                    <code className="mini-profile-id-code">{currentUser.runeId}</code>
+                    <button
+                      type="button"
+                      className="btn-ghost mini-profile-copy-btn"
+                      onClick={() => {
+                        onCopyOwnRuneId?.();
+                        setCopiedId(true);
+                        window.setTimeout(() => setCopiedId(false), 1400);
+                      }}
+                      title={locale === 'en' ? 'Copy personal rune link' : 'Копировать ссылку-руну'}
+                    >
+                      {copiedId ? (
+                        <Check size={13.5} color="var(--gold-hover)" />
+                      ) : (
+                        <Copy size={13.5} />
+                      )}
+                      <span>
+                        {copiedId
+                          ? locale === 'en'
+                            ? 'Copied'
+                            : 'Скопировано'
+                          : locale === 'en'
+                            ? 'Copy'
+                            : 'Копировать'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mini-profile-status-row">
+                  <button
+                    type="button"
+                    className={`mini-status-opt ${!invisibleStatus ? 'active' : ''}`}
+                    onClick={() => onToggleInvisibleStatus?.(false)}
+                  >
+                    <span className="status-dot-inline online" />
+                    <span>{locale === 'en' ? 'Online' : 'В сети'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`mini-status-opt ${invisibleStatus ? 'active' : ''}`}
+                    onClick={() => onToggleInvisibleStatus?.(true)}
+                  >
+                    <span className="status-dot-inline offline" />
+                    <span>{locale === 'en' ? 'Invisible' : 'Невидимый'}</span>
+                  </button>
+                </div>
+
+                <div className="mini-profile-footer">
+                  <button
+                    type="button"
+                    className="btn-primary mini-profile-action-btn"
+                    onClick={() => {
+                      setShowMiniProfile(false);
+                      onOpenProfile();
+                    }}
+                  >
+                    <User size={14} />
+                    <span>
+                      {locale === 'en' ? 'Profile & Settings' : 'Открыть профиль и настройки'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </aside>
   );

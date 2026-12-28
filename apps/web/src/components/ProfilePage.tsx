@@ -126,7 +126,6 @@ interface ProfilePageProps {
   onLockProfile: () => void;
   onClose: () => void;
   onUpdateProfile: (patch: Partial<LocalProfile>) => void;
-  onPublishProfileCard: () => void;
   onAddDevice: (label: string, runeId: string) => void;
   onRevokeDevice: (deviceId: string) => void;
   onToggleAntiSpyDefault: () => void;
@@ -190,7 +189,6 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
   onLockProfile,
   onClose,
   onUpdateProfile,
-  onPublishProfileCard,
   onAddDevice,
   onRevokeDevice,
   onToggleAntiSpyDefault,
@@ -244,7 +242,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.19';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.20';
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -703,20 +701,9 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       }}
                     >
                       {locale === 'en'
-                        ? 'Each paired device automatically receives a unique cryptographic Device Rune derived from its hardware key.'
-                        : 'Для каждого привязанного устройства руна генерируется автоматически из его ключа и не может быть изменена вручную.'}
+                        ? 'Each paired device automatically receives a unique cryptographic Device Rune derived from its hardware key. Profile updates sync to friends automatically.'
+                        : 'Для каждого привязанного устройства руна генерируется автоматически. Изменения профиля синхронизируются с друзьями автоматически.'}
                     </div>
-                  </div>
-
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={onPublishProfileCard}
-                    >
-                      <Radio size={14} />
-                      <span>{t('publishProfileBtn')}</span>
-                    </button>
                   </div>
                 </div>
 

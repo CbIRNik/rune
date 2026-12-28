@@ -170,6 +170,8 @@ pub struct DaemonEngine {
     peer_addrs: HashMap<RuneId, EndpointAddr>,
     /// Rate-limits periodic `UserProfileCard` background fetches per `RuneId` (seconds).
     profile_fetch_ts: HashMap<RuneId, i64>,
+    /// Lock-free message history read handle shared with IPC so `ListMessages` never blocks on sync.
+    local_reader_slot: Arc<tokio::sync::RwLock<Option<crate::profile::LocalMessageReader>>>,
     /// IP-privacy safeguard (default `true`): never announce local/public `iroh` `SocketAddr`s
     /// to peers and never dial peer IPs directly — route all E2EE P2P control/DM frames strictly
     /// through `rune-node` RAM-only ephemeral relays.
@@ -205,6 +207,7 @@ impl DaemonEngine {
             voice_session_seq: 0,
             peer_addrs: HashMap::new(),
             profile_fetch_ts: HashMap::new(),
+            local_reader_slot: Arc::new(tokio::sync::RwLock::new(None)),
             hide_ip_relay_only: true,
             invisible_status: false,
             p2p_bind_addr,
@@ -220,6 +223,17 @@ impl DaemonEngine {
 
     pub fn plugins(&self) -> PluginManager {
         self.plugins.clone()
+    }
+
+    pub fn local_reader_slot(
+        &self,
+    ) -> Arc<tokio::sync::RwLock<Option<crate::profile::LocalMessageReader>>> {
+        Arc::clone(&self.local_reader_slot)
+    }
+
+    pub async fn refresh_local_reader(&self) {
+        let next = self.profiles.local_message_reader();
+        *self.local_reader_slot.write().await = next;
     }
 
     pub fn node_client(&self) -> NodeHttpClient {
@@ -616,10 +630,12 @@ impl DaemonEngine {
         .await;
         self.p2p = Some(Arc::new(p2p));
         self.p2p_rx = Some(rx);
+        self.refresh_local_reader().await;
         Ok(())
     }
 
     async fn stop_session_subsystems(&mut self) {
+        *self.local_reader_slot.write().await = None;
         self.mls = None;
         self.mls_groups.clear();
         self.mls_group_dms.clear();
@@ -5935,11 +5951,9 @@ impl DaemonEngine {
 
         let now = unix_now();
         let _ = self.profiles.storage().purge_expired_messages(pid, now).await?;
+        let (latest_cfg, mut node, _cfg_changed) = self.refresh_latest_guild_config(guild_id).await?;
 
-        let (latest_cfg, mut node, _cfg_changed) =
-            self.refresh_latest_guild_config(guild_id).await?;
-
-        // Best-effort publish own profile card + hydrate member profile cards (names, custom avatars, X25519 keys for /w).
+        // Best-effort publish own profile card + PARALLEL member profile card hydration (never stalls sync!).
         let my_last_pub = self.profile_fetch_ts.get(&my_id).copied().unwrap_or(0);
         if now.saturating_sub(my_last_pub) > 300 {
             self.profile_fetch_ts.insert(my_id, now);
@@ -5968,19 +5982,49 @@ impl DaemonEngine {
             };
             if let Some(c) = card_to_pub {
                 let _ = self.profiles.storage().save_user_profile(pid, &c).await;
-                let _ = self.node_client.put_user_profile(&node, &c, None).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    self.node_client.put_user_profile(&node, &c, None),
+                )
+                .await;
             }
         }
-        let mut fetched_count = 0usize;
+        let mut members_to_fetch = Vec::new();
         for member in latest_cfg.member_roles.keys() {
-            if *member == my_id || fetched_count >= 8 {
+            if *member == my_id || members_to_fetch.len() >= 8 {
                 continue;
             }
             let last_ts = self.profile_fetch_ts.get(member).copied().unwrap_or(0);
-            if now.saturating_sub(last_ts) > 60 {
+            if now.saturating_sub(last_ts) > 90 {
                 self.profile_fetch_ts.insert(*member, now);
-                fetched_count += 1;
-                if let Ok(Some(card)) = self.fetch_user_profile(&node, member).await {
+                members_to_fetch.push(*member);
+            }
+        }
+        if !members_to_fetch.is_empty() {
+            let client = self.node_client.clone();
+            let node_clone = node.clone();
+            let id_bytes = self
+                .profiles
+                .active_session()
+                .map(|s| s.identity.to_secret_bytes());
+            let futs = members_to_fetch.into_iter().map(|member| {
+                let c = client.clone();
+                let n = node_clone.clone();
+                let id_opt = id_bytes.map(IdentityKeyPair::from_secret_bytes);
+                async move {
+                    let res = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        c.get_user_profile(&n, &member, id_opt.as_ref(), None),
+                    )
+                    .await;
+                    (member, res)
+                }
+            });
+            for (_member, outcome) in join_all(futs).await {
+                if let Ok(Ok(Some(card))) = outcome
+                    && verify_user_profile_card(&card).is_ok()
+                {
+                    let _ = self.profiles.storage().save_user_profile(pid, &card).await;
                     let _ = self.events_tx.send(DaemonEvent::ProfileUpdated { card });
                 }
             }

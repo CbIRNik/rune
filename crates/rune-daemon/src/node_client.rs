@@ -79,7 +79,7 @@ struct ClaimKeyPackageDto {
     raw_key_package: Vec<u8>,
 }
 
-const UNREACHABLE_NODE_BACKOFF: Duration = Duration::from_secs(15);
+const UNREACHABLE_NODE_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Signed HTTP client for talking to any `rune-node` (`api_url`).
 #[derive(Clone)]
@@ -99,8 +99,8 @@ impl Default for NodeHttpClient {
 impl NodeHttpClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .connect_timeout(Duration::from_millis(2500))
-            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_millis(2000))
+            .timeout(Duration::from_secs(6))
             // Signed node API requests must NEVER silently follow HTTP redirects (prevents SSRF / credential forwarding).
             .redirect(redirect::Policy::none())
             .build()
