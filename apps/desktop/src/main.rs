@@ -790,6 +790,102 @@ fn run_sign_release_cmd(args: Vec<String>) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// Checks whether `url` belongs strictly to the embedded Rune local UI origin
+/// (blocking `file://`, `data:`, `blob:`, or lookalike prefixes like `http://127.0.0.1:8080.evil`).
+fn is_allowed_ui_url(url: &str, allowed_origin: &str) -> bool {
+    if url == allowed_origin {
+        return true;
+    }
+    url.strip_prefix(allowed_origin)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+}
+
+/// Enables WebRTC & MediaStream APIs in WebKitGTK and handles `permission-request` signals
+/// for microphone, camera, screen capture, and device enumeration on Linux/BSD.
+///
+/// Without this, WebKitGTK keeps `enable-media-stream` and `enable-webrtc` disabled by default
+/// and automatically denies every `WebKitUserMediaPermissionRequest` /
+/// `WebKitDeviceInfoPermissionRequest` with `NotAllowedError` (noticeable on Arch, Ubuntu, etc.).
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn configure_linux_webview_runtime(webview: &wry::WebView, allowed_ui_origin: String) {
+    use webkit2gtk::glib::prelude::{Cast, ObjectExt};
+    use webkit2gtk::{
+        DeviceInfoPermissionRequest, NotificationPermissionRequest, PermissionRequestExt,
+        SettingsExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebViewExt,
+    };
+    use wry::WebViewExtUnix;
+
+    let wk_view = webview.webview();
+
+    if let Some(settings) = wk_view.settings() {
+        settings.set_enable_media(true);
+        settings.set_enable_media_stream(true);
+        settings.set_enable_webrtc(true);
+        settings.set_enable_media_capabilities(true);
+        settings.set_enable_mediasource(true);
+        settings.set_media_playback_requires_user_gesture(false);
+        tracing::info!("enabled WebKitGTK media stream, WebRTC, and autoplay settings for Linux");
+    }
+
+    wk_view.connect_permission_request(move |view, request| {
+        let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+        if !is_allowed_ui_url(&uri, &allowed_ui_origin) {
+            tracing::warn!(
+                uri = %uri,
+                request_type = %request.type_().name(),
+                "denied WebKitGTK permission request from untrusted origin"
+            );
+            request.deny();
+            return true;
+        }
+
+        if let Some(media_req) = request.dynamic_cast_ref::<UserMediaPermissionRequest>() {
+            let audio = media_req.is_for_audio_device();
+            let video = media_req.is_for_video_device();
+            tracing::info!(
+                audio,
+                video,
+                uri = %uri,
+                "granted WebKitGTK user media permission request"
+            );
+            request.allow();
+            return true;
+        }
+
+        if request.is::<DeviceInfoPermissionRequest>() {
+            tracing::debug!(uri = %uri, "granted WebKitGTK device info permission request");
+            request.allow();
+            return true;
+        }
+
+        if request.is::<NotificationPermissionRequest>() {
+            tracing::debug!(uri = %uri, "granted WebKitGTK notification permission request");
+            request.allow();
+            return true;
+        }
+
+        // WebKitGTK 2.42+ emits `WebKitClipboardPermissionRequest` for async clipboard reads.
+        if request.type_().name() == "WebKitClipboardPermissionRequest" {
+            request.allow();
+            return true;
+        }
+
+        tracing::debug!(
+            request_type = %request.type_().name(),
+            uri = %uri,
+            "denied non-media WebKitGTK permission request"
+        );
+        request.deny();
+        true
+    });
+}
+
 fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
     let data_root = default_app_data_dir();
     let web_root = resolve_web_dist_dir()?;
@@ -817,8 +913,15 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)?;
 
-    let allowed_ui_prefix = format!("{allowed_ui_origin}/");
-    let allowed_ui_query = format!("{allowed_ui_origin}?");
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    let linux_allowed_origin = allowed_ui_origin.clone();
+
     let webview_builder = WebViewBuilder::new()
         .with_background_color((0, 0, 0, 255))
         .with_autoplay(true)
@@ -828,18 +931,15 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         .with_navigation_handler(move |url| {
             // Strictly prevent dropped files (`file://`), `data:`, `blob:`, or untrusted origins from
             // navigating the desktop WebView away from the embedded Rune SPA.
-            url == allowed_ui_origin
-                || url.starts_with(&allowed_ui_prefix)
-                || url.starts_with(&allowed_ui_query)
+            is_allowed_ui_url(&url, &allowed_ui_origin)
         })
         .with_new_window_req_handler(|url| {
             open_safe_external_url(&url);
             false
-        })
-        .with_url(&backend.ui_url);
+        });
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let webview = webview_builder.build(&window)?;
+    let webview = webview_builder.with_url(&backend.ui_url).build(&window)?;
 
     #[cfg(target_os = "macos")]
     configure_macos_webview_runtime(&webview);
@@ -851,7 +951,19 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         let vbox = window
             .default_vbox()
             .ok_or("failed to obtain GTK container for webview")?;
-        webview_builder.build_gtk(vbox)?
+        let wv = webview_builder.build_gtk(vbox)?;
+        // Configure WebKitGTK media/WebRTC settings and `permission-request` handler BEFORE
+        // loading the SPA so initial device enumeration and `getUserMedia` never race defaults.
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        configure_linux_webview_runtime(&wv, linux_allowed_origin);
+        wv.load_url(&backend.ui_url)?;
+        wv
     };
 
     let mut backend = Some(backend);
@@ -963,5 +1075,26 @@ fn main() {
     if let Err(err) = run_desktop_gui() {
         eprintln!("rune desktop error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_ui_url;
+
+    #[test]
+    fn allowed_ui_url_enforces_exact_origin_boundary() {
+        let origin = "http://127.0.0.1:43210";
+        assert!(is_allowed_ui_url("http://127.0.0.1:43210", origin));
+        assert!(is_allowed_ui_url("http://127.0.0.1:43210/", origin));
+        assert!(is_allowed_ui_url("http://127.0.0.1:43210/index.html?v=1", origin));
+        assert!(is_allowed_ui_url("http://127.0.0.1:43210?tab=voice", origin));
+        assert!(is_allowed_ui_url("http://127.0.0.1:43210#room", origin));
+
+        assert!(!is_allowed_ui_url("http://127.0.0.1:432100/", origin));
+        assert!(!is_allowed_ui_url("http://127.0.0.1:43210.evil.example/", origin));
+        assert!(!is_allowed_ui_url("https://evil.example/", origin));
+        assert!(!is_allowed_ui_url("file:///etc/passwd", origin));
+        assert!(!is_allowed_ui_url("", origin));
     }
 }

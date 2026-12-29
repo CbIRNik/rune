@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-VER="${RUNE_VERSION:-0.1.25}"
+VER="${RUNE_VERSION:-0.1.26}"
 SKIP_WEB_BUILD="${SKIP_WEB_BUILD:-0}"
 OUT_DIR="${ROOT_DIR}/dist"
 ANDROID_DIR="${ROOT_DIR}/apps/android"

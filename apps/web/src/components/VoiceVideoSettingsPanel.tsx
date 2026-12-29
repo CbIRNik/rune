@@ -131,7 +131,7 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
       return;
     }
     try {
-      const audioConstraints: MediaTrackConstraints = {
+      let audioConstraints: MediaTrackConstraints = {
         echoCancellation: false,
         noiseSuppression: settings.noiseSuppression !== 'off',
         autoGainControl: settings.autoGainControl,
@@ -140,10 +140,19 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
           ? { deviceId: { ideal: settings.audioInputId } }
           : {}),
       };
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: audioConstraints,
-        video: false,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraints,
+          video: false,
+        });
+      } catch {
+        // Fallback for Linux PipeWire/ALSA/WebKitGTK devices that reject explicit sampleRate/deviceId constraints.
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
+        });
+      }
       micStreamRef.current = stream;
       void loadDevices(false);
 
@@ -191,12 +200,13 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
         tick();
       }
       setMicTesting(true);
-    } catch {
+    } catch (err) {
       stopMicTest();
+      const detail = err instanceof Error ? `${err.name}${err.message ? `: ${err.message}` : ''}` : '';
       onNotify(
         locale === 'en'
-          ? 'Could not access microphone — check OS permissions'
-          : 'Нет доступа к микрофону — проверьте разрешения системы',
+          ? `Could not access microphone — check OS permissions${detail ? ` (${detail})` : ''}`
+          : `Нет доступа к микрофону — проверьте разрешения системы${detail ? ` (${detail})` : ''}`,
       );
     }
   };
@@ -207,16 +217,25 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          ...(settings.videoInputId && settings.videoInputId !== 'default'
-            ? { deviceId: { ideal: settings.videoInputId } }
-            : {}),
-        },
-        audio: false,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            ...(settings.videoInputId && settings.videoInputId !== 'default'
+              ? { deviceId: { ideal: settings.videoInputId } }
+              : {}),
+          },
+          audio: false,
+        });
+      } catch {
+        // Fallback for Linux V4L2/PipeWire/WebKitGTK cameras that reject explicit resolution/deviceId constraints.
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+      }
       camStreamRef.current = stream;
       setCamTesting(true);
       void loadDevices(false);
@@ -226,12 +245,13 @@ export const VoiceVideoSettingsPanel: React.FC<VoiceVideoSettingsPanelProps> = (
           void camVideoRef.current.play().catch(() => {});
         }
       }, 40);
-    } catch {
+    } catch (err) {
       stopCamTest();
+      const detail = err instanceof Error ? `${err.name}${err.message ? `: ${err.message}` : ''}` : '';
       onNotify(
         locale === 'en'
-          ? 'Could not access camera — check OS permissions'
-          : 'Нет доступа к камере — проверьте разрешения системы',
+          ? `Could not access camera — check OS permissions${detail ? ` (${detail})` : ''}`
+          : `Нет доступа к камере — проверьте разрешения системы${detail ? ` (${detail})` : ''}`,
       );
     }
   };

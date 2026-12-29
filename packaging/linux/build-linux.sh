@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-VERSION="${RUNE_VERSION:-0.1.25}"
+VERSION="${RUNE_VERSION:-0.1.26}"
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64) DEB_ARCH="amd64" ;;
@@ -78,6 +78,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Depends: libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
+Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-pipewire | gstreamer1.0-pulseaudio
 Maintainer: Rune Contributors <noreply@github.com>
 Homepage: https://github.com/CbIRNik/rune
 Description: Decentralized E2EE peer-to-peer messenger

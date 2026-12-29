@@ -36,5 +36,8 @@ muda = "0.16"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSString"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+webkit2gtk = { version = "=2.0.1", features = ["v2_38"] }
+
 [dev-dependencies]
 tempfile.workspace = true
