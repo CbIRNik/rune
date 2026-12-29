@@ -3,7 +3,6 @@ import {
   Check,
   Forward,
   Hash,
-  Lock,
   Search,
   Server,
   Users,
@@ -45,7 +44,7 @@ const GROUP_LEVELS: Array<Exclude<PrivacyLevel, 'super_secret'>> = [
 export const CreateGroupModal: React.FC<CreateGroupModalProps> = ({
   contacts,
   nodes,
-  privacyModesEnabled = true,
+  privacyModesEnabled = false,
   initialMemberIds,
   onClose,
   onCreateGroup,
@@ -249,13 +248,11 @@ interface SearchModalProps {
 export const SearchModal: React.FC<SearchModalProps> = ({
   messagesByScope,
   destinations,
-  secretUnlocked,
   onJumpToScope,
   onClose,
 }) => {
   const { t } = useI18n();
   const [query, setQuery] = useState('');
-  const [includeSecret, setIncludeSecret] = useState(false);
 
   const hits = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -266,7 +263,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
       if (!dest) continue;
       for (const msg of list) {
         if (msg.isSystem || !msg.body) continue;
-        if (msg.privacyLevel === 'secret' && (!secretUnlocked || !includeSecret)) continue;
+        if (msg.privacyLevel === 'secret') continue;
         if (
           msg.body.toLowerCase().includes(q) ||
           msg.senderName.toLowerCase().includes(q)
@@ -276,7 +273,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
       }
     }
     return results.slice(0, 30);
-  }, [query, messagesByScope, destinations, secretUnlocked, includeSecret]);
+  }, [query, messagesByScope, destinations]);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -302,24 +299,10 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           style={{
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'space-between',
+            justifyContent: 'flex-end',
             marginBottom: 12,
           }}
         >
-          <label
-            className="checkbox-row"
-            style={{ opacity: secretUnlocked ? 1 : 0.48 }}
-            title={secretUnlocked ? t('includeSecretUnlockedTitle') : t('includeSecretLockedTitle')}
-          >
-            <input
-              type="checkbox"
-              disabled={!secretUnlocked}
-              checked={includeSecret && secretUnlocked}
-              onChange={(e) => setIncludeSecret(e.target.checked)}
-            />
-            <span>{t('includeSecretLabel')}</span>
-            {!secretUnlocked && <Lock size={11.5} color="var(--text-faint)" />}
-          </label>
           <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
             {t('foundCount')}: {hits.length}
           </span>

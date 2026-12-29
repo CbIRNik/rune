@@ -26,7 +26,7 @@ const LEVELS: PrivacyLevel[] = ['common', 'shadow', 'secret', 'super_secret'];
 export const NewChatModal: React.FC<NewChatModalProps> = ({
   contacts,
   nodes,
-  privacyModesEnabled = true,
+  privacyModesEnabled = false,
   existingDmCountByPeer,
   initialPeerId,
   onClose,
@@ -326,7 +326,13 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             disabled={!selectedContact}
             onClick={handleCreate}
           >
-            {t('createChatBtn')}
+            {!privacyModesEnabled &&
+            selectedContact &&
+            (existingDmCountByPeer?.[selectedContact.id] ?? 0) > 0
+              ? locale === 'en'
+                ? 'Open chat'
+                : 'Открыть чат'
+              : t('createChatBtn')}
           </button>
         </div>
       </div>

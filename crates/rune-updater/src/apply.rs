@@ -76,6 +76,50 @@ pub fn backup_database_before_update(
     Ok(backup_path)
 }
 
+/// Securely overwrites and deletes all pre-update SQLite backup files (`<db>.pre-*.bak*`)
+/// during Duress / Account wipe so old encrypted snapshots never survive on disk.
+pub fn purge_database_backups(db_path: &Path) -> usize {
+    let Some(dir) = db_path.parent() else {
+        return 0;
+    };
+    let base = db_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("daemon.db");
+    let prefix = format!("{base}.pre-");
+    let mut removed = 0usize;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with(&prefix) && (name.ends_with(".bak") || name.ends_with(".bak.tmp")) {
+                // Overwrite file contents with zeros before unlinking.
+                if let Ok(meta) = fs::metadata(&path)
+                    && let Ok(mut f) = fs::OpenOptions::new().write(true).open(&path)
+                {
+                    use std::io::Write;
+                    let zeros = vec![0u8; 64 * 1024];
+                    let mut remaining = meta.len() as usize;
+                    while remaining > 0 {
+                        let chunk = remaining.min(zeros.len());
+                        if f.write_all(&zeros[..chunk]).is_err() {
+                            break;
+                        }
+                        remaining -= chunk;
+                    }
+                    let _ = f.sync_all();
+                }
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
 /// Inspects the running binary path to determine the swap target and detect macOS edge cases
 /// (App Translocation, running straight out of a read-only `.dmg` volume, or unwritable `/Applications`).
 pub fn detect_install_target() -> Result<InstallTargetInfo, UpdaterError> {
@@ -209,12 +253,23 @@ pub fn spawn_detached_updater(
     } else {
         format!("rune-apply-update-{pid}")
     };
-    let helper_path = std::env::temp_dir().join(helper_name);
+    // Create a private mode-0700 randomized temp directory (prevents `/tmp` symlink TOCTOU).
+    let helper_dir = tempfile::Builder::new()
+        .prefix("rune-updater-")
+        .rand_bytes(12)
+        .tempdir()?
+        .keep();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&helper_dir, fs::Permissions::from_mode(0o700));
+    }
+    let helper_path = helper_dir.join(helper_name);
     fs::copy(&current_exe, &helper_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o700));
     }
 
     let child = Command::new(&helper_path)
@@ -335,9 +390,15 @@ fn extract_codesign_team_id(app_path: &Path) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn apply_macos_dmg(dmg_path: &Path, target_app: &Path) -> Result<(), UpdaterError> {
-    let mount_point = std::env::temp_dir().join(format!("rune-dmg-mount-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&mount_point);
-    fs::create_dir_all(&mount_point)?;
+    let mount_dir = tempfile::Builder::new()
+        .prefix("rune-dmg-mount-")
+        .rand_bytes(12)
+        .tempdir()?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(mount_dir.path(), fs::Permissions::from_mode(0o700));
+    }
+    let mount_point = mount_dir.path().to_path_buf();
 
     let attach = Command::new("/usr/bin/hdiutil")
         .arg("attach")
@@ -472,9 +533,15 @@ fn find_app_bundle(mount_point: &Path) -> Option<PathBuf> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn apply_linux_archive(archive_path: &Path, target_dir: &Path) -> Result<(), UpdaterError> {
-    let staging = std::env::temp_dir().join(format!("rune-linux-stage-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
+    let stage_dir = tempfile::Builder::new()
+        .prefix("rune-linux-stage-")
+        .rand_bytes(12)
+        .tempdir()?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(stage_dir.path(), fs::Permissions::from_mode(0o700));
+    }
+    let staging = stage_dir.path().to_path_buf();
 
     let extract = Command::new("tar")
         .arg("-xzf")
@@ -545,28 +612,41 @@ fn apply_linux_archive(archive_path: &Path, target_dir: &Path) -> Result<(), Upd
 
 #[cfg(target_os = "windows")]
 fn apply_windows_zip(zip_path: &Path, target_dir: &Path) -> Result<(), UpdaterError> {
-    let staging = std::env::temp_dir().join(format!("rune-win-stage-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
+    let stage_dir = tempfile::Builder::new()
+        .prefix("rune-win-stage-")
+        .rand_bytes(12)
+        .tempdir()?;
+    let staging = stage_dir.path().to_path_buf();
 
-    let out = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                zip_path.display(),
-                staging.display()
-            ),
-        ])
+    // Prefer native `tar.exe` (zero shell parsing); fall back to PowerShell with `-LiteralPath`
+    // reading paths strictly from environment variables (eliminates PowerShell command injection).
+    let tar_ok = Command::new("tar.exe")
+        .arg("-xf")
+        .arg(zip_path)
+        .arg("-C")
+        .arg(&staging)
         .output()
-        .map_err(|e| UpdaterError::ApplyFailed(format!("Expand-Archive failed: {e}")))?;
-    if !out.status.success() {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(UpdaterError::ApplyFailed(format!(
-            "Expand-Archive failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !tar_ok {
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Expand-Archive -LiteralPath $env:RUNE_UPD_ZIP -DestinationPath $env:RUNE_UPD_STAGE -Force",
+            ])
+            .env("RUNE_UPD_ZIP", zip_path)
+            .env("RUNE_UPD_STAGE", &staging)
+            .output()
+            .map_err(|e| UpdaterError::ApplyFailed(format!("Expand-Archive failed: {e}")))?;
+        if !out.status.success() {
+            return Err(UpdaterError::ApplyFailed(format!(
+                "Expand-Archive failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
     }
 
     let src_root = find_extracted_root(&staging);

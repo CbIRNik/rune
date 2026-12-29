@@ -848,4 +848,378 @@ fn group_config_rbac_profile_card_knock_and_single_device_voice_transfer() {
     )
     .unwrap();
     assert!(tracker.apply(forged_vs).is_err());
+
+    // Old device leaving (`active = false`) even with higher seq MUST NOT evict transferred dev2!
+    let dev1_cert_again = sign_device_certificate(&owner, &dev1, "MacBook", 1_700_000_000).unwrap();
+    let old_dev_leave = sign_voice_state(
+        &dev1,
+        dev1_cert_again,
+        "voice:general",
+        5,
+        false,
+        false,
+        false,
+        false,
+        1_700_000_230,
+    )
+    .unwrap();
+    assert_eq!(
+        tracker.apply(old_dev_leave).unwrap(),
+        VoiceStateOutcome::StaleIgnored
+    );
+    assert_eq!(tracker.active_in_room("voice:general").len(), 1);
+    assert_eq!(
+        tracker.active_in_room("voice:general")[0].device_id,
+        dev2.device_id()
+    );
+}
+
+#[test]
+fn certified_mls_rejects_credential_spoofing_blind_commits_and_epoch_fork() {
+    use rune_core::mls::{MlsClient, validate_key_package_bytes};
+
+    let (s_owner, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_bob, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_eve, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let owner = s_owner.derive_identity_keypair().unwrap();
+    let bob = s_bob.derive_identity_keypair().unwrap();
+    let eve = s_eve.derive_identity_keypair().unwrap();
+
+    let owner_dev = DeviceKeyPair::generate();
+    let bob_dev = DeviceKeyPair::generate();
+    let eve_dev = DeviceKeyPair::generate();
+    let owner_cert = sign_device_certificate(&owner, &owner_dev, "OwnerMac", 100).unwrap();
+    let bob_cert = sign_device_certificate(&bob, &bob_dev, "BobMac", 100).unwrap();
+    let eve_cert = sign_device_certificate(&eve, &eve_dev, "EveMac", 100).unwrap();
+
+    let owner_mls = MlsClient::new_certified(&owner_dev, owner_cert).unwrap();
+    let bob_mls = MlsClient::new_certified(&bob_dev, bob_cert).unwrap();
+    let eve_mls = MlsClient::new_certified(&eve_dev, eve_cert).unwrap();
+
+    // 1. Unsigned spoofed BasicCredential claiming owner's RuneId is REJECTED at KeyPackage validation!
+    let spoofed_unsigned = MlsClient::new(owner.rune_id(), eve_dev.device_id()).unwrap();
+    let spoofed_kp = spoofed_unsigned.generate_key_package().unwrap();
+    assert!(validate_key_package_bytes(&spoofed_kp, Some(&owner.rune_id()), true).is_err());
+
+    // 2. Certified Eve KeyPackage is rejected when expected_rune_id is Bob!
+    let eve_kp = eve_mls.generate_key_package().unwrap();
+    assert!(validate_key_package_bytes(&eve_kp, Some(&bob.rune_id()), true).is_err());
+    let validated = validate_key_package_bytes(&eve_kp, Some(&eve.rune_id()), true).unwrap();
+    assert_eq!(validated.rune_id, eve.rune_id());
+
+    // 3. Stage + clear_pending_commit prevents epoch fork when network submit fails!
+    let mut owner_grp = owner_mls.create_group(b"certified-guild-1").unwrap();
+    let epoch_before = owner_grp.epoch().as_u64();
+    let bob_kp = bob_mls.generate_key_package().unwrap();
+    let _staged_bundle = owner_mls
+        .stage_add_members_checked(&mut owner_grp, &[(bob_kp.clone(), Some(bob.rune_id()))], true)
+        .unwrap();
+    assert_eq!(owner_grp.epoch().as_u64(), epoch_before);
+    owner_mls.clear_pending_commit(&mut owner_grp).unwrap();
+    assert_eq!(owner_grp.epoch().as_u64(), epoch_before);
+
+    // Now stage + merge succeeds cleanly.
+    let bob_kp2 = bob_mls.generate_key_package().unwrap();
+    let bundle = owner_mls
+        .stage_add_members_checked(&mut owner_grp, &[(bob_kp2, Some(bob.rune_id()))], true)
+        .unwrap();
+    let new_epoch = owner_mls.merge_pending_commit(&mut owner_grp).unwrap();
+    assert_eq!(new_epoch, epoch_before + 1);
+    let mut bob_grp = bob_mls.join_from_welcome(&bundle.welcome_bytes).unwrap();
+
+    // 4. Unauthorized member (Bob) attempting to kick Owner is blocked BEFORE merge by commit policy!
+    let malicious_kick = bob_mls
+        .stage_remove_member_by_rune_id(&mut bob_grp, &owner.rune_id())
+        .unwrap();
+    let owner_epoch_pre = owner_grp.epoch().as_u64();
+    let policy_res = owner_mls.process_incoming_with_policy(
+        &mut owner_grp,
+        &malicious_kick,
+        true,
+        |summary| {
+            assert_eq!(summary.removed_members.len(), 1);
+            assert_eq!(summary.removed_members[0].rune_id, owner.rune_id());
+            // Regular member Bob lacks KICK_BAN -> reject!
+            Err(CoreError::PermissionDenied("unauthorized MLS remove".into()))
+        },
+    );
+    assert!(matches!(policy_res, Err(CoreError::PermissionDenied(_))));
+    assert_eq!(
+        owner_grp.epoch().as_u64(),
+        owner_epoch_pre,
+        "rejected commit MUST NOT mutate group epoch!"
+    );
+}
+
+#[test]
+fn guild_and_group_genesis_cannot_be_forged_for_existing_id() {
+    use rune_core::{group::verify_group_config_chain, guild::verify_guild_config_chain};
+
+    let (s_owner, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_eve, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let owner = s_owner.derive_identity_keypair().unwrap();
+    let eve = s_eve.derive_identity_keypair().unwrap();
+
+    let (_gkp, mut v1) = create_genesis_guild_config(
+        &owner,
+        NewGuildParams {
+            name: "Legit".into(),
+            description: "".into(),
+            primary_node: test_node_endpoint(1),
+            backup_nodes: vec![],
+            auto_failover: false,
+            failover_timeout_secs: 0,
+            join_policy: JoinPolicy::Private,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 1024 * 1024,
+            now: 100,
+        },
+    )
+    .unwrap();
+    verify_guild_config_chain(&[v1.clone()]).unwrap();
+
+    // Eve tries to forge a genesis v1 for Owner's GuildId signing with Eve's own identity key -> REJECTED!
+    v1.owner_pubkey = eve.rune_id();
+    v1.signed_by = eve.rune_id();
+    let bytes = v1.canonical_signing_bytes().unwrap();
+    v1.signature = eve.sign(&bytes);
+    assert!(verify_genesis_guild_config(&v1).is_err());
+
+    // Same for GroupConfig genesis!
+    let (_grkp, mut gv1) = create_genesis_group_config(
+        &owner,
+        NewGroupParams {
+            name: "LegitGroup".into(),
+            avatar_ref: None,
+            chat_level: PrivacyLevel::Common,
+            primary_node: None,
+            initial_members: BTreeMap::new(),
+            now: 100,
+        },
+    )
+    .unwrap();
+    verify_group_config_chain(&[gv1.clone()]).unwrap();
+
+    gv1.owner_pubkey = eve.rune_id();
+    gv1.signed_by = eve.rune_id();
+    let gbytes = gv1.canonical_signing_bytes().unwrap();
+    gv1.signature = eve.sign(&gbytes);
+    assert!(verify_genesis_group_config(&gv1).is_err());
+}
+
+#[test]
+fn authenticated_mailbox_multidevice_wrap_e2ee_call_signal_and_double_ratchet_fs_pcs() {
+    use rune_core::{
+        dm_ratchet::{DmRatchetState, derive_initial_root_key},
+        outbox::{
+            open_authenticated_from_peer, open_authenticated_multi_device, open_call_signal_json,
+            seal_authenticated_for_devices, seal_authenticated_for_peer, seal_call_signal_json,
+        },
+    };
+
+    let (s_a, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_b, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_e, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let alice = s_a.derive_identity_keypair().unwrap();
+    let bob = s_b.derive_identity_keypair().unwrap();
+    let eve = s_e.derive_identity_keypair().unwrap();
+
+    let alice_dev = DeviceKeyPair::generate();
+    let bob_dev1 = DeviceKeyPair::generate();
+    let bob_dev2 = DeviceKeyPair::generate();
+    let alice_cert = sign_device_certificate(&alice, &alice_dev, "AliceMac", 100).unwrap();
+
+    // 1. Authenticated single-peer signcryption rejects spoofed sender & wrong context!
+    let sealed = seal_authenticated_for_peer(
+        &alice_dev,
+        alice_cert.clone(),
+        bob.rune_id(),
+        &bob_dev1.x25519_public(),
+        b"rune:v2:test",
+        b"msg-42",
+        b"authentic hello",
+    )
+    .unwrap();
+    let opened = open_authenticated_from_peer(
+        &bob_dev1,
+        &bob.rune_id(),
+        &alice.rune_id(),
+        b"rune:v2:test",
+        b"msg-42",
+        &sealed,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(opened.payload, b"authentic hello");
+    // Compromised node claiming sender = Eve fails AAD + signature check!
+    assert!(
+        open_authenticated_from_peer(
+            &bob_dev1,
+            &bob.rune_id(),
+            &eve.rune_id(),
+            b"rune:v2:test",
+            b"msg-42",
+            &sealed,
+            &[],
+        )
+        .is_err()
+    );
+    // Revoked sender device rejected!
+    assert!(
+        open_authenticated_from_peer(
+            &bob_dev1,
+            &bob.rune_id(),
+            &alice.rune_id(),
+            b"rune:v2:test",
+            b"msg-42",
+            &sealed,
+            &[alice_dev.device_id()],
+        )
+        .is_err()
+    );
+
+    // 2. Multi-device key-wrap supports 10+ devices with 1 ciphertext!
+    let mut extra_devs = vec![bob_dev1.x25519_public(), bob_dev2.x25519_public()];
+    for _ in 0..10 {
+        extra_devs.push(DeviceKeyPair::generate().x25519_public());
+    }
+    let multi = seal_authenticated_for_devices(
+        &alice_dev,
+        alice_cert.clone(),
+        bob.rune_id(),
+        &extra_devs,
+        b"rune:v2:mailbox",
+        b"msg-multi",
+        b"one ciphertext for 12 devices",
+    )
+    .unwrap();
+    assert_eq!(multi.key_wraps.len(), 12);
+    let m1 = open_authenticated_multi_device(
+        &bob_dev1,
+        &bob.rune_id(),
+        &alice.rune_id(),
+        b"rune:v2:mailbox",
+        b"msg-multi",
+        &multi,
+        &[],
+    )
+    .unwrap();
+    let m2 = open_authenticated_multi_device(
+        &bob_dev2,
+        &bob.rune_id(),
+        &alice.rune_id(),
+        b"rune:v2:mailbox",
+        b"msg-multi",
+        &multi,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(m1.payload, b"one ciphertext for 12 devices");
+    assert_eq!(m2.payload, b"one ciphertext for 12 devices");
+
+    // 3. E2EE Call Signaling hides SDP/ICE and binds room_id + sender!
+    let wire_sdp = seal_call_signal_json(
+        &alice_dev,
+        alice_cert,
+        bob.rune_id(),
+        &[bob_dev1.x25519_public(), bob_dev2.x25519_public()],
+        "voice:dm:rand-room-xyz",
+        r#"{"kind":"offer","sdp":"v=0\r\na=fingerprint:sha-256 AA:BB"}"#,
+    )
+    .unwrap();
+    assert!(!wire_sdp.contains("fingerprint"));
+    let dec_sdp = open_call_signal_json(
+        &bob_dev2,
+        &bob.rune_id(),
+        &alice.rune_id(),
+        "voice:dm:rand-room-xyz",
+        &wire_sdp,
+        &[],
+    )
+    .unwrap();
+    assert!(dec_sdp.contains("a=fingerprint:sha-256 AA:BB"));
+    // Cross-room replay rejected!
+    assert!(
+        open_call_signal_json(
+            &bob_dev2,
+            &bob.rune_id(),
+            &alice.rune_id(),
+            "voice:dm:different-room",
+            &wire_sdp,
+            &[],
+        )
+        .is_err()
+    );
+
+    // 4. Double Ratchet DM: FS, PCS, out-of-order delivery, tampered packet isolation, and burn!
+    let (bob_init_sec, bob_init_pub) = DmRatchetState::generate_ephemeral_secret();
+    let shared_dh = alice_dev.diffie_hellman(&bob_dev1.x25519_public());
+    let shared_root = derive_initial_root_key(&shared_dh, b"dm:alice-bob").unwrap();
+    let mut r_alice = DmRatchetState::init_initiator(&shared_root, bob_init_pub).unwrap();
+    let mut r_bob = DmRatchetState::init_responder(&shared_root, bob_init_sec);
+
+    let aad = b"dm:chat-1";
+    let c1 = r_alice.encrypt(b"msg 1", aad).unwrap();
+    let c2 = r_alice.encrypt(b"msg 2 (out of order)", aad).unwrap();
+
+    // Deliver c2 BEFORE c1 -> Bob skips msg 0, decrypts c2, then decrypts c1!
+    assert_eq!(r_bob.decrypt(&c2, aad).unwrap(), b"msg 2 (out of order)");
+    assert_eq!(r_bob.decrypt(&c1, aad).unwrap(), b"msg 1");
+    // Replaying c1 fails (Forward Secrecy: skipped key deleted after single use!).
+    assert!(r_bob.decrypt(&c1, aad).is_err());
+
+    // Bob replies -> triggers DH ratchet step (Post-Compromise Security)!
+    let r1 = r_bob.encrypt(b"bob reply", aad).unwrap();
+    assert_eq!(r_alice.decrypt(&r1, aad).unwrap(), b"bob reply");
+    let c3 = r_alice.encrypt(b"alice after pcs", aad).unwrap();
+    assert_eq!(r_bob.decrypt(&c3, aad).unwrap(), b"alice after pcs");
+
+    // Tampered ciphertext does NOT corrupt Bob's live ratchet state!
+    let mut bad = r_alice.encrypt(b"msg 4", aad).unwrap();
+    let good = bad.clone();
+    bad.ciphertext[0] ^= 0xff;
+    assert!(r_bob.decrypt(&bad, aad).is_err());
+    assert_eq!(r_bob.decrypt(&good, aad).unwrap(), b"msg 4");
+
+    // Tampered packet targeting an out-of-order SKIPPED key MUST NOT destroy the skipped key!
+    let delayed = r_alice.encrypt(b"delayed msg 5", aad).unwrap();
+    let newer = r_alice.encrypt(b"msg 6 arrives first", aad).unwrap();
+    assert_eq!(r_bob.decrypt(&newer, aad).unwrap(), b"msg 6 arrives first");
+    let mut forged_delayed = delayed.clone();
+    forged_delayed.ciphertext[0] ^= 0xaa;
+    assert!(r_bob.decrypt(&forged_delayed, aad).is_err());
+    // Legitimate delayed msg 5 MUST still decrypt after forged attempt!
+    assert_eq!(r_bob.decrypt(&delayed, aad).unwrap(), b"delayed msg 5");
+
+    r_bob.burn();
+    assert!(r_bob.encrypt(b"after burn", aad).is_err());
+
+    // 5. MLS GroupInfo structural validation rejects garbage, wrong guild_id, and wrong epoch!
+    use rune_core::mls::{MlsClient, validate_group_info_bytes};
+    let alice_cert2 = sign_device_certificate(&alice, &alice_dev, "AliceMac", 100).unwrap();
+    let mls_a = MlsClient::new_certified(&alice_dev, alice_cert2).unwrap();
+    let grp = mls_a.create_group(b"guild-group-info-check").unwrap();
+    let gi = mls_a.export_group_info(&grp).unwrap();
+    assert!(validate_group_info_bytes(&gi, b"guild-group-info-check", 0).is_ok());
+    assert!(validate_group_info_bytes(b"not-valid-group-info", b"guild-group-info-check", 0).is_err());
+    assert!(validate_group_info_bytes(&gi, b"wrong-guild-id", 0).is_err());
+    assert!(validate_group_info_bytes(&gi, b"guild-group-info-check", 999).is_err());
+
+    // 6. VoiceRoomTracker::mark_disconnected removes ONLY matching (room_id, device_id)!
+    let mut vt = VoiceRoomTracker::new();
+    let b_c1 = sign_device_certificate(&bob, &bob_dev1, "Bob1", 100).unwrap();
+    let b_c2 = sign_device_certificate(&bob, &bob_dev2, "Bob2", 100).unwrap();
+    let vs1 = sign_voice_state(&bob_dev1, b_c1, "voice:roomA", 1, true, false, false, false, 100).unwrap();
+    let vs2 = sign_voice_state(&bob_dev2, b_c2, "voice:roomA", 2, true, false, false, false, 101).unwrap();
+    vt.apply(vs1).unwrap();
+    assert_eq!(vt.apply(vs2).unwrap(), VoiceStateOutcome::TransferredFromOtherDevice);
+    // Disconnect from old dev1 MUST NOT evict transferred dev2!
+    assert!(vt.mark_disconnected("voice:roomA", &bob.rune_id(), &bob_dev1.device_id(), 102).is_none());
+    assert_eq!(vt.active_in_room("voice:roomA").len(), 1);
+    // Disconnect from wrong room MUST NOT evict dev2!
+    assert!(vt.mark_disconnected("voice:roomB", &bob.rune_id(), &bob_dev2.device_id(), 102).is_none());
+    // Disconnect from active (roomA, dev2) succeeds cleanly!
+    let dep = vt.mark_disconnected("voice:roomA", &bob.rune_id(), &bob_dev2.device_id(), 103).unwrap();
+    assert!(!dep.active);
+    assert!(vt.active_in_room("voice:roomA").is_empty());
 }

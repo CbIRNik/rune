@@ -230,10 +230,11 @@ async fn iroh_quic_zero_n0_relay_direct_rpc_chunked_blobs_and_tombstone() {
         QuicResponse::MailboxSeq(1)
     ));
 
-    // Reassemble via 3 resumable chunk fetches.
+    // Reassemble via 3 resumable chunk fetches (authenticated as private guild member Alice!).
     let mut reassembled = Vec::new();
     let mut offset = 0u64;
     loop {
+        let dl_auth = QuicAuth::sign(&alice, "download_blob_chunk", enc_blob.blob_id.0.as_bytes(), now_secs());
         match send_quic_request(
             &client_ep,
             server_addr.clone(),
@@ -241,7 +242,7 @@ async fn iroh_quic_zero_n0_relay_direct_rpc_chunked_blobs_and_tombstone() {
                 blob_id: enc_blob.blob_id,
                 offset,
                 len: 128 * 1024,
-                auth: None,
+                auth: Some(dl_auth),
                 ticket: None,
             },
             max_frame,

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
 use rune_proto::{
     ExternalBlobRef, GroupConfig, GroupId, GroupPermissions, Hash32, NodeEndpoint, PrivacyLevel,
@@ -30,6 +30,11 @@ impl GroupKeyPair {
     pub fn group_id(&self) -> GroupId {
         let sk = SigningKey::from_bytes(&self.secret);
         GroupId(PublicKeyBytes(sk.verifying_key().to_bytes()))
+    }
+
+    pub fn sign(&self, message: &[u8]) -> SignatureBytes {
+        let sk = SigningKey::from_bytes(&self.secret);
+        SignatureBytes(sk.sign(message).to_bytes())
     }
 }
 
@@ -74,7 +79,9 @@ pub fn create_genesis_group_config(
         signature: SignatureBytes([0u8; 64]),
     };
     let signing_bytes = cfg.canonical_signing_bytes()?;
-    cfg.signature = owner.sign(&signing_bytes);
+    // Genesis v1 is signed by `GroupKeyPair` whose public key IS `cfg.group_id`,
+    // cryptographically proving ownership of `group_id` and preventing genesis forgery.
+    cfg.signature = kp.sign(&signing_bytes);
     Ok((kp, cfg))
 }
 
@@ -93,7 +100,12 @@ pub fn verify_genesis_group_config(cfg: &GroupConfig) -> Result<(), CoreError> {
     }
     if cfg.signed_by != cfg.owner_pubkey {
         return Err(CoreError::GuildConfigInvalid(
-            "group genesis must be signed by owner_pubkey".into(),
+            "group genesis must declare owner_pubkey as signed_by".into(),
+        ));
+    }
+    if !cfg.is_member(&cfg.owner_pubkey) {
+        return Err(CoreError::GuildConfigInvalid(
+            "group genesis owner must be a member".into(),
         ));
     }
     if matches!(cfg.chat_level, PrivacyLevel::SuperSecret) {
@@ -102,7 +114,21 @@ pub fn verify_genesis_group_config(cfg: &GroupConfig) -> Result<(), CoreError> {
         ));
     }
     let signing_bytes = cfg.canonical_signing_bytes()?;
-    verify_ed25519(&cfg.owner_pubkey.0, &signing_bytes, &cfg.signature)
+    verify_ed25519(&cfg.group_id.0, &signing_bytes, &cfg.signature)
+}
+
+/// Verifies a complete `GroupConfig` hash-chain starting from genesis version 1.
+pub fn verify_group_config_chain(chain: &[GroupConfig]) -> Result<&GroupConfig, CoreError> {
+    let first = chain.first().ok_or_else(|| {
+        CoreError::GuildConfigInvalid("empty GroupConfig chain".into())
+    })?;
+    verify_genesis_group_config(first)?;
+    let mut prev = first;
+    for next in &chain[1..] {
+        verify_group_config_transition(prev, next)?;
+        prev = next;
+    }
+    Ok(prev)
 }
 
 /// Signs the next version of a `GroupConfig`, enforcing exact owner / delegated member permissions

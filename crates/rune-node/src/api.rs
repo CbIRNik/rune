@@ -1,11 +1,11 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, Path as AxumPath, Query, State,
@@ -44,6 +44,11 @@ pub const HEADER_NONCE: &str = "x-rune-nonce";
 pub const HEADER_SIGNATURE_V2: &str = "x-rune-signature-v2";
 pub const HEADER_ACCESS_TICKET: &str = "x-rune-access-ticket";
 
+/// Unforgeable Axum request extension inserted exclusively by `verify_v2_auth_and_replay_with_limit`
+/// AFTER Ed25519 query-bound v2 signature & replay-nonce verification succeeds.
+#[derive(Clone, Copy, Debug)]
+struct VerifiedV2Auth(RuneId);
+
 /// Builds the complete `axum::Router` for `rune-node`.
 pub fn build_router(service: NodeService) -> Router {
     let cfg = service.config();
@@ -64,11 +69,19 @@ pub fn build_router(service: NodeService) -> Router {
 
     let blob_upload_route = Router::new()
         .route("/v1/guilds/{guild_id}/blobs/{blob_id}", put(upload_blob))
-        .layer(DefaultBodyLimit::max(max_blob_body));
+        .layer(DefaultBodyLimit::max(max_blob_body))
+        .layer(axum::middleware::from_fn_with_state(
+            (service.clone(), max_blob_body),
+            verify_v2_auth_and_replay_with_limit,
+        ));
 
     let release_upload_route = Router::new()
         .route("/v1/updates/artifacts/{blake3}", put(put_release_artifact))
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024));
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            (service.clone(), 128 * 1024 * 1024),
+            verify_v2_auth_and_replay_with_limit,
+        ));
 
     let ws_route = Router::new()
         .route("/v1/ws", get(ws_upgrade))
@@ -151,8 +164,8 @@ pub fn build_router(service: NodeService) -> Router {
         .route("/v1/updates/artifacts/{blake3}", get(get_release_artifact_chunk))
         .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT))
         .layer(axum::middleware::from_fn_with_state(
-            service.clone(),
-            verify_v2_auth_and_replay_middleware,
+            (service.clone(), DEFAULT_JSON_BODY_LIMIT),
+            verify_v2_auth_and_replay_with_limit,
         ))
         .merge(blob_upload_route)
         .merge(release_upload_route)
@@ -161,35 +174,38 @@ pub fn build_router(service: NodeService) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
-/// Middleware enforcing query-bound v2 signatures + anti-replay nonce tracking whenever a client
-/// attaches `x-rune-nonce` (backwards-compatible with v1 clients during rolling upgrades).
-async fn verify_v2_auth_and_replay_middleware(
-    State(service): State<NodeService>,
+/// Middleware enforcing query-bound v2 signatures + anti-replay nonce tracking across ALL routes
+/// (including `/v1/guilds/{id}/blobs/{bid}`). Supports pure-v2 clients (no legacy v1 header needed)
+/// so MITMs cannot downgrade v2 clients to v1.
+async fn verify_v2_auth_and_replay_with_limit(
+    State((service, body_limit)): State<(NodeService, usize)>,
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    if !req.headers().contains_key(HEADER_NONCE) {
+    let has_nonce = req.headers().contains_key(HEADER_NONCE);
+    let has_sig_v2 = req.headers().contains_key(HEADER_SIGNATURE_V2);
+    if !has_nonce && !has_sig_v2 {
         return next.run(req).await;
     }
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let method = parts.method.as_str().to_string();
     let path_and_query = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| parts.uri.path().to_string());
-    let collected = match axum::body::to_bytes(body, DEFAULT_JSON_BODY_LIMIT).await {
+    let collected = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(_) => {
             return ApiError::from(NodeError::BlobTooLarge {
-                size: (DEFAULT_JSON_BODY_LIMIT as u64) + 1,
-                max_allowed: DEFAULT_JSON_BODY_LIMIT as u64,
+                size: (body_limit as u64).saturating_add(1),
+                max_allowed: body_limit as u64,
             })
             .into_response();
         }
     };
     let now = unix_now();
-    let auth_res: Result<(), NodeError> = (async {
+    let auth_res: Result<RuneId, NodeError> = (async {
         let pk_str = parts
             .headers
             .get(HEADER_PUBKEY)
@@ -217,14 +233,25 @@ async fn verify_v2_auth_and_replay_middleware(
             .map_err(|_| NodeError::Unauthorized("invalid timestamp integer".into()))?;
         let sig_v2 = SignatureBytes::from_hex(sig_v2_str)
             .map_err(|_| NodeError::Unauthorized("invalid v2 signature hex".into()))?;
-        verify_signed_request_v2(&pk, ts, nonce, &sig_v2, &method, &path_and_query, &collected, now)?;
+        let verified_id = verify_signed_request_v2(
+            &pk,
+            ts,
+            nonce,
+            &sig_v2,
+            &method,
+            &path_and_query,
+            &collected,
+            now,
+        )?;
         service.record_http_replay_nonce(&pk, nonce, ts, now).await?;
-        Ok(())
+        Ok(verified_id)
     })
     .await;
-    if let Err(err) = auth_res {
-        return ApiError::from(err).into_response();
-    }
+    let verified_id = match auth_res {
+        Ok(id) => id,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    parts.extensions.insert(VerifiedV2Auth(verified_id));
     let rebuilt = axum::http::Request::from_parts(parts, axum::body::Body::from(collected));
     next.run(rebuilt).await
 }
@@ -321,15 +348,31 @@ fn parse_access_ticket(headers: &HeaderMap) -> Result<Option<NodeAccessTicket>, 
 }
 
 fn extract_optional_auth(
+    verified_v2: Option<Extension<VerifiedV2Auth>>,
     headers: &HeaderMap,
     method: &str,
     path: &str,
     body: &[u8],
     now: i64,
 ) -> Result<Option<RuneId>, NodeError> {
+    if let Some(Extension(VerifiedV2Auth(verified_id))) = verified_v2 {
+        return Ok(Some(verified_id));
+    }
     let Some(pk_hdr) = headers.get(HEADER_PUBKEY) else {
         return Ok(None);
     };
+    // Fail closed if v2 headers were sent without passing through `verify_v2_auth_and_replay_with_limit`!
+    if headers.contains_key(HEADER_NONCE) || headers.contains_key(HEADER_SIGNATURE_V2) {
+        return Err(NodeError::Unauthorized(
+            "v2 authentication headers were not verified by middleware".into(),
+        ));
+    }
+    let pk_str = pk_hdr
+        .to_str()
+        .map_err(|_| NodeError::Unauthorized("invalid pubkey header".into()))?;
+    let pk = PublicKeyBytes::from_hex(pk_str)
+        .map_err(|_| NodeError::Unauthorized("invalid pubkey hex".into()))?;
+
     let ts_hdr = headers
         .get(HEADER_TIMESTAMP)
         .ok_or_else(|| NodeError::Unauthorized("missing x-rune-timestamp header".into()))?;
@@ -337,9 +380,6 @@ fn extract_optional_auth(
         .get(HEADER_SIGNATURE)
         .ok_or_else(|| NodeError::Unauthorized("missing x-rune-signature header".into()))?;
 
-    let pk_str = pk_hdr
-        .to_str()
-        .map_err(|_| NodeError::Unauthorized("invalid pubkey header".into()))?;
     let ts_str = ts_hdr
         .to_str()
         .map_err(|_| NodeError::Unauthorized("invalid timestamp header".into()))?;
@@ -347,8 +387,6 @@ fn extract_optional_auth(
         .to_str()
         .map_err(|_| NodeError::Unauthorized("invalid signature header".into()))?;
 
-    let pk = PublicKeyBytes::from_hex(pk_str)
-        .map_err(|_| NodeError::Unauthorized("invalid pubkey hex".into()))?;
     let ts: i64 = ts_str
         .parse()
         .map_err(|_| NodeError::Unauthorized("invalid timestamp integer".into()))?;
@@ -360,15 +398,16 @@ fn extract_optional_auth(
 }
 
 fn extract_required_auth(
+    verified_v2: Option<Extension<VerifiedV2Auth>>,
     headers: &HeaderMap,
     method: &str,
     path: &str,
     body: &[u8],
     now: i64,
 ) -> Result<RuneId, NodeError> {
-    extract_optional_auth(headers, method, path, body, now)?.ok_or_else(|| {
+    extract_optional_auth(verified_v2, headers, method, path, body, now)?.ok_or_else(|| {
         NodeError::Unauthorized(
-            "missing signed authentication headers (x-rune-pubkey, x-rune-timestamp, x-rune-signature)"
+            "missing signed authentication headers (x-rune-pubkey, x-rune-timestamp, x-rune-signature-v2)"
                 .into(),
         )
     })
@@ -415,10 +454,11 @@ fn default_explore_limit() -> u32 {
 async fn explore_guilds(
     State(service): State<NodeService>,
     Query(q): Query<ExploreQuery>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
-    let requester = extract_optional_auth(&headers, "GET", "/v1/explore", &[], now)?;
+    let requester = extract_optional_auth(v2, &headers, "GET", "/v1/explore", &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .explore_guilds(
@@ -452,12 +492,13 @@ async fn put_user_profile(
 async fn get_user_profile(
     State(service): State<NodeService>,
     AxumPath(rune_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let target = parse_rune_id(&rune_hex)?;
     let now = unix_now();
     let path = format!("/v1/profiles/{rune_hex}");
-    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_optional_auth(v2, &headers, "GET", &path, &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .get_user_profile(&target, requester.as_ref(), ticket.as_ref(), now)
@@ -494,12 +535,13 @@ async fn submit_knock_request(
 async fn list_knock_requests(
     State(service): State<NodeService>,
     AxumPath(guild_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/knock");
-    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "GET", &path, &[], now)?;
     match service.list_knock_requests(&requester, &guild_id).await {
         Ok(list) => Ok(Json(list)),
         Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
@@ -509,13 +551,14 @@ async fn list_knock_requests(
 async fn delete_knock_request(
     State(service): State<NodeService>,
     AxumPath((guild_hex, applicant_hex)): AxumPath<(String, String)>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let applicant = parse_rune_id(&applicant_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/knock/{applicant_hex}");
-    let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "DELETE", &path, &[], now)?;
     match service
         .delete_knock_request(&requester, &guild_id, &applicant)
         .await
@@ -618,12 +661,13 @@ async fn submit_guild_config(
 async fn get_guild_config(
     State(service): State<NodeService>,
     AxumPath(guild_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/config");
-    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_optional_auth(v2, &headers, "GET", &path, &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .get_latest_guild_config(&guild_id, requester.as_ref(), ticket.as_ref(), now)
@@ -644,12 +688,13 @@ async fn get_guild_config_history(
     State(service): State<NodeService>,
     AxumPath(guild_hex): AxumPath<String>,
     Query(q): Query<ConfigHistoryQuery>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/config/history");
-    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_optional_auth(v2, &headers, "GET", &path, &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .get_guild_config_history(
@@ -668,11 +713,12 @@ async fn get_guild_config_history(
 
 async fn post_voice_state(
     State(service): State<NodeService>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
-    let requester = extract_required_auth(&headers, "POST", "/v1/voice/state", &body, now)?;
+    let requester = extract_required_auth(v2, &headers, "POST", "/v1/voice/state", &body, now)?;
     let ticket = parse_access_ticket(&headers)?;
     let state: VoiceState = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid VoiceState JSON: {e}")))?;
@@ -693,10 +739,11 @@ struct VoiceRoomQuery {
 async fn get_room_voice_peers(
     State(service): State<NodeService>,
     Query(q): Query<VoiceRoomQuery>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
-    let requester = extract_required_auth(&headers, "GET", "/v1/voice/peers", &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "GET", "/v1/voice/peers", &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .get_room_voice_states_with_ticket(&requester, &q.room_id, ticket.as_ref(), now)
@@ -710,12 +757,13 @@ async fn get_room_voice_peers(
 async fn get_guild_voice_states(
     State(service): State<NodeService>,
     AxumPath(guild_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/voice-states");
-    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "GET", &path, &[], now)?;
     match service
         .get_guild_voice_states(&requester, &guild_id, now)
         .await
@@ -734,11 +782,12 @@ struct PushCallSignalBody {
 
 async fn post_call_signal(
     State(service): State<NodeService>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
-    let requester = extract_required_auth(&headers, "POST", "/v1/voice/signal", &body, now)?;
+    let requester = extract_required_auth(v2, &headers, "POST", "/v1/voice/signal", &body, now)?;
     let ticket = parse_access_ticket(&headers)?;
     let req: PushCallSignalBody = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid call signal JSON: {e}")))?;
@@ -767,10 +816,11 @@ struct PollCallSignalQuery {
 async fn poll_call_signals(
     State(service): State<NodeService>,
     Query(q): Query<PollCallSignalQuery>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
-    let requester = extract_required_auth(&headers, "GET", "/v1/voice/signal/poll", &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "GET", "/v1/voice/signal/poll", &[], now)?;
     match service
         .poll_call_signals(&requester, q.room_id.as_deref(), now)
         .await
@@ -783,10 +833,11 @@ async fn poll_call_signals(
 async fn get_voice_ice_servers(
     State(service): State<NodeService>,
     Query(q): Query<PollCallSignalQuery>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
-    let requester = extract_required_auth(&headers, "GET", "/v1/voice/ice", &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "GET", "/v1/voice/ice", &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .issue_voice_ice_servers(&requester, q.room_id.as_deref(), ticket.as_ref(), now)
@@ -800,13 +851,14 @@ async fn get_voice_ice_servers(
 async fn submit_envelope(
     State(service): State<NodeService>,
     AxumPath(guild_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/envelopes");
-    let requester = extract_required_auth(&headers, "POST", &path, &body, now)?;
+    let requester = extract_required_auth(v2, &headers, "POST", &path, &body, now)?;
     let env: Envelope = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid envelope JSON: {e}")))?;
     if env.guild_id != guild_id {
@@ -834,12 +886,13 @@ async fn fetch_envelopes(
     State(service): State<NodeService>,
     AxumPath(guild_hex): AxumPath<String>,
     Query(q): Query<FetchQuery>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/envelopes");
-    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "GET", &path, &[], now)?;
     match service
         .fetch_envelopes(&requester, &guild_id, q.after_seq, q.limit)
         .await
@@ -874,13 +927,14 @@ struct GroupInfoBody {
 async fn put_mls_group_info(
     State(service): State<NodeService>,
     AxumPath(guild_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/group-info");
-    let requester = extract_required_auth(&headers, "PUT", &path, &body, now)?;
+    let requester = extract_required_auth(v2, &headers, "PUT", &path, &body, now)?;
     let payload: GroupInfoBody = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid group-info JSON: {e}")))?;
     match service
@@ -895,12 +949,13 @@ async fn put_mls_group_info(
 async fn get_mls_group_info(
     State(service): State<NodeService>,
     AxumPath(guild_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let guild_id = parse_guild_id(&guild_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/group-info");
-    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_optional_auth(v2, &headers, "GET", &path, &[], now)?;
     match service.get_mls_group_info(&guild_id, requester.as_ref()).await {
         Ok((epoch, raw_group_info)) => Ok(Json(GroupInfoBody {
             epoch,
@@ -923,11 +978,12 @@ struct ClaimKeyPackageResp {
 
 async fn upload_key_package(
     State(service): State<NodeService>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
-    let requester = extract_required_auth(&headers, "POST", "/v1/key-packages", &body, now)?;
+    let requester = extract_required_auth(v2, &headers, "POST", "/v1/key-packages", &body, now)?;
     let ticket = parse_access_ticket(&headers)?;
     let payload: UploadKeyPackageBody = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid key package JSON: {e}")))?;
@@ -949,12 +1005,13 @@ async fn upload_key_package(
 async fn claim_key_package(
     State(service): State<NodeService>,
     AxumPath(target_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let target = parse_rune_id(&target_hex)?;
     let now = unix_now();
     let path = format!("/v1/key-packages/{target_hex}/claim");
-    let requester = extract_required_auth(&headers, "POST", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "POST", &path, &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .claim_key_package(&requester, &target, ticket.as_ref(), now)
@@ -968,6 +1025,7 @@ async fn claim_key_package(
 async fn upload_blob(
     State(service): State<NodeService>,
     AxumPath((guild_hex, blob_hex)): AxumPath<(String, String)>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -975,7 +1033,7 @@ async fn upload_blob(
     let blob_id = parse_blob_id(&blob_hex)?;
     let now = unix_now();
     let path = format!("/v1/guilds/{guild_hex}/blobs/{blob_hex}");
-    let requester = extract_required_auth(&headers, "PUT", &path, &body, now)?;
+    let requester = extract_required_auth(v2, &headers, "PUT", &path, &body, now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .upload_blob(&requester, &guild_id, &blob_id, &body, ticket.as_ref(), now)
@@ -989,12 +1047,13 @@ async fn upload_blob(
 async fn download_blob(
     State(service): State<NodeService>,
     AxumPath(blob_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let blob_id = parse_blob_id(&blob_hex)?;
     let now = unix_now();
     let path = format!("/v1/blobs/{blob_hex}");
-    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_optional_auth(v2, &headers, "GET", &path, &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .download_blob(requester.as_ref(), &blob_id, ticket.as_ref(), now)
@@ -1023,13 +1082,14 @@ struct MailboxItemDto {
 async fn push_mailbox(
     State(service): State<NodeService>,
     AxumPath(recipient_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let recipient = parse_rune_id(&recipient_hex)?;
     let now = unix_now();
     let path = format!("/v1/mailboxes/{recipient_hex}");
-    let sender = extract_required_auth(&headers, "POST", &path, &body, now)?;
+    let sender = extract_required_auth(v2, &headers, "POST", &path, &body, now)?;
     let ticket = parse_access_ticket(&headers)?;
     let payload: PushMailboxBody = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid mailbox JSON: {e}")))?;
@@ -1053,12 +1113,13 @@ async fn fetch_mailbox(
     State(service): State<NodeService>,
     AxumPath(recipient_hex): AxumPath<String>,
     Query(q): Query<FetchQuery>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let recipient = parse_rune_id(&recipient_hex)?;
     let now = unix_now();
     let path = format!("/v1/mailboxes/{recipient_hex}");
-    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "GET", &path, &[], now)?;
     match service
         .fetch_mailbox(&requester, &recipient, q.after_seq, q.limit)
         .await
@@ -1083,12 +1144,13 @@ async fn fetch_mailbox(
 async fn purge_mailbox(
     State(service): State<NodeService>,
     AxumPath(recipient_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let recipient = parse_rune_id(&recipient_hex)?;
     let now = unix_now();
     let path = format!("/v1/mailboxes/{recipient_hex}");
-    let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "DELETE", &path, &[], now)?;
     match service.purge_mailbox(&requester, &recipient).await {
         Ok(deleted) => Ok(Json(serde_json::json!({ "deleted": deleted }))),
         Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
@@ -1105,13 +1167,14 @@ struct PushEphemeralRelayBody {
 async fn push_ephemeral_relay(
     State(service): State<NodeService>,
     AxumPath(recipient_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let recipient = parse_rune_id(&recipient_hex)?;
     let now = unix_now();
     let path = format!("/v1/relay/{recipient_hex}");
-    let sender = extract_required_auth(&headers, "POST", &path, &body, now)?;
+    let sender = extract_required_auth(v2, &headers, "POST", &path, &body, now)?;
     let ticket = parse_access_ticket(&headers)?;
     let parsed: PushEphemeralRelayBody = serde_json::from_slice(&body)
         .map_err(|e| NodeError::BadRequest(format!("invalid relay JSON: {e}")))?;
@@ -1134,12 +1197,13 @@ async fn push_ephemeral_relay(
 async fn poll_ephemeral_relay(
     State(service): State<NodeService>,
     AxumPath(recipient_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let recipient = parse_rune_id(&recipient_hex)?;
     let now = unix_now();
     let path = format!("/v1/relay/{recipient_hex}/poll");
-    let requester = extract_required_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "GET", &path, &[], now)?;
     let announce_self = headers
         .get("x-rune-presence")
         .and_then(|v| v.to_str().ok())
@@ -1163,12 +1227,13 @@ async fn poll_ephemeral_relay(
 async fn clear_ephemeral_presence(
     State(service): State<NodeService>,
     AxumPath(recipient_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let recipient = parse_rune_id(&recipient_hex)?;
     let now = unix_now();
     let path = format!("/v1/relay/{recipient_hex}/presence");
-    let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "DELETE", &path, &[], now)?;
     let device_key = headers
         .get("x-rune-device-id")
         .and_then(|v| v.to_str().ok())
@@ -1201,12 +1266,13 @@ struct PresenceQueryResponse {
 
 async fn query_online_presence(
     State(service): State<NodeService>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = unix_now();
     let path = "/v1/presence/query";
-    let requester = extract_required_auth(&headers, "POST", path, &body, now)?;
+    let requester = extract_required_auth(v2, &headers, "POST", path, &body, now)?;
     let ticket = parse_access_ticket(&headers)?;
     let device_key = headers
         .get("x-rune-device-id")
@@ -1248,12 +1314,13 @@ async fn put_vault(
 async fn get_vault(
     State(service): State<NodeService>,
     AxumPath(owner_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let owner = parse_rune_id(&owner_hex)?;
     let now = unix_now();
     let path = format!("/v1/vaults/{owner_hex}");
-    let requester = extract_optional_auth(&headers, "GET", &path, &[], now)?;
+    let requester = extract_optional_auth(v2, &headers, "GET", &path, &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
         .get_vault(&owner, requester.as_ref(), ticket.as_ref(), now)
@@ -1267,12 +1334,13 @@ async fn get_vault(
 async fn delete_vault(
     State(service): State<NodeService>,
     AxumPath(owner_hex): AxumPath<String>,
+    v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let owner = parse_rune_id(&owner_hex)?;
     let now = unix_now();
     let path = format!("/v1/vaults/{owner_hex}");
-    let requester = extract_required_auth(&headers, "DELETE", &path, &[], now)?;
+    let requester = extract_required_auth(v2, &headers, "DELETE", &path, &[], now)?;
     match service.delete_vault(&requester, &owner).await {
         Ok(_) => Ok(StatusCode::NO_CONTENT),
         Err(e) => Err(map_service_err(&service, Some(&requester), e).await),
@@ -1310,6 +1378,10 @@ enum WsClientMsg {
         timestamp: i64,
         signature: SignatureBytes,
         #[serde(default)]
+        nonce: Option<String>,
+        #[serde(default)]
+        access_ticket: Option<String>,
+        #[serde(default)]
         device_id: Option<String>,
         #[serde(default)]
         invisible: bool,
@@ -1336,6 +1408,23 @@ enum WsClientMsg {
     Ping,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum WsSubKey {
+    UserMailbox(RuneId),
+    Guild(GuildId),
+    VoiceRoom(String),
+    Presence(RuneId),
+}
+
+enum WsMuxCmd {
+    Add {
+        key: WsSubKey,
+        rx: tokio::sync::broadcast::Receiver<NodePushEvent>,
+    },
+    Remove(WsSubKey),
+    SetAuthedUser(RuneId),
+}
+
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State((service, ws_slots)): State<(NodeService, Arc<Semaphore>)>,
@@ -1349,6 +1438,163 @@ async fn ws_upgrade(
             let _ws_permit = permit;
             handle_ws_connection(socket, service).await;
         })
+}
+
+/// Single multiplexed subscription pump per WebSocket connection (replaces up to ~630 spawned
+/// per-peer/guild/voice tasks with 1 task, tracks per-subscription generations to prevent
+/// duplicate receivers across unsubscribe/re-subscribe cycles, guarantees `AccountTombstone` &
+/// `PresenceChanged` survive `RecvError::Lagged`, and cleans up revoked guild subscriptions).
+async fn run_ws_subscription_mux(
+    mut cmd_rx: tokio::sync::mpsc::Receiver<WsMuxCmd>,
+    out_tx: tokio::sync::mpsc::Sender<NodePushEvent>,
+    service: NodeService,
+    sub_guilds: Arc<tokio::sync::Mutex<HashSet<GuildId>>>,
+) {
+    use futures_util::stream::FuturesUnordered;
+
+    async fn next_recv(
+        key: WsSubKey,
+        sub_gen: u64,
+        mut rx: tokio::sync::broadcast::Receiver<NodePushEvent>,
+    ) -> (
+        WsSubKey,
+        u64,
+        tokio::sync::broadcast::Receiver<NodePushEvent>,
+        Result<NodePushEvent, RecvError>,
+    ) {
+        let res = rx.recv().await;
+        (key, sub_gen, rx, res)
+    }
+
+    let mut active_gens: HashMap<WsSubKey, u64> = HashMap::new();
+    let mut next_gen: u64 = 1;
+    let mut authed_user: Option<RuneId> = None;
+    let mut futs = FuturesUnordered::new();
+
+    loop {
+        tokio::select! {
+            cmd_opt = cmd_rx.recv() => {
+                let Some(cmd) = cmd_opt else { break; };
+                match cmd {
+                    WsMuxCmd::SetAuthedUser(u) => {
+                        authed_user = Some(u);
+                    }
+                    WsMuxCmd::Add { key, rx } => {
+                        let sub_gen = next_gen;
+                        next_gen = next_gen.wrapping_add(1).max(1);
+                        active_gens.insert(key.clone(), sub_gen);
+                        futs.push(next_recv(key, sub_gen, rx));
+                    }
+                    WsMuxCmd::Remove(key) => {
+                        active_gens.remove(&key);
+                    }
+                }
+            }
+            Some((key, sub_gen, rx, res)) = futs.next(), if !futs.is_empty() => {
+                if active_gens.get(&key) != Some(&sub_gen) {
+                    // Unsubscribed or superseded by a newer generation -> drop stale receiver cleanly!
+                    continue;
+                }
+                match res {
+                    Ok(ev) => {
+                        match &key {
+                            WsSubKey::Guild(guild_id) => {
+                                if matches!(ev, NodePushEvent::GuildConfigUpdated { .. })
+                                    && let Some(user) = authed_user
+                                    && service.authorize_guild_subscription(&user, guild_id).await.is_err()
+                                {
+                                    active_gens.remove(&key);
+                                    sub_guilds.lock().await.remove(guild_id);
+                                    let _ = out_tx
+                                        .send(NodePushEvent::Error {
+                                            code: "access_revoked".into(),
+                                            message: format!("access revoked for guild:{}", guild_id.0),
+                                        })
+                                        .await;
+                                    continue;
+                                }
+                            }
+                            WsSubKey::UserMailbox(_) => {
+                                let is_tombstone = matches!(ev, NodePushEvent::AccountTombstone { .. });
+                                if out_tx.send(ev).await.is_err() || is_tombstone {
+                                    break;
+                                }
+                                futs.push(next_recv(key, sub_gen, rx));
+                                continue;
+                            }
+                            WsSubKey::VoiceRoom(_) | WsSubKey::Presence(_) => {}
+                        }
+                        if out_tx.send(ev).await.is_err() {
+                            break;
+                        }
+                        futs.push(next_recv(key, sub_gen, rx));
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        match &key {
+                            WsSubKey::UserMailbox(user) => {
+                                // Never lose an AccountTombstone across broadcast lag!
+                                if let Ok(Some(ts)) = service.get_account_tombstone(user).await {
+                                    let _ = out_tx.send(NodePushEvent::AccountTombstone { tombstone: ts }).await;
+                                    break;
+                                }
+                                if out_tx
+                                    .send(NodePushEvent::ResyncRequired {
+                                        topic: format!("mailbox:{}", user.0),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            WsSubKey::Presence(peer) => {
+                                // Re-emit authoritative live presence snapshot after lag!
+                                let online = service.is_peer_online_now(peer, unix_now()).await;
+                                if out_tx
+                                    .send(NodePushEvent::PresenceChanged {
+                                        rune_id: *peer,
+                                        online,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            WsSubKey::Guild(gid) => {
+                                if out_tx
+                                    .send(NodePushEvent::ResyncRequired {
+                                        topic: format!("guild:{}", gid.0),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            WsSubKey::VoiceRoom(rid) => {
+                                if out_tx
+                                    .send(NodePushEvent::ResyncRequired {
+                                        topic: format!("voice:{rid}"),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        futs.push(next_recv(key, sub_gen, rx));
+                    }
+                    Err(RecvError::Closed) => {
+                        if active_gens.get(&key) == Some(&sub_gen) {
+                            active_gens.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
@@ -1379,17 +1625,22 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
         }
     });
 
+    let sub_guilds: Arc<tokio::sync::Mutex<HashSet<GuildId>>> =
+        Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+    let (mux_tx, mux_rx) = tokio::sync::mpsc::channel::<WsMuxCmd>(128);
+    let mux_task = tokio::spawn(run_ws_subscription_mux(
+        mux_rx,
+        out_tx.clone(),
+        service.clone(),
+        Arc::clone(&sub_guilds),
+    ));
+
     let mut authed_user: Option<RuneId> = None;
     let mut ws_device_key = format!("ws-{}", uuid::Uuid::new_v4());
     let mut ws_invisible = false;
-    let mut guild_tasks: std::collections::HashMap<GuildId, tokio::task::JoinHandle<()>> =
-        std::collections::HashMap::new();
-    let mut voice_tasks: std::collections::HashMap<String, tokio::task::JoinHandle<()>> =
-        std::collections::HashMap::new();
-    let mut presence_tasks: std::collections::HashMap<RuneId, tokio::task::JoinHandle<()>> =
-        std::collections::HashMap::new();
+    let mut sub_voices: HashSet<String> = HashSet::new();
+    let mut sub_presence: HashSet<RuneId> = HashSet::new();
     let mut subscribed_mailbox = false;
-    let mut mailbox_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut tombstone_rx: Option<tokio::sync::broadcast::Receiver<NodePushEvent>> = None;
     let mut presence_refresh = tokio::time::interval(Duration::from_secs(25));
     presence_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1412,9 +1663,20 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
         } else if let Some(ts_rx) = tombstone_rx.as_mut() {
             tokio::select! {
                 ev = ts_rx.recv() => {
-                    if let Ok(ts @ NodePushEvent::AccountTombstone { .. }) = ev {
-                        let _ = out_tx.send(ts).await;
-                        break;
+                    match ev {
+                        Ok(ts @ NodePushEvent::AccountTombstone { .. }) => {
+                            let _ = out_tx.send(ts).await;
+                            break;
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            if let Some(u) = authed_user
+                                && let Ok(Some(ts)) = service.get_account_tombstone(&u).await
+                            {
+                                let _ = out_tx.send(NodePushEvent::AccountTombstone { tombstone: ts }).await;
+                                break;
+                            }
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -1466,6 +1728,8 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                 pubkey,
                 timestamp,
                 signature,
+                nonce,
+                access_ticket,
                 device_id,
                 invisible,
             } => {
@@ -1479,12 +1743,64 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                     break;
                 }
                 let now = unix_now();
-                match verify_signed_request(&pubkey, timestamp, &signature, "WS", "/v1/ws", &[], now)
-                {
+                let auth_res = match nonce.as_deref() {
+                    Some(n) if !n.is_empty() => {
+                        match verify_signed_request_v2(
+                            &pubkey,
+                            timestamp,
+                            n,
+                            &signature,
+                            "WS",
+                            "/v1/ws",
+                            &[],
+                            now,
+                        ) {
+                            Ok(u) => service
+                                .record_http_replay_nonce(&pubkey, n, timestamp, now)
+                                .await
+                                .map(|()| u),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    _ => verify_signed_request(&pubkey, timestamp, &signature, "WS", "/v1/ws", &[], now),
+                };
+                match auth_res {
                     Ok(rune_id) => {
                         if let Ok(Some(ts)) = service.get_account_tombstone(&rune_id).await {
                             let _ = out_tx
                                 .send(NodePushEvent::AccountTombstone { tombstone: ts })
+                                .await;
+                            break;
+                        }
+                        let parsed_ticket = match access_ticket.as_deref() {
+                            Some(raw) if !raw.trim().is_empty() => {
+                                match URL_SAFE_NO_PAD
+                                    .decode(raw.trim())
+                                    .ok()
+                                    .and_then(|b| postcard::from_bytes::<NodeAccessTicket>(&b).ok())
+                                {
+                                    Some(t) => Some(t),
+                                    None => {
+                                        let _ = out_tx
+                                            .send(NodePushEvent::Error {
+                                                code: "bad_request".into(),
+                                                message: "malformed access_ticket".into(),
+                                            })
+                                            .await;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Err(e) =
+                            service.check_ws_admission(&rune_id, parsed_ticket.as_ref(), now)
+                        {
+                            let _ = out_tx
+                                .send(NodePushEvent::Error {
+                                    code: "forbidden".into(),
+                                    message: e.to_string(),
+                                })
                                 .await;
                             break;
                         }
@@ -1496,6 +1812,7 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                         }
                         ws_invisible = invisible;
                         authed_user = Some(rune_id);
+                        let _ = mux_tx.send(WsMuxCmd::SetAuthedUser(rune_id)).await;
                         tombstone_rx = Some(service.hub().subscribe_user(rune_id).await);
                         service
                             .set_ws_device_presence(rune_id, &ws_device_key, ws_invisible, now)
@@ -1538,17 +1855,20 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                         .await;
                     continue;
                 };
-                if guild_tasks.contains_key(&guild_id) {
-                    continue;
-                }
-                if guild_tasks.len() >= MAX_WS_SUBSCRIPTIONS_PER_CONN {
-                    let _ = out_tx
-                        .send(NodePushEvent::Error {
-                            code: "limit_exceeded".into(),
-                            message: "too many active subscriptions".into(),
-                        })
-                        .await;
-                    continue;
+                {
+                    let sg = sub_guilds.lock().await;
+                    if sg.contains(&guild_id) {
+                        continue;
+                    }
+                    if sg.len() >= MAX_WS_SUBSCRIPTIONS_PER_CONN {
+                        let _ = out_tx
+                            .send(NodePushEvent::Error {
+                                code: "limit_exceeded".into(),
+                                message: "too many active subscriptions".into(),
+                            })
+                            .await;
+                        continue;
+                    }
                 }
                 if let Err(e) = service.authorize_guild_subscription(&user, &guild_id).await {
                     let _ = out_tx
@@ -1559,61 +1879,20 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                         .await;
                     continue;
                 }
-                let mut rx = service.hub().subscribe_guild(guild_id).await;
+                let rx = service.hub().subscribe_guild(guild_id).await;
                 let topic = format!("guild:{}", guild_id.0);
-                let _ = out_tx
-                    .send(NodePushEvent::Subscribed {
-                        topic: topic.clone(),
+                sub_guilds.lock().await.insert(guild_id);
+                let _ = mux_tx
+                    .send(WsMuxCmd::Add {
+                        key: WsSubKey::Guild(guild_id),
+                        rx,
                     })
                     .await;
-                let tx_clone = out_tx.clone();
-                let svc_clone = service.clone();
-                let h = tokio::spawn(async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(ev) => {
-                                let is_cfg_update = matches!(
-                                    ev,
-                                    NodePushEvent::GuildConfigUpdated { .. }
-                                );
-                                if is_cfg_update
-                                    && svc_clone
-                                        .authorize_guild_subscription(&user, &guild_id)
-                                        .await
-                                        .is_err()
-                                {
-                                    let _ = tx_clone
-                                        .send(NodePushEvent::Error {
-                                            code: "access_revoked".into(),
-                                            message: format!("access revoked for {topic}"),
-                                        })
-                                        .await;
-                                    break;
-                                }
-                                if tx_clone.send(ev).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => {
-                                if tx_clone
-                                    .send(NodePushEvent::ResyncRequired {
-                                        topic: topic.clone(),
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(RecvError::Closed) => break,
-                        }
-                    }
-                });
-                guild_tasks.insert(guild_id, h);
+                let _ = out_tx.send(NodePushEvent::Subscribed { topic }).await;
             }
             WsClientMsg::UnsubscribeGuild { guild_id } => {
-                if let Some(h) = guild_tasks.remove(&guild_id) {
-                    h.abort();
+                if sub_guilds.lock().await.remove(&guild_id) {
+                    let _ = mux_tx.send(WsMuxCmd::Remove(WsSubKey::Guild(guild_id))).await;
                     let _ = out_tx
                         .send(NodePushEvent::Unsubscribed {
                             topic: format!("guild:{}", guild_id.0),
@@ -1631,10 +1910,10 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                         .await;
                     continue;
                 };
-                if room_id.is_empty() || room_id.len() > 256 || voice_tasks.contains_key(&room_id) {
+                if room_id.is_empty() || room_id.len() > 256 || sub_voices.contains(&room_id) {
                     continue;
                 }
-                if voice_tasks.len() >= 16 {
+                if sub_voices.len() >= 16 {
                     let _ = out_tx
                         .send(NodePushEvent::Error {
                             code: "limit_exceeded".into(),
@@ -1655,42 +1934,22 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                         .await;
                     continue;
                 }
-                let mut rx = service.hub().subscribe_voice_room(room_id.clone()).await;
+                let rx = service.hub().subscribe_voice_room(room_id.clone()).await;
                 let topic = format!("voice:{room_id}");
-                let _ = out_tx
-                    .send(NodePushEvent::Subscribed {
-                        topic: topic.clone(),
+                sub_voices.insert(room_id.clone());
+                let _ = mux_tx
+                    .send(WsMuxCmd::Add {
+                        key: WsSubKey::VoiceRoom(room_id),
+                        rx,
                     })
                     .await;
-                let tx_clone = out_tx.clone();
-                let h = tokio::spawn(async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(ev) => {
-                                if tx_clone.send(ev).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => {
-                                if tx_clone
-                                    .send(NodePushEvent::ResyncRequired {
-                                        topic: topic.clone(),
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(RecvError::Closed) => break,
-                        }
-                    }
-                });
-                voice_tasks.insert(room_id, h);
+                let _ = out_tx.send(NodePushEvent::Subscribed { topic }).await;
             }
             WsClientMsg::UnsubscribeVoiceRoom { room_id } => {
-                if let Some(h) = voice_tasks.remove(&room_id) {
-                    h.abort();
+                if sub_voices.remove(&room_id) {
+                    let _ = mux_tx
+                        .send(WsMuxCmd::Remove(WsSubKey::VoiceRoom(room_id.clone())))
+                        .await;
                     let _ = out_tx
                         .send(NodePushEvent::Unsubscribed {
                             topic: format!("voice:{room_id}"),
@@ -1709,24 +1968,21 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                     continue;
                 };
                 let desired: HashSet<RuneId> = peers.into_iter().take(512).collect();
-                // Unsubscribe removed peers
-                let to_remove: Vec<RuneId> = presence_tasks
-                    .keys()
+                let to_remove: Vec<RuneId> = sub_presence
+                    .iter()
                     .filter(|p| !desired.contains(*p))
                     .copied()
                     .collect();
                 for p in to_remove {
-                    if let Some(h) = presence_tasks.remove(&p) {
-                        h.abort();
-                    }
+                    sub_presence.remove(&p);
+                    let _ = mux_tx.send(WsMuxCmd::Remove(WsSubKey::Presence(p))).await;
                 }
                 let now = unix_now();
                 for peer in desired {
-                    if presence_tasks.contains_key(&peer) {
+                    if !sub_presence.insert(peer) {
                         continue;
                     }
-                    let mut rx = service.hub().subscribe_presence(peer).await;
-                    // Push immediate initial online snapshot for this peer
+                    let rx = service.hub().subscribe_presence(peer).await;
                     let is_online = service.is_peer_online_now(&peer, now).await;
                     if is_online {
                         let _ = out_tx
@@ -1736,21 +1992,12 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                             })
                             .await;
                     }
-                    let tx_clone = out_tx.clone();
-                    let h = tokio::spawn(async move {
-                        loop {
-                            match rx.recv().await {
-                                Ok(ev) => {
-                                    if tx_clone.send(ev).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(RecvError::Lagged(_)) => continue,
-                                Err(RecvError::Closed) => break,
-                            }
-                        }
-                    });
-                    presence_tasks.insert(peer, h);
+                    let _ = mux_tx
+                        .send(WsMuxCmd::Add {
+                            key: WsSubKey::Presence(peer),
+                            rx,
+                        })
+                        .await;
                 }
             }
             WsClientMsg::SubscribeMailbox => {
@@ -1767,60 +2014,30 @@ async fn handle_ws_connection(socket: WebSocket, service: NodeService) {
                     continue;
                 }
                 subscribed_mailbox = true;
-                let mut rx = service.hub().subscribe_user(user).await;
+                let rx = service.hub().subscribe_user(user).await;
                 let topic = format!("mailbox:{}", user.0);
-                let _ = out_tx
-                    .send(NodePushEvent::Subscribed {
-                        topic: topic.clone(),
+                let _ = mux_tx
+                    .send(WsMuxCmd::Add {
+                        key: WsSubKey::UserMailbox(user),
+                        rx,
                     })
                     .await;
-                let tx_clone = out_tx.clone();
-                mailbox_task = Some(tokio::spawn(async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(ev) => {
-                                let is_tombstone =
-                                    matches!(ev, NodePushEvent::AccountTombstone { .. });
-                                if tx_clone.send(ev).await.is_err() || is_tombstone {
-                                    break;
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => {
-                                if tx_clone
-                                    .send(NodePushEvent::ResyncRequired {
-                                        topic: topic.clone(),
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(RecvError::Closed) => break,
-                        }
-                    }
-                }));
+                let _ = out_tx.send(NodePushEvent::Subscribed { topic }).await;
             }
         }
     }
 
     if let Some(u) = authed_user {
+        let now = unix_now();
         service
-            .clear_ws_device_presence(&u, &ws_device_key, unix_now())
+            .clear_ws_device_voice(&u, &ws_device_key, now)
+            .await;
+        service
+            .clear_ws_device_presence(&u, &ws_device_key, now)
             .await;
     }
-    for (_, task) in guild_tasks {
-        task.abort();
-    }
-    for (_, task) in voice_tasks {
-        task.abort();
-    }
-    for (_, task) in presence_tasks {
-        task.abort();
-    }
-    if let Some(task) = mailbox_task {
-        task.abort();
-    }
+    drop(mux_tx);
+    mux_task.abort();
     drop(out_tx);
     let _ = writer.await;
 }
@@ -1882,8 +2099,13 @@ async fn put_release_artifact(
         ))
         .into());
     }
-    service.put_release_artifact(&blake3_hex, &collected)?;
-    Ok(Json(serde_json::json!({ "status": "ok", "size_bytes": collected.len() })))
+    let size_bytes = collected.len();
+    let svc_clone = service.clone();
+    let b3_clone = blake3_hex.clone();
+    tokio::task::spawn_blocking(move || svc_clone.put_release_artifact(&b3_clone, &collected))
+        .await
+        .map_err(|e| NodeError::Io(std::io::Error::other(e.to_string())))??;
+    Ok(Json(serde_json::json!({ "status": "ok", "size_bytes": size_bytes })))
 }
 
 async fn get_release_artifact_chunk(
@@ -1891,7 +2113,13 @@ async fn get_release_artifact_chunk(
     AxumPath(blake3_hex): AxumPath<String>,
     Query(q): Query<ReleaseChunkQuery>,
 ) -> Result<Response, ApiError> {
-    let (total_size, data) = service.get_release_chunk(&blake3_hex, q.offset, q.len)?;
+    let svc_clone = service.clone();
+    let offset = q.offset;
+    let len = q.len;
+    let (total_size, data) =
+        tokio::task::spawn_blocking(move || svc_clone.get_release_chunk(&blake3_hex, offset, len))
+            .await
+            .map_err(|e| NodeError::Io(std::io::Error::other(e.to_string())))??;
     let mut resp = Response::new(axum::body::Body::from(data));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

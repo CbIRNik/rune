@@ -61,6 +61,15 @@ pub struct SearchHit {
     pub created_at: i64,
 }
 
+/// Per-member receipt entry hydrated alongside each message so groups & DMs can display
+/// exactly who read a message and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReadReceipt {
+    pub by: RuneId,
+    pub status: ReceiptStatus,
+    pub at: i64,
+}
+
 /// Decrypted local message returned by `ListMessages` for UI hydration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HydratedMessage {
@@ -77,6 +86,8 @@ pub struct HydratedMessage {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub receipt_status: Option<ReceiptStatus>,
+    #[serde(default)]
+    pub read_by: Vec<MessageReadReceipt>,
 }
 
 /// Guild member + assigned roles in JSON-safe snapshot form.
@@ -400,7 +411,13 @@ pub enum ClientCommand {
         target_guild_id: Option<GuildId>,
         target_channel_id: Option<ChannelId>,
         #[serde(default)]
+        target_group_id: Option<GroupId>,
+        #[serde(default)]
         hide_original_sender: bool,
+        #[serde(default)]
+        forwarded_sender_name: Option<String>,
+        #[serde(default)]
+        forwarded_original_time: Option<String>,
     },
     JoinVoice {
         room_id: String,

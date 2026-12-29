@@ -17,11 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
 
-const DOMAIN_NODE_AUTH: &[u8] = b"rune:v1:node-auth:";
 const DOMAIN_NODE_AUTH_V2: &[u8] = b"rune:v2:node-auth:";
 const HEADER_PUBKEY: &str = "x-rune-pubkey";
 const HEADER_TIMESTAMP: &str = "x-rune-timestamp";
-const HEADER_SIGNATURE: &str = "x-rune-signature";
 const HEADER_NONCE: &str = "x-rune-nonce";
 const HEADER_SIGNATURE_V2: &str = "x-rune-signature-v2";
 const HEADER_ACCESS_TICKET: &str = "x-rune-access-ticket";
@@ -236,25 +234,32 @@ impl NodeHttpClient {
     fn signed_headers_with_query(
         identity: &IdentityKeyPair,
         method: &str,
-        path_v1: &str,
+        _path_v1: &str,
         path_and_query_v2: &str,
         body: &[u8],
         ticket: Option<&NodeAccessTicket>,
-        include_v2_nonce: bool,
+        _include_v2_nonce: bool,
     ) -> Result<HeaderMap, DaemonError> {
         let ts = unix_now();
         let body_hash = Hash32::blake3(body);
-        let mut msg = Vec::with_capacity(DOMAIN_NODE_AUTH.len() + method.len() + path_v1.len() + 44);
-        msg.extend_from_slice(DOMAIN_NODE_AUTH);
-        msg.extend_from_slice(method.as_bytes());
-        msg.push(b'\n');
-        msg.extend_from_slice(path_v1.as_bytes());
-        msg.push(b'\n');
-        msg.extend_from_slice(&ts.to_le_bytes());
-        msg.push(b'\n');
-        msg.extend_from_slice(body_hash.as_bytes());
+        // Send strictly v2 query-bound + anti-replay headers (NEVER emit legacy v1 signature)
+        // so network MITMs cannot strip v2 headers to downgrade authentication to v1!
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let mut msg_v2 = Vec::with_capacity(
+            DOMAIN_NODE_AUTH_V2.len() + method.len() + path_and_query_v2.len() + nonce.len() + 48,
+        );
+        msg_v2.extend_from_slice(DOMAIN_NODE_AUTH_V2);
+        msg_v2.extend_from_slice(method.as_bytes());
+        msg_v2.push(b'\n');
+        msg_v2.extend_from_slice(path_and_query_v2.as_bytes());
+        msg_v2.push(b'\n');
+        msg_v2.extend_from_slice(&ts.to_le_bytes());
+        msg_v2.push(b'\n');
+        msg_v2.extend_from_slice(nonce.as_bytes());
+        msg_v2.push(b'\n');
+        msg_v2.extend_from_slice(body_hash.as_bytes());
+        let sig_v2 = identity.sign(&msg_v2);
 
-        let sig = identity.sign(&msg);
         let mut map = HeaderMap::new();
         map.insert(
             HEADER_PUBKEY,
@@ -271,42 +276,18 @@ impl NodeHttpClient {
                 .map_err(|_| DaemonError::InvalidState("header encode".into()))?,
         );
         map.insert(
-            HEADER_SIGNATURE,
-            sig.to_hex()
+            HEADER_NONCE,
+            nonce
                 .parse()
-                .map_err(|_| DaemonError::InvalidState("header encode".into()))?,
+                .map_err(|_| DaemonError::InvalidState("nonce header encode".into()))?,
         );
-        // Attach v2 query-bound anti-replay signature alongside v1 for zero-downtime rolling compatibility.
-        if include_v2_nonce {
-            let nonce = uuid::Uuid::new_v4().simple().to_string();
-            let mut msg_v2 = Vec::with_capacity(
-                DOMAIN_NODE_AUTH_V2.len() + method.len() + path_and_query_v2.len() + nonce.len() + 48,
-            );
-            msg_v2.extend_from_slice(DOMAIN_NODE_AUTH_V2);
-            msg_v2.extend_from_slice(method.as_bytes());
-            msg_v2.push(b'\n');
-            msg_v2.extend_from_slice(path_and_query_v2.as_bytes());
-            msg_v2.push(b'\n');
-            msg_v2.extend_from_slice(&ts.to_le_bytes());
-            msg_v2.push(b'\n');
-            msg_v2.extend_from_slice(nonce.as_bytes());
-            msg_v2.push(b'\n');
-            msg_v2.extend_from_slice(body_hash.as_bytes());
-            let sig_v2 = identity.sign(&msg_v2);
-            map.insert(
-                HEADER_NONCE,
-                nonce
-                    .parse()
-                    .map_err(|_| DaemonError::InvalidState("nonce header encode".into()))?,
-            );
-            map.insert(
-                HEADER_SIGNATURE_V2,
-                sig_v2
-                    .to_hex()
-                    .parse()
-                    .map_err(|_| DaemonError::InvalidState("v2 sig header encode".into()))?,
-            );
-        }
+        map.insert(
+            HEADER_SIGNATURE_V2,
+            sig_v2
+                .to_hex()
+                .parse()
+                .map_err(|_| DaemonError::InvalidState("v2 sig header encode".into()))?,
+        );
         if let Some(t) = ticket {
             let raw = postcard::to_allocvec(t)
                 .map_err(|e| DaemonError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
@@ -1048,7 +1029,7 @@ impl NodeHttpClient {
             &path,
             &ciphertext,
             ticket,
-            false,
+            true,
         )?;
         let resp = self
             .http

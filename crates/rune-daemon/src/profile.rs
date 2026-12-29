@@ -1,4 +1,10 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use rune_core::{
     identity::{
@@ -92,6 +98,17 @@ pub enum AutoLockOutcome {
     ProfileLocked,
 }
 
+/// Outcome of `ProfileManager::verify_profile_password_detailed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordVerifyOutcome {
+    Valid,
+    Invalid,
+    Wiped {
+        was_active: bool,
+        reason: &'static str,
+    },
+}
+
 /// Plaintext message returned to UI / engine after local decryption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecryptedLocalMessage {
@@ -146,6 +163,12 @@ pub struct ProfileManager {
     storage: DaemonStorage,
     kdf: KdfParams,
     active: Option<UnlockedProfileSession>,
+    /// Monotonic generation bumped on every profile unlock/lock/wipe (guards `LocalMessageReader` & async commits).
+    session_epoch: Arc<AtomicU64>,
+    /// Monotonic generation bumped on every Secret layer unlock/lock (guards `LocalMessageReader` against Secret leaks).
+    secret_epoch: Arc<AtomicU64>,
+    /// Strictly RAM-only structured `SuperSecret` messages per peer (zeroized on lock/burn; never persisted).
+    super_secret_ram_msgs: Arc<RwLock<HashMap<RuneId, Vec<DecryptedLocalMessage>>>>,
 }
 
 impl ProfileManager {
@@ -154,7 +177,127 @@ impl ProfileManager {
             storage,
             kdf,
             active: None,
+            session_epoch: Arc::new(AtomicU64::new(1)),
+            secret_epoch: Arc::new(AtomicU64::new(1)),
+            super_secret_ram_msgs: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn session_epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.session_epoch)
+    }
+
+    pub fn secret_epoch(&self) -> u64 {
+        self.secret_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn clear_super_secret_ram_for_peer(&self, peer: &RuneId) {
+        if let Ok(mut map) = self.super_secret_ram_msgs.write()
+            && let Some(mut msgs) = map.remove(peer)
+        {
+            for m in &mut msgs {
+                m.body.zeroize();
+            }
+        }
+    }
+
+    pub fn clear_all_super_secret_ram(&self) {
+        if let Ok(mut map) = self.super_secret_ram_msgs.write() {
+            for (_, mut msgs) in map.drain() {
+                for m in &mut msgs {
+                    m.body.zeroize();
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `msg_id` is a strictly RAM-only `SuperSecret` message (including
+    /// per-message `SuperSecret` messages inside a `Common`/`Shadow`/`Secret` DM scope).
+    pub fn is_super_secret_ram_msg(&self, msg_id: &MessageId) -> bool {
+        if let Ok(map) = self.super_secret_ram_msgs.read() {
+            return map
+                .values()
+                .any(|list| list.iter().any(|m| &m.msg_id == msg_id));
+        }
+        false
+    }
+
+    /// Deletes and zeroizes a strictly RAM-only `SuperSecret` message by `msg_id`.
+    pub fn delete_super_secret_ram_msg(&self, msg_id: &MessageId) -> bool {
+        if let Ok(mut map) = self.super_secret_ram_msgs.write() {
+            for list in map.values_mut() {
+                if let Some(pos) = list.iter().position(|m| &m.msg_id == msg_id) {
+                    let mut removed = list.remove(pos);
+                    removed.body.zeroize();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Persists an encrypted `DmRatchetState` under DEK (`Common`/`Shadow`) or `SecretLayerKey`
+    /// (`Secret`). `SuperSecret` ratchets are NEVER persisted to SQLite!
+    pub async fn save_dm_ratchet_bytes(
+        &self,
+        scope_key: &str,
+        privacy_level: PrivacyLevel,
+        raw_state: &[u8],
+        now: i64,
+    ) -> Result<(), DaemonError> {
+        if privacy_level == PrivacyLevel::SuperSecret {
+            return Ok(());
+        }
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let aad = format!("rune:v2:dm-ratchet:{}:{scope_key}", session.profile_id);
+        let (nonce, ct) = match privacy_level {
+            PrivacyLevel::Secret => {
+                let sk = session
+                    .secret_key
+                    .as_ref()
+                    .ok_or(DaemonError::SecretLayerLocked)?;
+                sk.encrypt(raw_state, aad.as_bytes())?
+            }
+            _ => session.dek.encrypt(raw_state, aad.as_bytes())?,
+        };
+        self.storage
+            .save_dm_ratchet(session.profile_id, scope_key, &nonce, &ct, now)
+            .await
+    }
+
+    /// Loads and decrypts a persisted `DmRatchetState` for `scope_key`.
+    pub async fn load_dm_ratchet_bytes(
+        &self,
+        scope_key: &str,
+        privacy_level: PrivacyLevel,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, DaemonError> {
+        if privacy_level == PrivacyLevel::SuperSecret {
+            return Ok(None);
+        }
+        let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
+        let Some((nonce, ct)) = self
+            .storage
+            .load_dm_ratchet(session.profile_id, scope_key)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let aad = format!("rune:v2:dm-ratchet:{}:{scope_key}", session.profile_id);
+        let plain = match privacy_level {
+            PrivacyLevel::Secret => {
+                let sk = session
+                    .secret_key
+                    .as_ref()
+                    .ok_or(DaemonError::SecretLayerLocked)?;
+                sk.decrypt(&nonce, &ct, aad.as_bytes())?
+            }
+            _ => session.dek.decrypt(&nonce, &ct, aad.as_bytes())?,
+        };
+        Ok(Some(Zeroizing::new(plain)))
     }
 
     pub fn storage(&self) -> &DaemonStorage {
@@ -249,7 +392,13 @@ impl ProfileManager {
         device_label: impl Into<String>,
         now: i64,
     ) -> Result<(Uuid, RuneId, DeviceCertificate), DaemonError> {
-        let (graph, mnemonic_opt) = import_profile_backup(backup, backup_password, self.kdf)?;
+        let backup_owned = backup.clone();
+        let bp = Zeroizing::new(backup_password.to_string());
+        let kdf = self.kdf;
+        let (graph, mnemonic_opt) =
+            tokio::task::spawn_blocking(move || import_profile_backup(&backup_owned, &bp, kdf))
+                .await
+                .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))??;
         let mnemonic = mnemonic_opt.ok_or_else(|| {
             DaemonError::InvalidState(
                 "backup file does not contain seed; unlock existing profile to import contacts only"
@@ -306,11 +455,13 @@ impl ProfileManager {
         let vault_key = seed.derive_vault_key()?;
         let device = DeviceKeyPair::generate();
         let device_cert = sign_device_certificate(&identity, &device, device_label, now)?;
-        let (lock_record, dek) = DeviceLockRecord::create(
-            local_password,
-            self.kdf,
-            WipePolicy::default(),
-        )?;
+        let pw_owned = Zeroizing::new(local_password.to_string());
+        let kdf = self.kdf;
+        let (lock_record, dek) = tokio::task::spawn_blocking(move || {
+            DeviceLockRecord::create(&pw_owned, kdf, WipePolicy::default())
+        })
+        .await
+        .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))??;
 
         let profile_id = Uuid::new_v4();
         let (dev_ed, dev_x) = device.to_secret_bytes();
@@ -355,6 +506,8 @@ impl ProfileManager {
 
         // Explicitly burn/zeroize any prior unlocked session before activating the new profile.
         self.lock_profile();
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        self.secret_epoch.fetch_add(1, Ordering::AcqRel);
         self.active = Some(UnlockedProfileSession {
             profile_id,
             display_name,
@@ -374,49 +527,65 @@ impl ProfileManager {
     }
 
     /// Unlocks a specific profile (`Some(profile_id)`) or searches hidden profiles (`None`) by password.
-    /// Executes silent `Duress` wipe or `MaxAttemptsWipe` automatically when triggered.
+    /// Runs `Argon2id` on a blocking thread pool (single pass per hidden profile — never doubles KDF!)
+    /// and executes silent `Duress` wipe or `MaxAttemptsWipe` automatically when triggered.
     pub async fn unlock_profile(
         &mut self,
         profile_id: Option<Uuid>,
         password: &str,
     ) -> Result<ProfileUnlockResult, DaemonError> {
-        let mut row = match profile_id {
-            Some(id) => self
-                .storage
-                .get_profile(id)
-                .await?
-                .ok_or(DaemonError::ProfileNotFound)?,
-            None => {
-                // Hidden-profile login: try matching password/duress across hidden profiles only.
-                let all = self.storage.list_profiles(true).await?;
-                let mut matched = None;
-                for mut candidate in all.into_iter().filter(|p| p.is_hidden) {
-                    let probe_outcome = candidate.lock_record.unlock(password)?;
-                    if matches!(
-                        probe_outcome,
-                        UnlockOutcome::Unlocked(_) | UnlockOutcome::DuressTriggered(_)
-                    ) {
-                        // Reload fresh row so we execute unlock state transitions exactly once below.
-                        matched = self.storage.get_profile(candidate.profile_id).await?;
-                        break;
-                    }
-                }
-                match matched {
-                    Some(r) => r,
-                    None => {
-                        // Increment wrong-attempt counters on hidden profiles so `max_wrong_attempts`
-                        // protects hidden accounts from brute-force too.
-                        let hidden_rows: Vec<_> = self
-                            .storage
-                            .list_profiles(true)
-                            .await?
-                            .into_iter()
-                            .filter(|p| p.is_hidden)
-                            .collect();
+        let (mut row, precomputed_outcome): (StoredProfileRow, Option<UnlockOutcome>) =
+            match profile_id {
+                Some(id) => (
+                    self.storage
+                        .get_profile(id)
+                        .await?
+                        .ok_or(DaemonError::ProfileNotFound)?,
+                    None,
+                ),
+                None => {
+                    // Hidden-profile login: single-pass Argon2id on blocking pool (eliminates 2x KDF!).
+                    let hidden_rows: Vec<StoredProfileRow> = self
+                        .storage
+                        .list_profiles(true)
+                        .await?
+                        .into_iter()
+                        .filter(|p| p.is_hidden)
+                        .collect();
+                    let pw_owned = Zeroizing::new(password.to_string());
+                    let evaluated: Vec<(StoredProfileRow, UnlockOutcome)> =
+                        tokio::task::spawn_blocking(move || -> Result<_, rune_core::CoreError> {
+                            let mut out = Vec::with_capacity(hidden_rows.len());
+                            for mut candidate in hidden_rows {
+                                let outcome = candidate.lock_record.unlock(&pw_owned)?;
+                                let matched = matches!(
+                                    outcome,
+                                    UnlockOutcome::Unlocked(_) | UnlockOutcome::DuressTriggered(_)
+                                );
+                                out.push((candidate, outcome));
+                                if matched {
+                                    break;
+                                }
+                            }
+                            Ok(out)
+                        })
+                        .await
+                        .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))??;
+
+                    // If one matched Unlocked or DuressTriggered, use that row directly (don't penalize others).
+                    if let Some(pos) = evaluated.iter().position(|(_, o)| {
+                        matches!(
+                            o,
+                            UnlockOutcome::Unlocked(_) | UnlockOutcome::DuressTriggered(_)
+                        )
+                    }) {
+                        let (matched_row, matched_outcome) = evaluated.into_iter().nth(pos).unwrap();
+                        (matched_row, Some(matched_outcome))
+                    } else {
+                        // None matched -> persist incremented wrong-attempt counters & trigger wipes.
                         let mut max_failed = 1u8;
                         let mut min_remaining: Option<u8> = None;
-                        for mut h in hidden_rows {
-                            let res = h.lock_record.unlock(password)?;
+                        for (h, res) in evaluated {
                             self.storage
                                 .update_lock_record(h.profile_id, &h.lock_record)
                                 .await?;
@@ -451,8 +620,7 @@ impl ProfileManager {
                         });
                     }
                 }
-            }
-        };
+            };
 
         // If an AccountTombstone was already recorded for this RuneId, immediately self-wipe!
         if self.storage.has_account_tombstone(&row.rune_id).await? {
@@ -460,7 +628,25 @@ impl ProfileManager {
             return Err(DaemonError::AccountTombstoned);
         }
 
-        let outcome = row.lock_record.unlock(password)?;
+        let outcome = match precomputed_outcome {
+            Some(o) => o,
+            None => {
+                let mut lr = row.lock_record.clone();
+                let pw_owned = Zeroizing::new(password.to_string());
+                let (updated_lr, out) = tokio::task::spawn_blocking(move || {
+                    let res = lr.unlock(&pw_owned);
+                    res.map(|o| (lr, o))
+                })
+                .await
+                .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))??;
+                row.lock_record = updated_lr;
+                out
+            }
+        };
+        // Scrub duress verifier on DuressTriggered so forensics can't confirm a duress password existed.
+        if matches!(outcome, UnlockOutcome::DuressTriggered(_)) {
+            row.lock_record.duress_verifier = None;
+        }
         self.storage
             .update_lock_record(row.profile_id, &row.lock_record)
             .await?;
@@ -530,6 +716,8 @@ impl ProfileManager {
                     .unwrap_or(row.created_at);
                 // Explicitly burn/zeroize any prior unlocked session before switching profiles.
                 self.lock_profile();
+                self.session_epoch.fetch_add(1, Ordering::AcqRel);
+                self.secret_epoch.fetch_add(1, Ordering::AcqRel);
                 self.active = Some(UnlockedProfileSession {
                     profile_id: row.profile_id,
                     display_name: row.display_name.clone(),
@@ -574,19 +762,72 @@ impl ProfileManager {
         Ok(row.biometric_enabled)
     }
 
-    /// Verifies `password` against `profile_id`'s primary DEK slot without mutating unlock
-    /// attempt counters or changing the active session.
-    pub async fn verify_profile_password(
-        &self,
+    /// Verifies `password` against `profile_id` via attempt-counted `lock_record.unlock` on a
+    /// blocking thread (prevents uncounted brute-force oracle in biometric enroll/verify endpoints!).
+    /// If duress or max-attempts wipe triggers, executes the selective/full wipe and locks any
+    /// matching active session immediately.
+    pub async fn verify_profile_password_detailed(
+        &mut self,
         profile_id: Uuid,
         password: &str,
-    ) -> Result<bool, DaemonError> {
-        let row = self
+    ) -> Result<PasswordVerifyOutcome, DaemonError> {
+        let mut row = self
             .storage
             .get_profile(profile_id)
             .await?
             .ok_or(DaemonError::ProfileNotFound)?;
-        Ok(row.lock_record.primary_slot.unwrap(password).is_ok())
+        let mut lr = row.lock_record.clone();
+        let pw_owned = Zeroizing::new(password.to_string());
+        let (updated_lr, outcome) = tokio::task::spawn_blocking(move || {
+            let res = lr.unlock(&pw_owned);
+            res.map(|o| (lr, o))
+        })
+        .await
+        .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))??;
+        row.lock_record = updated_lr;
+        let wipe_reason = match &outcome {
+            UnlockOutcome::DuressTriggered(_) => Some("profile reset"),
+            UnlockOutcome::MaxAttemptsWipe(_) => Some("max wrong password attempts"),
+            _ => None,
+        };
+        if matches!(outcome, UnlockOutcome::DuressTriggered(_)) {
+            row.lock_record.duress_verifier = None;
+        }
+        self.storage
+            .update_lock_record(profile_id, &row.lock_record)
+            .await?;
+        match outcome {
+            UnlockOutcome::Unlocked(_) => Ok(PasswordVerifyOutcome::Valid),
+            UnlockOutcome::MaxAttemptsWipe(target) | UnlockOutcome::DuressTriggered(target) => {
+                self.storage
+                    .execute_selective_wipe(profile_id, &target)
+                    .await?;
+                let was_active = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.profile_id == profile_id);
+                if was_active {
+                    self.lock_profile();
+                }
+                Ok(PasswordVerifyOutcome::Wiped {
+                    was_active,
+                    reason: wipe_reason.unwrap_or("profile reset"),
+                })
+            }
+            UnlockOutcome::InvalidPassword { .. } => Ok(PasswordVerifyOutcome::Invalid),
+        }
+    }
+
+    pub async fn verify_profile_password(
+        &mut self,
+        profile_id: Uuid,
+        password: &str,
+    ) -> Result<bool, DaemonError> {
+        Ok(matches!(
+            self.verify_profile_password_detailed(profile_id, password)
+                .await?,
+            PasswordVerifyOutcome::Valid
+        ))
     }
 
     /// Encrypts and persists the active session's mutated `SocialGraph` to SQLite.
@@ -678,6 +919,9 @@ impl ProfileManager {
 
     /// Locks the active profile, zeroizing DEK, IdentityKey, SecretLayerKey, and all SuperSecret RAM buffers.
     pub fn lock_profile(&mut self) {
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        self.secret_epoch.fetch_add(1, Ordering::AcqRel);
+        self.clear_all_super_secret_ram();
         if let Some(mut session) = self.active.take() {
             for (_, mut buf) in session.super_secret_sessions.drain() {
                 buf.burn();
@@ -697,15 +941,21 @@ impl ProfileManager {
             .as_ref()
             .ok_or(DaemonError::ProfileLocked)?
             .profile_id;
-        let mut row = self
+        let row = self
             .storage
             .get_profile(profile_id)
             .await?
             .ok_or(DaemonError::ProfileNotFound)?;
-        row.lock_record.change_password(old_password, new_password)?;
-        self.storage
-            .update_lock_record(profile_id, &row.lock_record)
-            .await?;
+        let mut lr = row.lock_record;
+        let old_pw = Zeroizing::new(old_password.to_string());
+        let new_pw = Zeroizing::new(new_password.to_string());
+        let lr = tokio::task::spawn_blocking(move || {
+            lr.change_password(&old_pw, &new_pw)?;
+            Ok::<_, rune_core::CoreError>(lr)
+        })
+        .await
+        .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))??;
+        self.storage.update_lock_record(profile_id, &lr).await?;
         Ok(())
     }
 
@@ -719,16 +969,21 @@ impl ProfileManager {
             .as_ref()
             .ok_or(DaemonError::ProfileLocked)?
             .profile_id;
-        let mut row = self
+        let row = self
             .storage
             .get_profile(profile_id)
             .await?
             .ok_or(DaemonError::ProfileNotFound)?;
-        row.lock_record
-            .set_duress_password(primary_password, duress_password)?;
-        self.storage
-            .update_lock_record(profile_id, &row.lock_record)
-            .await?;
+        let mut lr = row.lock_record;
+        let prim = Zeroizing::new(primary_password.to_string());
+        let dur = Zeroizing::new(duress_password.to_string());
+        let lr = tokio::task::spawn_blocking(move || {
+            lr.set_duress_password(&prim, &dur)?;
+            Ok::<_, rune_core::CoreError>(lr)
+        })
+        .await
+        .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))??;
+        self.storage.update_lock_record(profile_id, &lr).await?;
         Ok(())
     }
 
@@ -826,17 +1081,28 @@ impl ProfileManager {
     }
 
     pub async fn configure_secret_layer(&mut self, secret_password: &str) -> Result<(), DaemonError> {
-        let session = self.active.as_mut().ok_or(DaemonError::ProfileLocked)?;
-        let (cfg, key) = SecretLayerConfig::create(secret_password, self.kdf)?;
+        let profile_id = self
+            .active
+            .as_ref()
+            .ok_or(DaemonError::ProfileLocked)?
+            .profile_id;
+        let pw = Zeroizing::new(secret_password.to_string());
+        let kdf = self.kdf;
+        let (cfg, key) = tokio::task::spawn_blocking(move || SecretLayerConfig::create(&pw, kdf))
+            .await
+            .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))??;
         self.storage
-            .update_secret_config(session.profile_id, Some(&cfg))
+            .update_secret_config(profile_id, Some(&cfg))
             .await?;
-        session.secret_key = Some(key);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        session.last_secret_activity_at = now;
+        self.secret_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(session) = self.active.as_mut() {
+            session.secret_key = Some(key);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            session.last_secret_activity_at = now;
+        }
         Ok(())
     }
 
@@ -854,9 +1120,12 @@ impl ProfileManager {
         let cfg = row.secret_config.ok_or_else(|| {
             DaemonError::InvalidState("secret layer password not configured yet".into())
         })?;
-        let key = cfg
-            .unlock(secret_password)
+        let pw = Zeroizing::new(secret_password.to_string());
+        let key = tokio::task::spawn_blocking(move || cfg.unlock(&pw))
+            .await
+            .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))?
             .map_err(|_| DaemonError::InvalidPassword)?;
+        self.secret_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(s) = self.active.as_mut() {
             s.secret_key = Some(key);
             let now = std::time::SystemTime::now()
@@ -869,6 +1138,7 @@ impl ProfileManager {
     }
 
     pub fn lock_secret_layer(&mut self) {
+        self.secret_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(s) = self.active.as_mut() {
             s.secret_key = None; // Zeroized on Drop
         }
@@ -994,6 +1264,25 @@ impl ProfileManager {
                     .entry(peer)
                     .or_default()
                     .push(body.as_bytes().to_vec());
+                if let Ok(mut ram_map) = self.super_secret_ram_msgs.write() {
+                    let list = ram_map.entry(peer).or_default();
+                    if list.len() >= 512 {
+                        let mut oldest = list.remove(0);
+                        oldest.body.zeroize();
+                    }
+                    list.push(DecryptedLocalMessage {
+                        msg_id,
+                        scope_id: scope_id.to_string(),
+                        channel_id,
+                        privacy_level: PrivacyLevel::SuperSecret,
+                        sender_pubkey,
+                        body: body.to_string(),
+                        created_at: now,
+                        edited_at: None,
+                        is_deleted: false,
+                        expires_at: None,
+                    });
+                }
                 Ok(())
             }
         }
@@ -1173,7 +1462,7 @@ impl ProfileManager {
         Ok(hits)
     }
 
-    /// Edits a stored `Common`/`Shadow` message strictly if `editor_pubkey == original_sender`,
+    /// Edits a stored `Common`, `Shadow`, OR `Secret` message strictly if `editor_pubkey == original_sender`,
     /// preserving original `created_at` and setting `edited_at`.
     pub async fn edit_local_message(
         &mut self,
@@ -1185,35 +1474,71 @@ impl ProfileManager {
         edited_at: i64,
     ) -> Result<bool, DaemonError> {
         let session = self.active.as_ref().ok_or(DaemonError::ProfileLocked)?;
-        let Some(existing) = self.storage.get_message(session.profile_id, &msg_id).await? else {
-            return Ok(false);
-        };
-        if existing.scope_id != scope_id
-            || existing.channel_id != channel_id
-            || existing.sender_pubkey != editor_pubkey
-            || existing.is_deleted
-        {
-            return Ok(false);
-        }
-        let aad = message_aad(
-            AAD_LOCAL_MSG,
-            &msg_id,
-            scope_id,
-            &channel_id,
-            &editor_pubkey,
-            existing.privacy_level,
-        );
-        let (nonce, ciphertext) = session.dek.encrypt(new_body.as_bytes(), &aad)?;
-        self.storage
-            .update_message_edit(
-                session.profile_id,
+        if let Some(existing) = self.storage.get_message(session.profile_id, &msg_id).await? {
+            if existing.scope_id != scope_id
+                || existing.channel_id != channel_id
+                || existing.sender_pubkey != editor_pubkey
+                || existing.is_deleted
+            {
+                return Ok(false);
+            }
+            let aad = message_aad(
+                AAD_LOCAL_MSG,
                 &msg_id,
+                scope_id,
+                &channel_id,
                 &editor_pubkey,
-                &nonce,
-                &ciphertext,
-                edited_at,
-            )
-            .await
+                existing.privacy_level,
+            );
+            let (nonce, ciphertext) = session.dek.encrypt(new_body.as_bytes(), &aad)?;
+            return self
+                .storage
+                .update_message_edit(
+                    session.profile_id,
+                    &msg_id,
+                    &editor_pubkey,
+                    &nonce,
+                    &ciphertext,
+                    edited_at,
+                )
+                .await;
+        }
+        // Check `secret_messages` when Secret layer is unlocked!
+        if let Some(sk) = session.secret_key.as_ref()
+            && let Some(existing) = self
+                .storage
+                .get_secret_message(session.profile_id, &msg_id)
+                .await?
+        {
+            if existing.scope_id != scope_id
+                || existing.channel_id != channel_id
+                || existing.sender_pubkey != editor_pubkey
+                || existing.is_deleted
+            {
+                return Ok(false);
+            }
+            let aad = message_aad(
+                AAD_SECRET_MSG,
+                &msg_id,
+                scope_id,
+                &channel_id,
+                &editor_pubkey,
+                PrivacyLevel::Secret,
+            );
+            let (nonce, ciphertext) = sk.encrypt(new_body.as_bytes(), &aad)?;
+            return self
+                .storage
+                .update_secret_message_edit(
+                    session.profile_id,
+                    &msg_id,
+                    &editor_pubkey,
+                    &nonce,
+                    &ciphertext,
+                    edited_at,
+                )
+                .await;
+        }
+        Ok(false)
     }
 
     /// Marks a local message deleted and physically wipes its ciphertext from SQLite.
@@ -1237,6 +1562,11 @@ impl ProfileManager {
             my_id: s.identity.rune_id(),
             dek: s.dek.clone(),
             secret_key: s.secret_key.clone(),
+            expected_session_epoch: self.session_epoch.load(Ordering::Acquire),
+            session_epoch: Arc::clone(&self.session_epoch),
+            expected_secret_epoch: self.secret_epoch.load(Ordering::Acquire),
+            secret_epoch: Arc::clone(&self.secret_epoch),
+            super_secret_ram_msgs: Arc::clone(&self.super_secret_ram_msgs),
         })
     }
 
@@ -1452,6 +1782,7 @@ impl ProfileManager {
     }
 
     pub fn burn_super_secret_session(&mut self, peer: &RuneId) {
+        self.clear_super_secret_ram_for_peer(peer);
         if let Some(session) = self.active.as_mut()
             && let Some(mut buf) = session.super_secret_sessions.remove(peer)
         {
@@ -1478,9 +1809,11 @@ impl ProfileManager {
             .get_profile(profile_id)
             .await?
             .ok_or(DaemonError::ProfileNotFound)?;
-        row.lock_record
-            .primary_slot
-            .unwrap(confirm_password)
+        let pw = Zeroizing::new(confirm_password.to_string());
+        let primary_slot = row.lock_record.primary_slot.clone();
+        tokio::task::spawn_blocking(move || primary_slot.unwrap(&pw))
+            .await
+            .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))?
             .map_err(|_| DaemonError::InvalidPassword)?;
 
         let rev = {
@@ -1525,9 +1858,11 @@ impl ProfileManager {
             .get_profile(profile_id)
             .await?
             .ok_or(DaemonError::ProfileNotFound)?;
-        row.lock_record
-            .primary_slot
-            .unwrap(confirm_password)
+        let pw = Zeroizing::new(confirm_password.to_string());
+        let primary_slot = row.lock_record.primary_slot.clone();
+        tokio::task::spawn_blocking(move || primary_slot.unwrap(&pw))
+            .await
+            .map_err(|e| DaemonError::InvalidState(format!("KDF task failed: {e}")))?
             .map_err(|_| DaemonError::InvalidPassword)?;
 
         let tombstone = {
@@ -1570,7 +1905,8 @@ impl ProfileManager {
 }
 
 /// Lock-free snapshot of the active profile's read handle (SQLite pool + zeroized-on-drop keys)
-/// so `ListMessages` serves local chat history in ~1 ms even while slow network syncs hold `DaemonEngine`.
+/// guarded by atomic `session_epoch` and `secret_epoch` counters so `LockProfile`, `LockSecretLayer`,
+/// or `DuressWipe` NEVER leaks decrypted plaintext from an in-flight `ListMessages` read!
 #[derive(Clone)]
 pub struct LocalMessageReader {
     storage: DaemonStorage,
@@ -1578,9 +1914,26 @@ pub struct LocalMessageReader {
     my_id: RuneId,
     dek: DataEncryptionKey,
     secret_key: Option<SecretLayerKey>,
+    expected_session_epoch: u64,
+    session_epoch: Arc<AtomicU64>,
+    expected_secret_epoch: u64,
+    secret_epoch: Arc<AtomicU64>,
+    super_secret_ram_msgs: Arc<RwLock<HashMap<RuneId, Vec<DecryptedLocalMessage>>>>,
 }
 
 impl LocalMessageReader {
+    fn check_session_still_valid(&self) -> Result<(), DaemonError> {
+        if self.session_epoch.load(Ordering::Acquire) != self.expected_session_epoch {
+            return Err(DaemonError::ProfileLocked);
+        }
+        Ok(())
+    }
+
+    fn is_secret_still_valid(&self) -> bool {
+        self.secret_key.is_some()
+            && self.secret_epoch.load(Ordering::Acquire) == self.expected_secret_epoch
+    }
+
     pub async fn read_hydrated_history(
         &self,
         scope_id: &str,
@@ -1590,6 +1943,8 @@ impl LocalMessageReader {
         limit: Option<u32>,
         before_ts: Option<i64>,
     ) -> Result<Vec<rune_proto::HydratedMessage>, DaemonError> {
+        self.check_session_still_valid()?;
+
         let rows = self
             .storage
             .list_messages_page(self.profile_id, scope_id, channel_id, limit, before_ts)
@@ -1629,10 +1984,11 @@ impl LocalMessageReader {
         }
 
         if include_secret
+            && self.is_secret_still_valid()
             && let Some(sk) = &self.secret_key
             && let Ok(sec_rows) = self
                 .storage
-                .list_secret_messages(self.profile_id, scope_id, channel_id)
+                .list_secret_messages_page(self.profile_id, scope_id, channel_id, limit, before_ts)
                 .await
         {
             for r in sec_rows {
@@ -1670,6 +2026,38 @@ impl LocalMessageReader {
             }
         }
 
+        // Also include strictly RAM-only active `SuperSecret` messages for this scope (survives WebView reload,
+        // disappears permanently on lock/burn/process exit!).
+        if let Ok(ram_map) = self.super_secret_ram_msgs.read() {
+            for list in ram_map.values() {
+                for m in list {
+                    if m.scope_id == scope_id
+                        && m.channel_id == *channel_id
+                        && before_ts.is_none_or(|bts| m.created_at <= bts)
+                    {
+                        msgs.push(m.clone());
+                    }
+                }
+            }
+        }
+
+        // Re-verify epoch AFTER all SQLite/decryption work! If profile or secret layer locked
+        // mid-read, zeroize and refuse to return decrypted plaintext!
+        if self.check_session_still_valid().is_err() {
+            for m in &mut msgs {
+                m.body.zeroize();
+            }
+            return Err(DaemonError::ProfileLocked);
+        }
+        if include_secret && self.secret_key.is_some() && !self.is_secret_still_valid() {
+            for m in &mut msgs {
+                if m.privacy_level == PrivacyLevel::Secret {
+                    m.body.zeroize();
+                }
+            }
+            msgs.retain(|m| m.privacy_level != PrivacyLevel::Secret);
+        }
+
         let scope_receipts = self
             .storage
             .list_receipts_for_scope(self.profile_id, scope_id)
@@ -1677,6 +2065,10 @@ impl LocalMessageReader {
             .unwrap_or_default();
         let mut receipt_map: std::collections::HashMap<MessageId, rune_proto::ReceiptStatus> =
             std::collections::HashMap::new();
+        let mut read_by_map: std::collections::HashMap<
+            MessageId,
+            Vec<rune_proto::MessageReadReceipt>,
+        > = std::collections::HashMap::new();
         for r in scope_receipts {
             if r.by_pubkey == self.my_id {
                 continue;
@@ -1689,6 +2081,23 @@ impl LocalMessageReader {
                     }
                 })
                 .or_insert(r.status);
+            if matches!(r.status, rune_proto::ReceiptStatus::Read) {
+                let list = read_by_map.entry(r.msg_id).or_default();
+                if let Some(existing) = list.iter_mut().find(|item| item.by == r.by_pubkey) {
+                    if r.updated_at > existing.at {
+                        existing.at = r.updated_at;
+                    }
+                } else {
+                    list.push(rune_proto::MessageReadReceipt {
+                        by: r.by_pubkey,
+                        status: r.status,
+                        at: r.updated_at,
+                    });
+                }
+            }
+        }
+        for list in read_by_map.values_mut() {
+            list.sort_by_key(|item| item.at);
         }
 
         msgs.sort_by_key(|m| m.created_at);
@@ -1696,6 +2105,7 @@ impl LocalMessageReader {
             .into_iter()
             .map(|m| {
                 let receipt_status = receipt_map.get(&m.msg_id).copied();
+                let read_by = read_by_map.remove(&m.msg_id).unwrap_or_default();
                 rune_proto::HydratedMessage {
                     msg_id: m.msg_id,
                     scope_id: m.scope_id,
@@ -1708,6 +2118,7 @@ impl LocalMessageReader {
                     is_deleted: m.is_deleted,
                     expires_at: m.expires_at,
                     receipt_status,
+                    read_by,
                 }
             })
             .collect())

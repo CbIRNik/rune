@@ -64,18 +64,24 @@ pub struct IpcConfig {
 }
 
 impl IpcConfig {
-    /// Strict default allowlist for local Web UI (`apps/web` Vite/Tauri) and loopback IPC port.
+    /// Strict default allowlist for local Web UI (`apps/web` Tauri/desktop) and loopback IPC port.
+    /// Vite/Node dev server origins (`:5173`, `:5174`, `:3000`) are permitted ONLY in debug builds!
     pub fn default_for_port(ipc_port: u16, extra_origins: Vec<String>) -> Self {
         let mut allowed = vec![
-            "http://localhost:5173".to_string(),
-            "http://127.0.0.1:5173".to_string(),
-            "http://localhost:5174".to_string(),
-            "http://127.0.0.1:5174".to_string(),
-            "http://localhost:3000".to_string(),
-            "http://127.0.0.1:3000".to_string(),
             "tauri://localhost".to_string(),
             "https://tauri.localhost".to_string(),
         ];
+        #[cfg(debug_assertions)]
+        {
+            allowed.extend([
+                "http://localhost:5173".to_string(),
+                "http://127.0.0.1:5173".to_string(),
+                "http://localhost:5174".to_string(),
+                "http://127.0.0.1:5174".to_string(),
+                "http://localhost:3000".to_string(),
+                "http://127.0.0.1:3000".to_string(),
+            ]);
+        }
         if ipc_port > 0 {
             allowed.push(format!("http://127.0.0.1:{ipc_port}"));
             allowed.push(format!("http://localhost:{ipc_port}"));
@@ -106,6 +112,8 @@ pub struct IpcState {
     /// Lock-free health status slots so `/v1/health` NEVER blocks on `Mutex<DaemonEngine>`.
     unlocked_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     p2p_addr_slot: Option<Arc<tokio::sync::RwLock<Option<EndpointAddr>>>>,
+    /// Lock-free broadcast sender so WS clients subscribe immediately without locking `DaemonEngine`!
+    events_tx: Option<tokio::sync::broadcast::Sender<DaemonEvent>>,
     /// Dedicated HTTP client for streaming upstream audio over `/v1/audio-share/proxy/{track_id}`
     /// with redirect-SSRF protection.
     audio_proxy_http: reqwest::Client,
@@ -118,58 +126,69 @@ impl IpcState {
             .into_iter()
             .filter_map(|o| normalize_origin(&o))
             .collect();
-        let (initial_ctx, initial_plugins, initial_reader, unlocked_flag, p2p_addr_slot, push_rx) =
-            engine
-                .try_lock()
-                .ok()
-                .map(|mut eng| {
-                    let push_rx = eng.take_push_actions_rx();
-                    (
-                        Some(eng.snapshot_update_context()),
-                        Some(eng.plugins()),
-                        Some(eng.local_reader_slot()),
-                        Some(eng.unlocked_flag()),
-                        Some(eng.p2p_addr_slot()),
-                        push_rx,
-                    )
-                })
-                .unwrap_or((None, None, None, None, None, None));
+        let (
+            initial_ctx,
+            initial_plugins,
+            initial_reader,
+            unlocked_flag,
+            p2p_addr_slot,
+            events_tx,
+            sync_queue_opt,
+        ) = engine
+            .try_lock()
+            .ok()
+            .map(|mut eng| {
+                let sq = eng.take_sync_queue();
+                (
+                    Some(eng.snapshot_update_context()),
+                    Some(eng.plugins()),
+                    Some(eng.local_reader_slot()),
+                    Some(eng.unlocked_flag()),
+                    Some(eng.p2p_addr_slot()),
+                    Some(eng.events_tx()),
+                    sq,
+                )
+            })
+            .unwrap_or((None, None, None, None, None, None, None));
 
-        // Spawn the unified background push driver + inactivity auto-lock timer when running inside Tokio.
+        // Spawn the single unified background push driver + inactivity auto-lock timer
+        // (executes KeyPackage uploads strictly OUTSIDE `Mutex<DaemonEngine>`!).
         if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
             let eng_bg = Arc::clone(&engine);
             rt_handle.spawn(async move {
-                let mut rx_opt = push_rx;
-                if rx_opt.is_none() {
-                    rx_opt = eng_bg.lock().await.take_push_actions_rx();
+                let mut q_opt = sync_queue_opt;
+                if q_opt.is_none() {
+                    q_opt = eng_bg.lock().await.take_sync_queue();
                 }
+                let Some(q) = q_opt else {
+                    // Another `IpcState` already owns the background driver for this engine.
+                    return;
+                };
                 let mut auto_lock_iv = tokio::time::interval(Duration::from_secs(15));
                 auto_lock_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 auto_lock_iv.tick().await;
                 loop {
-                    if let Some(rx) = rx_opt.as_mut() {
-                        tokio::select! {
-                            action_opt = rx.recv() => {
-                                let Some(action) = action_opt else {
-                                    rx_opt = None;
-                                    continue;
-                                };
-                                let mut eng = eng_bg.lock().await;
-                                eng.apply_push_action(action).await;
-                            }
-                            _ = auto_lock_iv.tick() => {
-                                let now = unix_now();
+                    tokio::select! {
+                        action_opt = q.recv() => {
+                            let Some(action) = action_opt else {
+                                break;
+                            };
+                            let mut eng = eng_bg.lock().await;
+                            eng.apply_push_action(action).await;
+                        }
+                        _ = auto_lock_iv.tick() => {
+                            let now = unix_now();
+                            let prep_kp = {
                                 let mut eng = eng_bg.lock().await;
                                 let _ = eng.check_auto_lock(now).await;
-                                eng.replenish_key_packages_if_needed(now).await;
+                                eng.prepare_replenish_key_packages(now).await
+                            };
+                            if let Some(prep) = prep_kp {
+                                tokio::spawn(async move {
+                                    DaemonEngine::execute_replenish_key_packages(prep).await;
+                                });
                             }
                         }
-                    } else {
-                        auto_lock_iv.tick().await;
-                        let now = unix_now();
-                        let mut eng = eng_bg.lock().await;
-                        let _ = eng.check_auto_lock(now).await;
-                        eng.replenish_key_packages_if_needed(now).await;
                     }
                 }
             });
@@ -200,8 +219,23 @@ impl IpcState {
             local_reader: initial_reader,
             unlocked_flag,
             p2p_addr_slot,
+            events_tx,
             audio_proxy_http,
         }
+    }
+
+    /// Creates a secondary listener handle (e.g. UDS alongside TCP) sharing the same `DaemonEngine`,
+    /// token, caches, and single background driver without spawning a duplicate background loop.
+    pub fn with_config(&self, cfg: IpcConfig) -> Self {
+        let allowed_origins = cfg
+            .allowed_origins
+            .into_iter()
+            .filter_map(|o| normalize_origin(&o))
+            .collect();
+        let mut cloned = self.clone();
+        cloned.allowed_origins = Arc::new(allowed_origins);
+        cloned.allow_uds_without_host = cfg.allow_uds_without_host;
+        cloned
     }
 
     pub async fn plugins(&self) -> PluginManager {
@@ -297,6 +331,10 @@ pub fn build_ipc_router(state: IpcState) -> Router {
         .route(
             "/v1/voice/leave-active",
             post(voice_leave_active_handler).options(cors_preflight),
+        )
+        .route(
+            "/v1/voice/sframe-key",
+            get(voice_sframe_key_handler).options(cors_preflight),
         )
         .layer(DefaultBodyLimit::max(MAX_IPC_HTTP_BODY_BYTES))
         .layer(
@@ -637,6 +675,40 @@ async fn voice_leave_active_handler(
 }
 
 #[derive(Deserialize)]
+struct SframeKeyQuery {
+    room_id: String,
+}
+
+async fn voice_sframe_key_handler(
+    State(state): State<IpcState>,
+    Query(query): Query<SframeKeyQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let origin = match verify_request_security(&state, &headers, false) {
+        Ok(o) => o,
+        Err(code) => return code.into_response(),
+    };
+    let res = {
+        let eng = state.engine.lock().await;
+        eng.export_sframe_key_b64(&query.room_id)
+    };
+    match res {
+        Ok(key_b64) => attach_cors(
+            Json(serde_json::json!({ "ok": true, "key_b64": key_b64 })).into_response(),
+            origin,
+        ),
+        Err(err) => attach_cors(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response(),
+            origin,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
 struct AudioProxyQuery {
     s: Option<String>,
 }
@@ -956,9 +1028,10 @@ async fn handle_ws_connection(socket: WebSocket, state: IpcState) {
         }
     }
 
-    // 2. Subscribe to live `DaemonEvent` broadcast stream and enter non-blocking command/event loop.
-    // Commands execute concurrently in bounded spawned tasks so slow operations NEVER stall live pushes!
-    let mut events_rx = {
+    // 2. Subscribe to live `DaemonEvent` broadcast stream lock-free so opening WS NEVER stalls on engine lock!
+    let mut events_rx = if let Some(tx) = &state.events_tx {
+        tx.subscribe()
+    } else {
         let eng = state.engine.lock().await;
         eng.subscribe_events()
     };
@@ -1286,16 +1359,93 @@ async fn dispatch_command_inner(
                 .cloned()
                 .collect();
             let target_nodes = if active_nodes.is_empty() {
-                prep.nodes
+                prep.nodes.clone()
             } else {
                 active_nodes
             };
+
+            // Resolve verified target X25519 device keys outside `Mutex<DaemonEngine>` when not
+            // already cached (e.g. non-friend guild voice room participants) so signaling is
+            // ALWAYS strictly E2EE (`rune_sig_e2ee == 2`) with ZERO plaintext downgrade!
+            let mut target_keys = prep.target_x25519_keys.clone();
+            if target_keys.is_empty() {
+                let probe_futs = target_nodes.iter().take(4).map(|n| {
+                    let c = prep.node_client.clone();
+                    let n_c = n.clone();
+                    let rid = prep.room_id.clone();
+                    let t_id = prep.target;
+                    let id_copy =
+                        rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                    async move {
+                        let card_res = tokio::time::timeout(
+                            Duration::from_millis(1200),
+                            c.get_user_profile(&n_c, &t_id, Some(&id_copy), None),
+                        )
+                        .await;
+                        let states_res = tokio::time::timeout(
+                            Duration::from_millis(1200),
+                            c.get_room_voice_states(&n_c, &id_copy, &rid),
+                        )
+                        .await;
+                        (card_res, states_res)
+                    }
+                });
+                let mut found_cards = Vec::new();
+                let mut found_states = Vec::new();
+                for (card_res, states_res) in futures_util::future::join_all(probe_futs).await {
+                    if let Ok(Ok(Some(card))) = card_res
+                        && card.rune_id == prep.target
+                        && rune_core::identity::verify_user_profile_card(&card).is_ok()
+                    {
+                        let revoked: Vec<_> = card
+                            .revoked_devices
+                            .iter()
+                            .map(|r| r.device_pubkey)
+                            .collect();
+                        for d in &card.devices {
+                            if !revoked.contains(&d.device_pubkey)
+                                && !target_keys.contains(&d.device_x25519_pubkey)
+                            {
+                                target_keys.push(d.device_x25519_pubkey);
+                            }
+                        }
+                        found_cards.push(card);
+                    }
+                    if let Ok(Ok(states)) = states_res {
+                        for st in states {
+                            if st.rune_id == prep.target
+                                && rune_core::voice::verify_voice_state(&st).is_ok()
+                            {
+                                let xk = st.device_cert.device_x25519_pubkey;
+                                if !target_keys.contains(&xk) {
+                                    target_keys.push(xk);
+                                }
+                                found_states.push(st);
+                            }
+                        }
+                    }
+                }
+                if !found_cards.is_empty() || !found_states.is_empty() {
+                    let mut eng = engine.lock().await;
+                    if eng.profiles().session_epoch() == prep.session_epoch {
+                        for c in &found_cards {
+                            eng.cache_peer_profile_keys(c);
+                        }
+                        for st in &found_states {
+                            eng.cache_voice_state_key(st);
+                        }
+                    }
+                }
+            }
+
+            let wire_signal_json = prep.seal_for_keys(&target_keys)?;
+
             let mut in_flight: futures_util::stream::FuturesUnordered<_> = target_nodes
                 .into_iter()
                 .map(|n| {
                     let c = prep.node_client.clone();
                     let rid = prep.room_id.clone();
-                    let sig = prep.signal_json.clone();
+                    let sig = wire_signal_json.clone();
                     let id_copy =
                         rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
                     async move {
@@ -1351,7 +1501,7 @@ async fn dispatch_command_inner(
                 .cloned()
                 .collect();
             let target_nodes = if active_nodes.is_empty() {
-                prep.nodes
+                prep.nodes.clone()
             } else {
                 active_nodes
             };
@@ -1376,9 +1526,16 @@ async fn dispatch_command_inner(
             for res in futures_util::future::join_all(futs).await {
                 if let Ok(Ok(list)) = res {
                     for pkt in list {
-                        let dedup_key = (pkt.sender, pkt.room_id.clone(), pkt.signal_json.clone());
+                        let Some(opened) = prep.open_packet(pkt) else {
+                            continue;
+                        };
+                        let dedup_key = (
+                            opened.sender,
+                            opened.room_id.clone(),
+                            opened.signal_json.clone(),
+                        );
                         if seen.insert(dedup_key) {
-                            signals.push(pkt);
+                            signals.push(opened);
                         }
                     }
                 }
@@ -1397,7 +1554,7 @@ async fn dispatch_command_inner(
                 .cloned()
                 .collect();
             let target_nodes = if active_nodes.is_empty() {
-                prep.nodes
+                prep.nodes.clone()
             } else {
                 active_nodes
             };
@@ -1444,7 +1601,7 @@ async fn dispatch_command_inner(
                 .cloned()
                 .collect();
             let target_nodes = if active_nodes.is_empty() {
-                prep.nodes
+                prep.nodes.clone()
             } else {
                 active_nodes
             };
@@ -1482,8 +1639,12 @@ async fn dispatch_command_inner(
                 }
             }
             let states: Vec<rune_proto::VoiceState> = by_user.into_values().collect();
-            if !states.is_empty() {
-                engine.lock().await.commit_verified_voice_states(&states);
+            let committed = engine
+                .lock()
+                .await
+                .commit_verified_voice_states(prep.session_epoch, &states);
+            if !committed {
+                return Err(DaemonError::ProfileLocked);
             }
             Ok(vec![DaemonEvent::RoomVoiceStates { room_id, states }])
         }
@@ -1507,8 +1668,12 @@ async fn dispatch_command_inner(
                 .into_iter()
                 .filter(|st| rune_core::voice::verify_voice_state(st).is_ok())
                 .collect();
-            if !states.is_empty() {
-                engine.lock().await.commit_verified_voice_states(&states);
+            let committed = engine
+                .lock()
+                .await
+                .commit_verified_voice_states(prep.session_epoch, &states);
+            if !committed {
+                return Err(DaemonError::ProfileLocked);
             }
             Ok(vec![DaemonEvent::GuildVoiceStates { guild_id, states }])
         }
@@ -1551,6 +1716,289 @@ async fn dispatch_command_inner(
             };
             let track = plugins_mgr.resolve_audio_url(&url).await?;
             Ok(vec![DaemonEvent::AudioTrackResolved { track }])
+        }
+        ClientCommand::ExportProfileBackup { backup_password } => {
+            let (display_name, graph, session_epoch, session_epoch_handle) = {
+                let eng = engine.lock().await;
+                let s = eng
+                    .profiles()
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?;
+                (
+                    s.display_name.clone(),
+                    s.social_graph.clone(),
+                    eng.profiles().session_epoch(),
+                    eng.profiles().session_epoch_handle(),
+                )
+            };
+            let pw = Zeroizing::new(backup_password);
+            let (filename, bytes_b64) = tokio::task::spawn_blocking(move || {
+                let backup =
+                    export_profile_backup(&graph, None, &pw, KdfParams::production())?;
+                let raw = serde_json::to_vec_pretty(&backup)
+                    .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+                let safe_name: String = display_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let filename = format!(
+                    "{}.rune-profile",
+                    if safe_name.is_empty() {
+                        "rune"
+                    } else {
+                        &safe_name
+                    }
+                );
+                let bytes_b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+                Ok::<(String, String), DaemonError>((filename, bytes_b64))
+            })
+            .await
+            .map_err(|e| DaemonError::InvalidState(format!("backup export task failed: {e}")))??;
+            if session_epoch_handle.load(std::sync::atomic::Ordering::Acquire) != session_epoch {
+                return Err(DaemonError::ProfileLocked);
+            }
+            Ok(vec![DaemonEvent::ProfileBackupExported {
+                filename,
+                bytes_b64,
+            }])
+        }
+        ClientCommand::UploadFileBlob {
+            node,
+            guild_id,
+            filename,
+            mime_type,
+            data_b64,
+            p2p_only,
+        } => {
+            let prep = {
+                let eng = engine.lock().await;
+                eng.prepare_upload_file_blob(node, guild_id, p2p_only)?
+            };
+            let target_node = if prep.p2p_only {
+                None
+            } else {
+                Some(prep.target_node.clone().ok_or_else(|| {
+                    DaemonError::Network("no storage node connected for file upload".into())
+                })?)
+            };
+            // Decode base64 off the Tokio async worker pool and without holding `Mutex<DaemonEngine>`.
+            let raw = tokio::task::spawn_blocking(move || {
+                base64::engine::general_purpose::STANDARD
+                    .decode(data_b64.trim())
+                    .map_err(|e| DaemonError::InvalidState(format!("invalid base64 file data: {e}")))
+            })
+            .await
+            .map_err(|e| DaemonError::InvalidState(format!("base64 decode task failed: {e}")))??;
+            let size_bytes = raw.len() as u64;
+
+            let (max_allowed, locations) = if prep.p2p_only {
+                (u64::MAX, vec![rune_proto::BlobLocation::Peer(prep.my_device_id)])
+            } else {
+                let target = target_node.ok_or_else(|| {
+                    DaemonError::Network("no storage node connected for file upload".into())
+                })?;
+                let info = prep.node_client.get_info(&target).await?;
+                (
+                    info.max_stored_blob_bytes,
+                    vec![rune_proto::BlobLocation::StorageNode(target)],
+                )
+            };
+
+            let locations_for_enc = locations.clone();
+            let (ext_ref, enc_blob) = tokio::task::spawn_blocking(move || {
+                let (content_payload, blob_opt) = rune_core::blob::prepare_content_payload(
+                    &raw,
+                    0, // Force ExternalRef for explicit file blob upload
+                    max_allowed,
+                    rune_core::blob::ExternalContentMeta {
+                        mime_type,
+                        filename: Some(filename),
+                        blurhash: None,
+                        thumbnail: None,
+                        locations: locations_for_enc,
+                    },
+                )?;
+                let rune_proto::ContentPayload::ExternalRef(ext_ref) = content_payload else {
+                    return Err(DaemonError::InvalidState("file expected ExternalRef".into()));
+                };
+                let enc_blob = blob_opt
+                    .ok_or_else(|| DaemonError::InvalidState("missing blob".into()))?;
+                Ok::<(rune_proto::ExternalBlobRef, rune_core::blob::EncryptedBlobData), DaemonError>((
+                    *ext_ref, enc_blob,
+                ))
+            })
+            .await
+            .map_err(|e| DaemonError::InvalidState(format!("blob encrypt task failed: {e}")))??;
+
+            if prep
+                .session_epoch_handle
+                .load(std::sync::atomic::Ordering::Acquire)
+                != prep.session_epoch
+            {
+                return Err(DaemonError::ProfileLocked);
+            }
+
+            match &locations[0] {
+                rune_proto::BlobLocation::StorageNode(n) => {
+                    let effective_guild = prep.guild_id.unwrap_or(GuildId(prep.my_id.0));
+                    let identity =
+                        rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                    let up_res = prep
+                        .node_client
+                        .upload_blob(
+                            n,
+                            &identity,
+                            &effective_guild,
+                            &enc_blob.blob_id,
+                            enc_blob.ciphertext,
+                            None,
+                        )
+                        .await;
+                    if let Err(DaemonError::RemoteAccountDeleted(Some(ts))) = up_res {
+                        engine
+                            .lock()
+                            .await
+                            .apply_remote_account_tombstone_if_epoch(prep.session_epoch, ts)
+                            .await?;
+                    } else {
+                        up_res?;
+                    }
+                }
+                rune_proto::BlobLocation::Peer(_) => {
+                    let p2p = prep.p2p.as_ref().ok_or_else(|| {
+                        DaemonError::InvalidState("P2P endpoint not running".into())
+                    })?;
+                    p2p.host_p2p_blob(enc_blob.blob_id, enc_blob.ciphertext)
+                        .await;
+                }
+            }
+
+            if prep
+                .session_epoch_handle
+                .load(std::sync::atomic::Ordering::Acquire)
+                != prep.session_epoch
+            {
+                return Err(DaemonError::ProfileLocked);
+            }
+
+            let blob_ref_json = serde_json::to_string(&ext_ref)
+                .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
+            Ok(vec![DaemonEvent::FileBlobUploaded {
+                blob_ref_json,
+                size_bytes,
+            }])
+        }
+        ClientCommand::DownloadFileBlob {
+            blob_ref_json,
+            peer_owner,
+        } => {
+            let ext_ref: rune_proto::ExternalBlobRef = serde_json::from_str(&blob_ref_json)
+                .map_err(|e| DaemonError::InvalidState(format!("invalid ExternalBlobRef: {e}")))?;
+            let prep = {
+                let eng = engine.lock().await;
+                eng.prepare_download_file_blob(peer_owner.as_ref())
+            };
+
+            let mut ciphertext_opt: Option<Vec<u8>> = None;
+            for loc in ext_ref.locations.iter().take(8) {
+                match loc {
+                    rune_proto::BlobLocation::StorageNode(node) => {
+                        let is_trusted_node = prep.trusted_nodes.iter().any(|known| {
+                            known.node_id == node.node_id
+                                && known.api_url.is_some()
+                                && known.api_url.as_deref() == node.api_url.as_deref()
+                        });
+                        let auth_identity = if is_trusted_node {
+                            prep.identity_secret
+                                .map(rune_core::keys::IdentityKeyPair::from_secret_bytes)
+                        } else {
+                            None
+                        };
+                        let res = prep
+                            .node_client
+                            .download_blob(node, auth_identity.as_ref(), &ext_ref.blob_id, None)
+                            .await;
+                        match res {
+                            Ok(ct) => {
+                                ciphertext_opt = Some(ct);
+                                break;
+                            }
+                            Err(DaemonError::RemoteAccountDeleted(Some(ts))) => {
+                                engine
+                                    .lock()
+                                    .await
+                                    .apply_remote_account_tombstone_if_epoch(
+                                        prep.session_epoch,
+                                        ts,
+                                    )
+                                    .await?;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    rune_proto::BlobLocation::Peer(_) => {
+                        if !prep.hide_ip_relay_only
+                            && let (Some(p2p), Some(addr)) =
+                                (prep.p2p.as_ref(), prep.peer_addr.clone())
+                            && let Ok(crate::p2p::PeerWireResponse::BlobData(ct)) = p2p
+                                .send_request(
+                                    addr,
+                                    &crate::p2p::PeerWireRequest::FetchP2pBlob {
+                                        blob_id: ext_ref.blob_id,
+                                    },
+                                )
+                                .await
+                        {
+                            ciphertext_opt = Some(ct);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let ct = ciphertext_opt.ok_or_else(|| {
+                DaemonError::Network("failed to fetch blob from any location".into())
+            })?;
+
+            if prep.identity_secret.is_some()
+                && prep
+                    .session_epoch_handle
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != prep.session_epoch
+            {
+                return Err(DaemonError::ProfileLocked);
+            }
+
+            let blob_id = ext_ref.blob_id;
+            let file_key = ext_ref.file_key;
+            let nonce = ext_ref.nonce;
+            let data_b64 = tokio::task::spawn_blocking(move || {
+                let bytes = rune_core::blob::decrypt_blob(&blob_id, &file_key, &nonce, &ct)?;
+                Ok::<String, DaemonError>(base64::engine::general_purpose::STANDARD.encode(bytes))
+            })
+            .await
+            .map_err(|e| DaemonError::InvalidState(format!("blob decrypt task failed: {e}")))??;
+
+            if prep.identity_secret.is_some()
+                && prep
+                    .session_epoch_handle
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != prep.session_epoch
+            {
+                return Err(DaemonError::ProfileLocked);
+            }
+
+            Ok(vec![DaemonEvent::FileBlobDownloaded {
+                filename: ext_ref.filename,
+                mime_type: ext_ref.mime_type,
+                data_b64,
+            }])
         }
         other => {
             dispatch_locked_command(engine, update_ctx_cache, other, include_broadcast).await
@@ -1709,7 +2157,7 @@ async fn dispatch_locked_command(
                 ProfileUnlockResult::DuressWiped { .. } => {
                     if include_broadcast {
                         Ok(vec![DaemonEvent::AccountWiped {
-                            reason: "duress wipe".into(),
+                            reason: "profile reset".into(),
                         }])
                     } else {
                         Ok(vec![])
@@ -1757,8 +2205,8 @@ async fn dispatch_locked_command(
         }
         ClientCommand::DeleteAccount {
             delete_everywhere,
+            delete_guild_messages,
             confirm_password,
-            ..
         } => {
             if delete_everywhere {
                 let nodes = {
@@ -1791,8 +2239,12 @@ async fn dispatch_locked_command(
                     }
                     all
                 };
-                eng.delete_account_everywhere(&confirm_password, &nodes)
-                    .await?;
+                eng.delete_account_everywhere_with_options(
+                    &confirm_password,
+                    &nodes,
+                    delete_guild_messages,
+                )
+                .await?;
             } else {
                 eng.delete_from_this_device(&confirm_password).await?;
             }
@@ -2207,23 +2659,30 @@ async fn dispatch_locked_command(
         }
         ClientCommand::ForwardMessage {
             source_scope_id,
+            source_channel_id,
             source_msg_id,
             target_peer,
             target_chat_id,
             target_guild_id,
             target_channel_id,
+            target_group_id,
             hide_original_sender,
-            ..
+            forwarded_sender_name,
+            forwarded_original_time,
         } => {
             let (msg_id, forwarded_from) = eng
-                .forward_message(
+                .forward_message_with_options(
                     &source_scope_id,
+                    Some(source_channel_id),
                     source_msg_id,
                     target_peer,
                     target_chat_id,
                     target_guild_id,
                     target_channel_id,
+                    target_group_id,
                     hide_original_sender,
+                    forwarded_sender_name,
+                    forwarded_original_time,
                 )
                 .await?;
             if include_broadcast {
@@ -2639,42 +3098,27 @@ async fn dispatch_locked_command(
             target_msg_id,
             new_body,
         } => {
-            let sender = eng
-                .profiles()
-                .active_session()
-                .ok_or(DaemonError::ProfileLocked)?
-                .identity
-                .rune_id();
-            if scope_id.starts_with("guild:") {
+            let edited_at = if scope_id.starts_with("guild:") {
                 let guild_id = parse_guild_scope(&scope_id)?;
                 eng.edit_guild_message(&guild_id, channel_id, target_msg_id, new_body.clone())
                     .await?;
+                unix_now()
             } else {
-                let edited_at = unix_now();
-                let updated = eng
-                    .profiles_mut()
-                    .edit_local_message(
-                        &scope_id,
-                        channel_id,
-                        target_msg_id,
-                        sender,
-                        &new_body,
-                        edited_at,
-                    )
-                    .await?;
-                if !updated {
-                    return Err(DaemonError::InvalidState(
-                        "cannot edit another user's message".into(),
-                    ));
-                }
-            }
+                eng.edit_direct_or_group_message(
+                    &scope_id,
+                    channel_id,
+                    target_msg_id,
+                    new_body.clone(),
+                )
+                .await?
+            };
             Ok(vec![
                 DaemonEvent::MessageEdited {
                     scope_id,
                     channel_id,
                     msg_id: target_msg_id,
                     new_body,
-                    edited_at: unix_now(),
+                    edited_at,
                 },
                 DaemonEvent::CommandOk {
                     command: "edit_message".into(),
@@ -2697,8 +3141,7 @@ async fn dispatch_locked_command(
                 eng.delete_guild_message(&guild_id, channel_id, target_msg_id)
                     .await?;
             } else {
-                eng.profiles_mut()
-                    .mark_local_message_deleted(&scope_id, channel_id, target_msg_id)
+                eng.delete_direct_or_group_message(&scope_id, channel_id, target_msg_id)
                     .await?;
             }
             Ok(vec![
@@ -2738,9 +3181,14 @@ async fn dispatch_locked_command(
         ClientCommand::LockSecretLayer => {
             eng.profiles_mut().lock_secret_layer();
             eng.refresh_local_reader().await;
-            Ok(vec![DaemonEvent::CommandOk {
+            let _ = eng.events_tx().send(DaemonEvent::SecretLayerLocked);
+            let mut out = vec![DaemonEvent::CommandOk {
                 command: "lock_secret_layer".into(),
-            }])
+            }];
+            if include_broadcast {
+                out.insert(0, DaemonEvent::SecretLayerLocked);
+            }
+            Ok(out)
         }
         ClientCommand::CloseSuperSecretSession {
             peer,
@@ -2802,6 +3250,10 @@ async fn dispatch_locked_command(
                 .unwrap_or_default();
             let mut receipt_map: std::collections::HashMap<rune_proto::MessageId, rune_proto::ReceiptStatus> =
                 std::collections::HashMap::new();
+            let mut read_by_map: std::collections::HashMap<
+                rune_proto::MessageId,
+                Vec<rune_proto::MessageReadReceipt>,
+            > = std::collections::HashMap::new();
             for r in scope_receipts {
                 if r.by_pubkey == my_id {
                     continue;
@@ -2814,6 +3266,23 @@ async fn dispatch_locked_command(
                         }
                     })
                     .or_insert(r.status);
+                if matches!(r.status, rune_proto::ReceiptStatus::Read) {
+                    let list = read_by_map.entry(r.msg_id).or_default();
+                    if let Some(existing) = list.iter_mut().find(|item| item.by == r.by_pubkey) {
+                        if r.updated_at > existing.at {
+                            existing.at = r.updated_at;
+                        }
+                    } else {
+                        list.push(rune_proto::MessageReadReceipt {
+                            by: r.by_pubkey,
+                            status: r.status,
+                            at: r.updated_at,
+                        });
+                    }
+                }
+            }
+            for list in read_by_map.values_mut() {
+                list.sort_by_key(|item| item.at);
             }
             msgs.sort_by_key(|m| m.created_at);
             let hydrated: Vec<HydratedMessage> = msgs
@@ -2821,6 +3290,7 @@ async fn dispatch_locked_command(
                 .filter(|m| !m.is_deleted && m.expires_at.is_none_or(|exp| exp > now))
                 .map(|m| {
                     let receipt_status = receipt_map.get(&m.msg_id).copied();
+                    let read_by = read_by_map.remove(&m.msg_id).unwrap_or_default();
                     HydratedMessage {
                         msg_id: m.msg_id,
                         scope_id: m.scope_id,
@@ -2833,6 +3303,7 @@ async fn dispatch_locked_command(
                         is_deleted: m.is_deleted,
                         expires_at: m.expires_at,
                         receipt_status,
+                        read_by,
                     }
                 })
                 .collect();
@@ -2936,42 +3407,6 @@ async fn dispatch_locked_command(
         ClientCommand::QueryPeerPresence { .. } => {
             Ok(vec![DaemonEvent::PeerPresence { online: vec![] }])
         }
-        ClientCommand::UploadFileBlob {
-            node,
-            guild_id,
-            filename,
-            mime_type,
-            data_b64,
-            p2p_only,
-        } => {
-            let raw = base64::engine::general_purpose::STANDARD
-                .decode(data_b64.trim())
-                .map_err(|e| DaemonError::InvalidState(format!("invalid base64 file data: {e}")))?;
-            let (ext_ref, size_bytes) = eng
-                .upload_file_blob(node, guild_id, filename, mime_type, &raw, p2p_only)
-                .await?;
-            let blob_ref_json = serde_json::to_string(&ext_ref)
-                .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
-            Ok(vec![DaemonEvent::FileBlobUploaded {
-                blob_ref_json,
-                size_bytes,
-            }])
-        }
-        ClientCommand::DownloadFileBlob {
-            blob_ref_json,
-            peer_owner,
-        } => {
-            let ext_ref: rune_proto::ExternalBlobRef = serde_json::from_str(&blob_ref_json)
-                .map_err(|e| DaemonError::InvalidState(format!("invalid ExternalBlobRef: {e}")))?;
-            let bytes = eng
-                .fetch_and_decrypt_blob(&ext_ref, peer_owner.as_ref())
-                .await?;
-            Ok(vec![DaemonEvent::FileBlobDownloaded {
-                filename: ext_ref.filename,
-                mime_type: ext_ref.mime_type,
-                data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
-            }])
-        }
         ClientCommand::UpdateVaultConfig { config } => {
             let now = unix_now();
             {
@@ -2986,31 +3421,6 @@ async fn dispatch_locked_command(
             eng.profiles_mut().save_active_social_graph(now).await?;
             Ok(vec![DaemonEvent::CommandOk {
                 command: "update_vault_config".into(),
-            }])
-        }
-        ClientCommand::ExportProfileBackup { backup_password } => {
-            let (display_name, graph) = {
-                let s = eng
-                    .profiles()
-                    .active_session()
-                    .ok_or(DaemonError::ProfileLocked)?;
-                (s.display_name.clone(), s.social_graph.clone())
-            };
-            let backup =
-                export_profile_backup(&graph, None, &backup_password, KdfParams::production())?;
-            let raw = serde_json::to_vec_pretty(&backup)
-                .map_err(|e| DaemonError::InvalidState(e.to_string()))?;
-            let safe_name: String = display_name
-                .chars()
-                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let filename = format!(
-                "{}.rune-profile",
-                if safe_name.is_empty() { "rune" } else { &safe_name }
-            );
-            Ok(vec![DaemonEvent::ProfileBackupExported {
-                filename,
-                bytes_b64: base64::engine::general_purpose::STANDARD.encode(raw),
             }])
         }
         ClientCommand::SaveClientPrefs { prefs_json } => {
@@ -3050,8 +3460,11 @@ async fn dispatch_locked_command(
         | ClientCommand::InstallPlugin { .. }
         | ClientCommand::UpdatePlugin { .. }
         | ClientCommand::RemovePlugin { .. }
-        | ClientCommand::ResolveAudioUrl { .. } => {
-            unreachable!("plugin commands are dispatched lock-free before acquiring engine lock")
+        | ClientCommand::ResolveAudioUrl { .. }
+        | ClientCommand::ExportProfileBackup { .. }
+        | ClientCommand::UploadFileBlob { .. }
+        | ClientCommand::DownloadFileBlob { .. } => {
+            unreachable!("lock-free fast-path commands are dispatched before acquiring engine lock")
         }
     }
 }

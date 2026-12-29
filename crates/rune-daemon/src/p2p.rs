@@ -102,6 +102,21 @@ pub enum PeerChatControlKind {
         /// When `true`, receiver sends back a single reciprocal `FriendHello` (`request_reciprocal: false`).
         request_reciprocal: bool,
     },
+    /// Authenticated network-propagated DM / Group DM message edit (author-only).
+    MessageEdit {
+        scope_id: String,
+        channel_id: rune_proto::ChannelId,
+        target_msg_id: MessageId,
+        new_body: String,
+        edited_at: i64,
+    },
+    /// Authenticated network-propagated DM / Group DM message delete (author or group `DELETE_ANY`).
+    MessageDelete {
+        scope_id: String,
+        channel_id: rune_proto::ChannelId,
+        target_msg_id: MessageId,
+        deleted_at: i64,
+    },
 }
 
 /// Direct device-to-device P2P wire request (never hits storage nodes).
@@ -157,7 +172,7 @@ pub enum PeerWireResponse {
 }
 
 /// Authenticated incoming P2P event handed off from `DaemonP2p` listener to `DaemonEngine`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum IncomingP2pEvent {
     DirectMessage {
         msg_id: MessageId,
@@ -836,17 +851,21 @@ async fn handle_peer_request(
                 return PeerWireResponse::Error("duplicate/replayed message id".into());
             }
 
-            if tx
-                .send(IncomingP2pEvent::DirectMessage {
+            if tokio::time::timeout(
+                Duration::from_secs(5),
+                tx.send(IncomingP2pEvent::DirectMessage {
                     msg_id,
                     sender_rune_id,
                     sender_device_id,
                     privacy_level,
                     packet,
                     timestamp,
-                })
-                .await
-                .is_err()
+                }),
+            )
+            .await
+            .map_err(|_| ())
+            .and_then(|r| r.map_err(|_| ()))
+            .is_err()
             {
                 return PeerWireResponse::Error("daemon engine unavailable".into());
             }
@@ -874,9 +893,11 @@ async fn handle_peer_request(
             if !record_replay_key(replay_cache, Hash32::blake3(&rk), timestamp, now).await {
                 return PeerWireResponse::Error("replayed burn signal".into());
             }
-            let _ = tx
-                .send(IncomingP2pEvent::BurnSuperSecret { sender_rune_id })
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                tx.send(IncomingP2pEvent::BurnSuperSecret { sender_rune_id }),
+            )
+            .await;
             PeerWireResponse::Ack
         }
         PeerWireRequest::ChatControl {
@@ -909,13 +930,17 @@ async fn handle_peer_request(
             if !record_replay_key(replay_cache, Hash32::blake3(&rk), timestamp, now).await {
                 return PeerWireResponse::Error("replayed chat control".into());
             }
-            if tx
-                .send(IncomingP2pEvent::ChatControl {
+            if tokio::time::timeout(
+                Duration::from_secs(5),
+                tx.send(IncomingP2pEvent::ChatControl {
                     sender_rune_id,
                     control,
-                })
-                .await
-                .is_err()
+                }),
+            )
+            .await
+            .map_err(|_| ())
+            .and_then(|r| r.map_err(|_| ()))
+            .is_err()
             {
                 return PeerWireResponse::Error("daemon engine unavailable".into());
             }
@@ -930,9 +955,12 @@ async fn handle_peer_request(
             let Some(seeder) = guard.as_ref().filter(|s| s.enabled) else {
                 return PeerWireResponse::ReleaseManifest(None);
             };
-            match seeder.cache.load_manifest_bytes(&seeder.trusted_keys) {
-                Ok(bytes) => PeerWireResponse::ReleaseManifest(bytes),
-                Err(_) => PeerWireResponse::ReleaseManifest(None),
+            let cache = seeder.cache.clone();
+            let keys = seeder.trusted_keys.clone();
+            drop(guard);
+            match tokio::task::spawn_blocking(move || cache.load_manifest_bytes(&keys)).await {
+                Ok(Ok(bytes)) => PeerWireResponse::ReleaseManifest(bytes),
+                _ => PeerWireResponse::ReleaseManifest(None),
             }
         }
         PeerWireRequest::FetchReleaseChunk {
@@ -944,15 +972,24 @@ async fn handle_peer_request(
             let Some(seeder) = guard.as_ref().filter(|s| s.enabled) else {
                 return PeerWireResponse::Error("P2P update seeding disabled on peer".into());
             };
-            if !seeder.cache.has_artifact(&blake3) {
-                return PeerWireResponse::Error("release artifact not cached on peer".into());
-            }
-            match seeder.cache.read_chunk(&blake3, offset, len) {
-                Ok((total_size, data)) => PeerWireResponse::ReleaseChunk {
+            let cache = seeder.cache.clone();
+            drop(guard);
+            match tokio::task::spawn_blocking(move || {
+                if !cache.has_artifact(&blake3) {
+                    return Err("release artifact not cached on peer".to_string());
+                }
+                cache
+                    .read_chunk(&blake3, offset, len)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(Ok((total_size, data))) => PeerWireResponse::ReleaseChunk {
                     total_size,
                     offset,
                     data,
                 },
+                Ok(Err(e)) => PeerWireResponse::Error(e),
                 Err(e) => PeerWireResponse::Error(e.to_string()),
             }
         }

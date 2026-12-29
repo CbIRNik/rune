@@ -19,7 +19,9 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::{
     error::NodeError,
     keys::NodeKeyPair,
-    service::{NodeInfoResponse, NodeService, canonical_auth_bytes, verify_signed_request},
+    service::{
+        NodeInfoResponse, NodeService, canonical_auth_v2_bytes, verify_signed_request_v2,
+    },
 };
 
 /// ALPN identifier for the Rune binary QUIC node protocol.
@@ -34,11 +36,12 @@ pub const MAX_BLOB_CHUNK_BYTES: usize = 256 * 1024;
 /// I/O timeout per QUIC RPC stream (defends against Slowloris attacks).
 pub const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Signed per-request authentication envelope for QUIC RPCs.
+/// Signed per-request authentication envelope for QUIC RPCs with cryptographic anti-replay nonce.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuicAuth {
     pub pubkey: PublicKeyBytes,
     pub timestamp: i64,
+    pub nonce: [u8; 16],
     pub signature: SignatureBytes,
 }
 
@@ -49,25 +52,42 @@ impl QuicAuth {
         body_hash_input: &[u8],
         timestamp: i64,
     ) -> Self {
-        let msg = canonical_auth_bytes("QUIC", op_path, timestamp, body_hash_input);
+        use rand::RngCore;
+        let mut nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let nonce_hex = hex::encode(nonce);
+        let msg = canonical_auth_v2_bytes("QUIC", op_path, timestamp, &nonce_hex, body_hash_input);
         let signature = identity.sign(&msg);
         Self {
             pubkey: identity.public_key(),
             timestamp,
+            nonce,
             signature,
         }
     }
 
-    fn verify(&self, op_path: &str, body_hash_input: &[u8], now: i64) -> Result<RuneId, NodeError> {
-        verify_signed_request(
+    async fn verify(
+        &self,
+        service: &NodeService,
+        op_path: &str,
+        body_hash_input: &[u8],
+        now: i64,
+    ) -> Result<RuneId, NodeError> {
+        let nonce_hex = hex::encode(self.nonce);
+        let rune_id = verify_signed_request_v2(
             &self.pubkey,
             self.timestamp,
+            &nonce_hex,
             &self.signature,
             "QUIC",
             op_path,
             body_hash_input,
             now,
-        )
+        )?;
+        service
+            .record_http_replay_nonce(&self.pubkey, &nonce_hex, self.timestamp, now)
+            .await?;
+        Ok(rune_id)
     }
 }
 
@@ -502,7 +522,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             ticket,
         } => {
             let requester = match auth {
-                Some(a) => match a.verify("get_guild_config", guild_id.0.as_bytes(), now) {
+                Some(a) => match a
+                    .verify(service, "get_guild_config", guild_id.0.as_bytes(), now)
+                    .await
+                {
                     Ok(u) => Some(u),
                     Err(e) => return map_quic_err(service, None, e).await,
                 },
@@ -526,7 +549,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
                     };
                 }
             };
-            let requester = match auth.verify("submit_envelope", &body_bytes, now) {
+            let requester = match auth
+                .verify(service, "submit_envelope", &body_bytes, now)
+                .await
+            {
                 Ok(u) => u,
                 Err(e) => return map_quic_err(service, None, e).await,
             };
@@ -541,7 +567,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             limit,
             auth,
         } => {
-            let requester = match auth.verify("fetch_envelopes", guild_id.0.as_bytes(), now) {
+            let requester = match auth
+                .verify(service, "fetch_envelopes", guild_id.0.as_bytes(), now)
+                .await
+            {
                 Ok(u) => u,
                 Err(e) => return map_quic_err(service, None, e).await,
             };
@@ -568,7 +597,7 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             ticket,
         } => {
             let bound = upload_blob_auth_input(&guild_id, &blob_id);
-            let requester = match auth.verify("upload_blob", &bound, now) {
+            let requester = match auth.verify(service, "upload_blob", &bound, now).await {
                 Ok(u) => u,
                 Err(e) => return map_quic_err(service, None, e).await,
             };
@@ -593,7 +622,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             ticket,
         } => {
             let requester = match auth {
-                Some(a) => match a.verify("download_blob", blob_id.0.as_bytes(), now) {
+                Some(a) => match a
+                    .verify(service, "download_blob", blob_id.0.as_bytes(), now)
+                    .await
+                {
                     Ok(u) => Some(u),
                     Err(e) => return map_quic_err(service, None, e).await,
                 },
@@ -615,7 +647,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             ticket,
         } => {
             let requester = match auth {
-                Some(a) => match a.verify("download_blob_chunk", blob_id.0.as_bytes(), now) {
+                Some(a) => match a
+                    .verify(service, "download_blob_chunk", blob_id.0.as_bytes(), now)
+                    .await
+                {
                     Ok(u) => Some(u),
                     Err(e) => return map_quic_err(service, None, e).await,
                 },
@@ -654,7 +689,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             ticket,
         } => {
             let requester = match auth {
-                Some(a) => match a.verify("get_vault", owner.0.as_bytes(), now) {
+                Some(a) => match a
+                    .verify(service, "get_vault", owner.0.as_bytes(), now)
+                    .await
+                {
                     Ok(u) => Some(u),
                     Err(e) => return map_quic_err(service, None, e).await,
                 },
@@ -676,7 +714,7 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             ticket,
         } => {
             let bound = push_mailbox_auth_input(&recipient, &msg_id, &ciphertext);
-            let requester = match auth.verify("push_mailbox", &bound, now) {
+            let requester = match auth.verify(service, "push_mailbox", &bound, now).await {
                 Ok(u) => u,
                 Err(e) => return map_quic_err(service, None, e).await,
             };
@@ -701,7 +739,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             limit,
             auth,
         } => {
-            let requester = match auth.verify("fetch_mailbox", recipient.0.as_bytes(), now) {
+            let requester = match auth
+                .verify(service, "fetch_mailbox", recipient.0.as_bytes(), now)
+                .await
+            {
                 Ok(u) => u,
                 Err(e) => return map_quic_err(service, None, e).await,
             };
@@ -746,7 +787,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             bound.extend_from_slice(guild_id.0.as_bytes());
             bound.extend_from_slice(&epoch.to_le_bytes());
             bound.extend_from_slice(&raw_group_info);
-            let requester = match auth.verify("put_mls_group_info", &bound, now) {
+            let requester = match auth
+                .verify(service, "put_mls_group_info", &bound, now)
+                .await
+            {
                 Ok(u) => u,
                 Err(e) => return map_quic_err(service, None, e).await,
             };
@@ -760,7 +804,10 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
         }
         QuicRequest::GetMlsGroupInfo { guild_id, auth } => {
             let requester = match auth {
-                Some(a) => match a.verify("get_mls_group_info", guild_id.0.as_bytes(), now) {
+                Some(a) => match a
+                    .verify(service, "get_mls_group_info", guild_id.0.as_bytes(), now)
+                    .await
+                {
                     Ok(u) => Some(u),
                     Err(e) => return map_quic_err(service, None, e).await,
                 },
@@ -786,7 +833,7 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             let mut bound = Vec::with_capacity(32 + raw_key_package.len());
             bound.extend_from_slice(device_id.as_bytes());
             bound.extend_from_slice(&raw_key_package);
-            let requester = match auth.verify("add_key_package", &bound, now) {
+            let requester = match auth.verify(service, "add_key_package", &bound, now).await {
                 Ok(u) => u,
                 Err(e) => return map_quic_err(service, None, e).await,
             };
@@ -809,7 +856,9 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             auth,
             ticket,
         } => {
-            let requester = match auth.verify("claim_key_package", target_rune_id.0.as_bytes(), now)
+            let requester = match auth
+                .verify(service, "claim_key_package", target_rune_id.0.as_bytes(), now)
+                .await
             {
                 Ok(u) => u,
                 Err(e) => return map_quic_err(service, None, e).await,
@@ -832,7 +881,12 @@ async fn dispatch_quic_request(service: &NodeService, req: QuicRequest) -> QuicR
             len,
         } => {
             let clamped = len.min(MAX_BLOB_CHUNK_BYTES as u32);
-            match service.get_release_chunk(&blake3, offset, clamped) {
+            let svc = service.clone();
+            let res = tokio::task::spawn_blocking(move || svc.get_release_chunk(&blake3, offset, clamped))
+                .await
+                .map_err(|e| NodeError::Io(std::io::Error::other(e.to_string())))
+                .and_then(|r| r);
+            match res {
                 Ok((total_size, data)) => QuicResponse::ReleaseChunk {
                     total_size,
                     offset,

@@ -2107,3 +2107,689 @@ async fn daemon_fetches_embedded_turn_ice_credentials_from_node() {
     turn_srv.close().await.unwrap();
     node_task.abort();
 }
+
+#[tokio::test]
+async fn audit_p0_p1_p2_daemon_hardening_multidevice_secret_inbox_edit_delete_ssrf_and_epochs() {
+    let node_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+
+    let (node_ep, _node_storage, node_task) = spawn_node(&node_dir, 10 * 1024 * 1024).await;
+    let dm_chan = ChannelId(uuid::Uuid::nil());
+
+    // 1. Create Alice (Device 1) & Bob and connect via contact rune + publish profile cards.
+    let mut alice1 = new_daemon(&daemons_dir, "audit-alice-1").await;
+    let alice_acc = alice1
+        .create_account("Alice", "a-pass", false, SeedWordCount::Words12, "Mac 1")
+        .await
+        .unwrap();
+    alice1.add_known_node(node_ep.clone()).await.unwrap();
+    alice1
+        .update_profile("Alice".into(), String::new(), vec![node_ep.clone()])
+        .await
+        .unwrap();
+
+    // SSRF guard: cloud metadata address MUST be rejected by add_known_node!
+    let ssrf_node = NodeEndpoint {
+        node_id: rune_proto::NodeId(rune_proto::PublicKeyBytes([0x99; 32])),
+        relay_url: None,
+        api_url: Some("http://169.254.169.254/latest/meta-data".into()),
+        direct_addrs: vec![],
+    };
+    assert!(
+        alice1.add_known_node(ssrf_node).await.is_err(),
+        "cloud metadata SSRF endpoint must be rejected"
+    );
+
+    // Non-displacement guard: adding a second external node must NOT hijack primary index 0!
+    let ext_primary = NodeEndpoint {
+        node_id: rune_proto::NodeId(rune_proto::PublicKeyBytes([0xA1; 32])),
+        relay_url: None,
+        api_url: Some("https://primary.example.test:8445".into()),
+        direct_addrs: vec![],
+    };
+    let ext_secondary = NodeEndpoint {
+        node_id: rune_proto::NodeId(rune_proto::PublicKeyBytes([0xA2; 32])),
+        relay_url: None,
+        api_url: Some("https://secondary.example.test:8445".into()),
+        direct_addrs: vec![],
+    };
+    alice1.add_known_node(ext_primary.clone()).await.unwrap();
+    alice1.add_known_node(ext_secondary.clone()).await.unwrap();
+    assert_eq!(
+        alice1
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .known_nodes[0]
+            .node_id,
+        ext_primary.node_id,
+        "adding a secondary external node must NOT hijack existing primary node at index 0"
+    );
+    // Clean up dummy external nodes so local test node stays active for mailbox/relay tests.
+    alice1.remove_known_node(ext_primary.node_id).await.unwrap();
+    alice1.remove_known_node(ext_secondary.node_id).await.unwrap();
+
+    // Recover Alice Device 2 from seed so Alice has 2 linked devices in her signed UserProfileCard!
+    let mut alice2 = new_daemon(&daemons_dir, "audit-alice-2").await;
+    alice2
+        .recover_from_seed(
+            &alice_acc.mnemonic,
+            "Alice",
+            "a2-pass",
+            false,
+            "Mac 2",
+            Some(&node_ep),
+        )
+        .await
+        .unwrap();
+    alice2.add_known_node(node_ep.clone()).await.unwrap();
+    // Refresh Alice Device 1's cached copy of her own multi-device UserProfileCard.
+    alice1
+        .fetch_user_profile(&node_ep, &alice_acc.rune_id)
+        .await
+        .unwrap();
+
+    let mut bob = new_daemon(&daemons_dir, "audit-bob").await;
+    let bob_acc = bob
+        .create_account("Bob", "b-pass", false, SeedWordCount::Words12, "Bob Mac")
+        .await
+        .unwrap();
+    bob.add_known_node(node_ep.clone()).await.unwrap();
+    bob.update_profile("Bob".into(), String::new(), vec![node_ep.clone()])
+        .await
+        .unwrap();
+    bob.profiles_mut()
+        .configure_secret_layer("bob-secret-pw")
+        .await
+        .unwrap();
+
+    let bob_rune = bob.generate_contact_rune(vec![node_ep.clone()]).unwrap();
+    alice1.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    alice2.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = alice1.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = alice2.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+
+    // 2. Multi-device Common DM self-copy: Alice Device 1 sends DM to Bob -> Alice Device 2 syncs it too!
+    let dm_id = alice1
+        .send_direct_message(&bob_acc.rune_id, dm_chan, PrivacyLevel::Common, "hello from dev1")
+        .await
+        .unwrap();
+    let (bob_dms, _) = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    assert_eq!(bob_dms.len(), 1);
+    assert_eq!(bob_dms[0].body, "hello from dev1");
+
+    let (alice2_self_dms, _) = alice2.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    assert_eq!(
+        alice2_self_dms.len(),
+        1,
+        "Alice Device 2 must receive self-copy of Common DM sent by Device 1"
+    );
+    assert_eq!(alice2_self_dms[0].body, "hello from dev1");
+    assert_eq!(alice2_self_dms[0].sender_pubkey, alice_acc.rune_id);
+    assert_eq!(
+        alice2_self_dms[0].scope_id,
+        DaemonEngine::dm_scope_id(&bob_acc.rune_id, None)
+    );
+
+    // 3. DM Edit & Delete propagation across peers!
+    let alice_scope = DaemonEngine::dm_scope_id(&bob_acc.rune_id, None);
+    let bob_scope = DaemonEngine::dm_scope_id(&alice_acc.rune_id, None);
+    alice1
+        .edit_direct_or_group_message(&alice_scope, dm_chan, dm_id, "edited by alice".into())
+        .await
+        .unwrap();
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let bob_msgs = bob
+        .profiles()
+        .read_decrypted_messages(&bob_scope, &dm_chan)
+        .await
+        .unwrap();
+    assert_eq!(bob_msgs.len(), 1);
+    assert_eq!(bob_msgs[0].body, "edited by alice");
+    assert!(bob_msgs[0].edited_at.is_some());
+
+    alice1
+        .delete_direct_or_group_message(&alice_scope, dm_chan, dm_id)
+        .await
+        .unwrap();
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let bob_after_del = bob
+        .profiles()
+        .read_decrypted_messages(&bob_scope, &dm_chan)
+        .await
+        .unwrap();
+    assert!(
+        bob_after_del[0].is_deleted,
+        "DM deletion must propagate to recipient"
+    );
+
+    // 4. Persisted `pending_secret_inbox` survives full profile lock & restart!
+    alice1
+        .profiles_mut()
+        .configure_secret_layer("alice-secret-pw")
+        .await
+        .unwrap();
+    let secret_chat = alice1
+        .create_dm_chat(&bob_acc.rune_id, PrivacyLevel::Secret, Some("Vault".into()))
+        .await
+        .unwrap();
+    // Lock Bob's Secret layer BEFORE Alice sends a Secret message!
+    bob.profiles_mut().lock_secret_layer();
+    // Ensure Bob is online on relay so Alice delivers live encrypted Secret DM via relay.
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let _ = alice1
+        .send_direct_message_full(
+            &bob_acc.rune_id,
+            Some(secret_chat.chat_id),
+            dm_chan,
+            PrivacyLevel::Secret,
+            "sealed while bob secret locked",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // Bob receives it while Secret layer is locked -> persisted to SQLite `pending_secret_inbox`!
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    // Simulate full app lock/restart of Bob!
+    bob.lock_profile().await;
+    bob.unlock_profile(Some(bob_acc.profile_id), "b-pass")
+        .await
+        .unwrap();
+    bob.profiles_mut()
+        .unlock_secret_layer("bob-secret-pw")
+        .await
+        .unwrap();
+    let drained = bob.process_incoming_p2p_events(dm_chan).await.unwrap();
+    assert!(
+        drained.iter().any(|m| m.body == "sealed while bob secret locked"),
+        "persisted pending_secret_inbox must deliver sealed Secret DM after restart & Secret unlock"
+    );
+
+    // 5. SuperSecret zero-SQLite-receipts invariant!
+    let ss_chat = alice1
+        .create_dm_chat(
+            &bob_acc.rune_id,
+            PrivacyLevel::SuperSecret,
+            Some("Ephemeral".into()),
+        )
+        .await
+        .unwrap();
+    let ss_scope = DaemonEngine::dm_scope_id(&bob_acc.rune_id, Some(ss_chat.chat_id));
+    let fake_ss_msg = rune_proto::MessageId::new();
+    alice1
+        .mark_message_read(ss_scope.clone(), Some(bob_acc.rune_id), fake_ss_msg)
+        .await
+        .unwrap();
+    let ss_receipts = alice1
+        .profiles()
+        .storage()
+        .list_receipts_for_scope(alice_acc.profile_id, &ss_scope)
+        .await
+        .unwrap();
+    assert!(
+        ss_receipts.is_empty(),
+        "SuperSecret chats must NEVER persist receipts in SQLite!"
+    );
+
+    // 6. E2EE CallSignal roundtrip: Alice encrypts & sends to Bob -> Bob decrypts transparently!
+    alice1
+        .send_call_signal(
+            "voice:dm:test-e2ee".into(),
+            bob_acc.rune_id,
+            r#"{"kind":"offer","sdp":"v=0"}"#.into(),
+            Some(node_ep.clone()),
+        )
+        .await
+        .unwrap();
+    let polled_sigs = bob
+        .poll_call_signals(Some("voice:dm:test-e2ee"), Some(node_ep.clone()))
+        .await
+        .unwrap();
+    assert_eq!(polled_sigs.len(), 1);
+    assert_eq!(polled_sigs[0].signal_json, r#"{"kind":"offer","sdp":"v=0"}"#);
+
+    // 7. LocalMessageReader `session_epoch` guard: cloned reader MUST fail after lock_profile()!
+    let reader = alice1.profiles().local_message_reader().unwrap();
+    alice1.lock_profile().await;
+    let err = reader
+        .read_hydrated_history(&alice_scope, &dm_chan, false, 2_000_000_000, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, rune_daemon::error::DaemonError::ProfileLocked),
+        "LocalMessageReader cloned before lock must refuse decryption after lock, got {err:?}"
+    );
+
+    alice2.lock_profile().await;
+    bob.lock_profile().await;
+    node_task.abort();
+}
+
+#[tokio::test]
+async fn review_fixes_strict_e2ee_call_signal_no_mailbox_downgrade_live_double_ratchet_and_per_msg_super_secret() {
+    let node_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+    let (node_ep, _node_storage, node_task) = spawn_node(&node_dir, 10 * 1024 * 1024).await;
+    let dm_chan = ChannelId(uuid::Uuid::nil());
+
+    let mut alice = new_daemon(&daemons_dir, "review-alice").await;
+    let mut bob = new_daemon(&daemons_dir, "review-bob").await;
+
+    let alice_acc = alice
+        .create_account("Alice", "a-pass", false, SeedWordCount::Words12, "AliceMac")
+        .await
+        .unwrap();
+    let bob_acc = bob
+        .create_account("Bob", "b-pass", false, SeedWordCount::Words12, "BobMac")
+        .await
+        .unwrap();
+    alice.add_known_node(node_ep.clone()).await.unwrap();
+    bob.add_known_node(node_ep.clone()).await.unwrap();
+
+    // Mutual friend handshake
+    let bob_rune = bob.generate_contact_rune(vec![node_ep.clone()]).unwrap();
+    alice.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = alice.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let _ = alice.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+
+    // 1. Strict E2EE CallSignal (ZERO plaintext downgrade!):
+    //    Inject a raw PLAINTEXT `CallSignalPacket` directly onto `rune-node` -> Bob MUST drop it!
+    {
+        let node_client = rune_daemon::node_client::NodeHttpClient::new();
+        let alice_id_kp = rune_core::keys::IdentityKeyPair::from_secret_bytes(
+            alice
+                .profiles()
+                .active_session()
+                .unwrap()
+                .identity
+                .to_secret_bytes(),
+        );
+        node_client
+            .post_call_signal(
+                &node_ep,
+                &alice_id_kp,
+                "voice:dm:forged-plaintext",
+                &bob_acc.rune_id,
+                r#"{"kind":"offer","sdp":"v=0\r\na=fingerprint:sha-256 EVIL"}"#,
+            )
+            .await
+            .unwrap();
+    }
+    let dropped = bob
+        .poll_call_signals(Some("voice:dm:forged-plaintext"), Some(node_ep.clone()))
+        .await
+        .unwrap();
+    assert!(
+        dropped.is_empty(),
+        "plaintext unencrypted CallSignalPacket MUST be strictly rejected (no MITM downgrade!)"
+    );
+
+    // 2. Zero unauthenticated legacy Mailbox downgrade:
+    //    Push an unsigned raw `SealedPeerPacket` claiming to be from Alice into Bob's mailbox ->
+    //    Bob's `sync_mailbox` MUST reject it!
+    {
+        let bob_x25519 = bob
+            .profiles()
+            .active_session()
+            .unwrap()
+            .device
+            .x25519_public();
+        let forged_sealed = rune_core::outbox::seal_for_peer(
+            &bob_x25519,
+            b"forged-unauthenticated-mailbox-payload",
+            b"rune:v1:common-mailbox-dm",
+        )
+        .unwrap();
+        let raw_forged = postcard::to_allocvec(&forged_sealed).unwrap();
+        let node_client = rune_daemon::node_client::NodeHttpClient::new();
+        let alice_id_kp = rune_core::keys::IdentityKeyPair::from_secret_bytes(
+            alice
+                .profiles()
+                .active_session()
+                .unwrap()
+                .identity
+                .to_secret_bytes(),
+        );
+        node_client
+            .push_mailbox(
+                &node_ep,
+                &alice_id_kp,
+                &bob_acc.rune_id,
+                rune_proto::MessageId::new(),
+                raw_forged,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let (forged_dms, forged_welcomes) = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    assert!(
+        forged_dms.is_empty() && forged_welcomes.is_empty(),
+        "unauthenticated legacy SealedPeerPacket MUST be rejected by sync_mailbox"
+    );
+
+    // 3. Live Double Ratchet (`RDR3`) FS + PCS across Shadow AND RAM-only SuperSecret DMs!
+    //    Multi-turn bidirectional Shadow DM exchange exercises DH ratchet steps & SQLite persistence!
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let _ = alice.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let m1 = alice
+        .send_direct_message(
+            &bob_acc.rune_id,
+            dm_chan,
+            PrivacyLevel::Shadow,
+            "ratchet shadow turn 1",
+        )
+        .await
+        .unwrap();
+    let bob_r1 = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    assert!(bob_r1.iter().any(|m| m.msg_id == m1 && m.body == "ratchet shadow turn 1"));
+
+    let m2 = bob
+        .send_direct_message(
+            &alice_acc.rune_id,
+            dm_chan,
+            PrivacyLevel::Shadow,
+            "ratchet shadow reply (PCS step!)",
+        )
+        .await
+        .unwrap();
+    let alice_r2 = alice.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    assert!(
+        alice_r2
+            .iter()
+            .any(|m| m.msg_id == m2 && m.body == "ratchet shadow reply (PCS step!)")
+    );
+
+    let m3 = alice
+        .send_direct_message(
+            &bob_acc.rune_id,
+            dm_chan,
+            PrivacyLevel::Shadow,
+            "ratchet shadow turn 3 (post-PCS)",
+        )
+        .await
+        .unwrap();
+    let bob_r3 = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    assert!(
+        bob_r3
+            .iter()
+            .any(|m| m.msg_id == m3 && m.body == "ratchet shadow turn 3 (post-PCS)")
+    );
+
+    // 4. Per-message `SuperSecret` DM inside a Common DM scope:
+    //    - Uses RAM-only Double Ratchet (zero disk persistence)
+    //    - `mark_message_read` on that per-message SuperSecret msg writes ZERO rows to SQLite `receipts`!
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let ss_msg_id = alice
+        .send_direct_message(
+            &bob_acc.rune_id,
+            dm_chan,
+            PrivacyLevel::SuperSecret,
+            "ephemeral per-message supersecret",
+        )
+        .await
+        .unwrap();
+    let bob_ss = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    assert!(
+        bob_ss
+            .iter()
+            .any(|m| m.msg_id == ss_msg_id && m.body == "ephemeral per-message supersecret")
+    );
+    let bob_dm_scope = DaemonEngine::dm_scope_id(&alice_acc.rune_id, None);
+    bob.mark_message_read(bob_dm_scope.clone(), Some(alice_acc.rune_id), ss_msg_id)
+        .await
+        .unwrap();
+    let bob_receipts = bob
+        .profiles()
+        .storage()
+        .list_receipts_for_scope(bob_acc.profile_id, &bob_dm_scope)
+        .await
+        .unwrap();
+    assert!(
+        !bob_receipts.iter().any(|r| r.msg_id == ss_msg_id),
+        "per-message SuperSecret inside a Common DM must NEVER leak into SQLite receipts!"
+    );
+
+    // Burning SuperSecret wipes RAM messages & RAM ratchets cleanly.
+    alice
+        .close_super_secret_session(&bob_acc.rune_id, true)
+        .await
+        .unwrap();
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+
+    alice.lock_profile().await;
+    bob.lock_profile().await;
+    node_task.abort();
+}
+
+#[tokio::test]
+async fn send_guild_file_persists_sender_local_message_across_sync_and_restart() {
+    let node_dir = tempfile::tempdir().unwrap();
+    let daemons_dir = tempfile::tempdir().unwrap();
+    let (node_ep, _node_storage, node_task) = spawn_node(&node_dir, 4 * 1024 * 1024).await;
+
+    let mut alice = new_daemon(&daemons_dir, "alice-guild-file").await;
+    let alice_acc = alice
+        .create_account("Alice", "alice-pw", false, SeedWordCount::Words12, "Mac")
+        .await
+        .unwrap();
+    alice.add_known_node(node_ep.clone()).await.unwrap();
+    let (guild, ch_id) = alice
+        .create_guild(
+            "Files Guild",
+            node_ep.clone(),
+            JoinPolicy::Public,
+            HistoryVisibility::Shared,
+        )
+        .await
+        .unwrap();
+
+    let payload_bytes = b"hello encrypted guild attachment payload!";
+    let (msg_id, ext_ref) = alice
+        .send_guild_file(
+            &guild.guild_id,
+            ch_id,
+            "design.pdf".into(),
+            "application/pdf".into(),
+            payload_bytes,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Syncing guild immediately skips our own cached envelope via `already_processed`,
+    // so the sender MUST already have the file message in local SQLite!
+    let _ = alice.sync_guild(&guild.guild_id, 0).await.unwrap();
+    let scope_id = format!("guild:{}", guild.guild_id.0);
+    let msgs_before_restart = alice
+        .profiles()
+        .read_decrypted_messages(&scope_id, &ch_id)
+        .await
+        .unwrap();
+    let own_msg = msgs_before_restart
+        .iter()
+        .find(|m| m.msg_id == msg_id)
+        .expect("sender's own guild file message must be persisted in local SQLite");
+    assert!(
+        own_msg.body.contains("RUNE_RICH") && own_msg.body.contains("design.pdf"),
+        "expected rendered RUNE_RICH attachment body, got: {}",
+        own_msg.body
+    );
+
+    // Simulate full restart: lock & unlock profile and ensure message survives!
+    alice.lock_profile().await;
+    alice
+        .unlock_profile(Some(alice_acc.profile_id), "alice-pw")
+        .await
+        .unwrap();
+    let _ = alice.sync_guild(&guild.guild_id, 0).await.unwrap();
+    let msgs_after_restart = alice
+        .profiles()
+        .read_decrypted_messages(&scope_id, &ch_id)
+        .await
+        .unwrap();
+    assert!(
+        msgs_after_restart.iter().any(|m| m.msg_id == msg_id),
+        "sender's guild file message must survive lock/unlock restart"
+    );
+    let downloaded = alice.fetch_and_decrypt_blob(&ext_ref, None).await.unwrap();
+    assert_eq!(downloaded, payload_bytes);
+
+    alice.lock_profile().await;
+    node_task.abort();
+}
+
+#[tokio::test]
+async fn group_parallel_creation_and_group_read_by_receipts_between_non_friends() {
+    let node_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+    let (node_ep, _st, node_task) = spawn_node(&node_dir, 1024 * 1024).await;
+
+    let mut alice = new_daemon(&daemons_dir, "alice-grp-read").await;
+    let mut bob = new_daemon(&daemons_dir, "bob-grp-read").await;
+    let mut charlie = new_daemon(&daemons_dir, "charlie-grp-read").await;
+
+    let alice_acc = alice
+        .create_account("Alice", "pw-a", false, SeedWordCount::Words12, "Alice Mac")
+        .await
+        .unwrap();
+    let bob_acc = bob
+        .create_account("Bob", "pw-b", false, SeedWordCount::Words12, "Bob Mac")
+        .await
+        .unwrap();
+    let charlie_acc = charlie
+        .create_account("Charlie", "pw-c", false, SeedWordCount::Words12, "Charlie Mac")
+        .await
+        .unwrap();
+
+    for d in [&mut alice, &mut bob, &mut charlie] {
+        d.add_known_node(node_ep.clone()).await.unwrap();
+    }
+
+    // Alice is friends with Bob and Charlie; Bob and Charlie are NOT direct friends with each other.
+    let bob_rune = bob.generate_contact_rune(vec![node_ep.clone()]).unwrap();
+    let charlie_rune = charlie.generate_contact_rune(vec![node_ep.clone()]).unwrap();
+    let alice_rune = alice.generate_contact_rune(vec![node_ep.clone()]).unwrap();
+    alice.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    alice.add_friend_from_rune(&charlie_rune, None).await.unwrap();
+    bob.add_friend_from_rune(&alice_rune, None).await.unwrap();
+    charlie.add_friend_from_rune(&alice_rune, None).await.unwrap();
+
+    // Ensure Bob & Charlie publish fresh KeyPackages & profile cards on the shared node.
+    alice
+        .update_profile("Alice".into(), "".into(), vec![node_ep.clone()])
+        .await
+        .unwrap();
+    bob.update_profile("Bob".into(), "".into(), vec![node_ep.clone()])
+        .await
+        .unwrap();
+    charlie
+        .update_profile("Charlie".into(), "".into(), vec![node_ep.clone()])
+        .await
+        .unwrap();
+    bob.publish_my_key_package(&node_ep).await.unwrap();
+    charlie.publish_my_key_package(&node_ep).await.unwrap();
+
+    // Parallel multi-member group creation (Common tier)
+    let grp = alice
+        .create_group(
+            "Fast Group".into(),
+            vec![bob_acc.rune_id, charlie_acc.rune_id],
+            PrivacyLevel::Common,
+            Some(node_ep.clone()),
+        )
+        .await
+        .unwrap();
+    let group_id = grp.group_id;
+    let dm_chan = ChannelId(uuid::Uuid::nil());
+
+    // Bob and Charlie sync their mailboxes to join the group via Welcome + GroupConfigUpdate.
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = charlie.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+
+    // Alice sends a group message.
+    let msg_id = alice
+        .send_group_message(&group_id, "Who read this?", None)
+        .await
+        .unwrap();
+    let bob_msgs = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    let charlie_msgs = charlie.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    assert!(bob_msgs.iter().any(|m| m.msg_id == msg_id));
+    assert!(charlie_msgs.iter().any(|m| m.msg_id == msg_id));
+
+    // Both Bob and Charlie mark the group message as read -> receipts fan out to all group members.
+    let group_scope = format!("group:{}", group_id.0);
+    bob.mark_message_read(group_scope.clone(), None, msg_id)
+        .await
+        .unwrap();
+    charlie
+        .mark_message_read(group_scope.clone(), None, msg_id)
+        .await
+        .unwrap();
+
+    // Alice polls relay & mailbox -> receives read receipts from BOTH Bob and Charlie.
+    let _ = alice.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let _ = alice.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+
+    // Bob polls relay & mailbox -> ALSO accepts Charlie's read receipt despite NOT being direct friends!
+    let _ = bob.poll_ephemeral_relay(&node_ep, dm_chan).await.unwrap();
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+
+    let alice_reader = alice.profiles().local_message_reader().unwrap();
+    let alice_history = alice_reader
+        .read_hydrated_history(&group_scope, &dm_chan, false, 0, None, None)
+        .await
+        .unwrap();
+    let hydrated_msg = alice_history
+        .iter()
+        .find(|m| m.msg_id == msg_id)
+        .expect("group message must exist in hydrated history");
+    assert_eq!(hydrated_msg.receipt_status, Some(ReceiptStatus::Read));
+    assert!(
+        hydrated_msg.read_by.iter().any(|r| r.by == bob_acc.rune_id && r.status == ReceiptStatus::Read),
+        "Alice must see Bob in read_by: {:?}",
+        hydrated_msg.read_by
+    );
+    assert!(
+        hydrated_msg.read_by.iter().any(|r| r.by == charlie_acc.rune_id && r.status == ReceiptStatus::Read),
+        "Alice must see Charlie in read_by: {:?}",
+        hydrated_msg.read_by
+    );
+    assert!(
+        !hydrated_msg.read_by.iter().any(|r| r.by == alice_acc.rune_id),
+        "read_by must not include self"
+    );
+
+    let bob_reader = bob.profiles().local_message_reader().unwrap();
+    let bob_history = bob_reader
+        .read_hydrated_history(&group_scope, &dm_chan, false, 0, None, None)
+        .await
+        .unwrap();
+    let bob_hydrated_msg = bob_history
+        .iter()
+        .find(|m| m.msg_id == msg_id)
+        .expect("group message must exist in Bob hydrated history");
+    assert!(
+        bob_hydrated_msg
+            .read_by
+            .iter()
+            .any(|r| r.by == charlie_acc.rune_id && r.status == ReceiptStatus::Read),
+        "Bob must accept non-friend group member Charlie's read receipt: {:?}",
+        bob_hydrated_msg.read_by
+    );
+
+    alice.lock_profile().await;
+    bob.lock_profile().await;
+    charlie.lock_profile().await;
+    node_task.abort();
+}

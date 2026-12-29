@@ -592,3 +592,44 @@ async fn ttl_envelope_shredding_preserves_hash_chain_and_v11_storage_tables() {
     assert!(storage.get_user_profile(&bob.rune_id()).await.unwrap().is_none());
     assert!(storage.list_knock_requests(&knock_g.guild_id).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn purge_mailbox_preserves_monotonic_seq_on_upgraded_pre_counter_db() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("legacy-upgrade.db");
+    let blobs_dir = tmp.path().join("blobs");
+
+    let (s_a, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_b, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let alice = s_a.derive_identity_keypair().unwrap();
+    let bob = s_b.derive_identity_keypair().unwrap();
+
+    // Seed 5 mailbox items, then DROP `mailbox_seq_counters` to simulate a pre-patch SQLite DB!
+    let storage = NodeStorage::open(&db_path, &blobs_dir).await.unwrap();
+    for i in 0..5u8 {
+        storage
+            .append_mailbox_message(&alice.rune_id(), &MessageId::new(), &bob.rune_id(), &[i; 8], 1000 + i64::from(i))
+            .await
+            .unwrap();
+    }
+    sqlx::query("DROP TABLE mailbox_seq_counters")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    drop(storage);
+
+    // Reopen upgraded storage -> migration MUST backfill `mailbox_seq_counters`, and an
+    // immediate `purge_mailbox` MUST NOT reset the next seq back to 1!
+    let upgraded = NodeStorage::open(&db_path, &blobs_dir).await.unwrap();
+    let purged = upgraded.purge_mailbox(&alice.rune_id()).await.unwrap();
+    assert_eq!(purged, 5);
+
+    let next_seq = upgraded
+        .append_mailbox_message(&alice.rune_id(), &MessageId::new(), &bob.rune_id(), b"after-upgrade", 2000)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_seq, 6,
+        "upgraded pre-counter DB purged immediately after open MUST continue at seq 6, not reset to 1!"
+    );
+}

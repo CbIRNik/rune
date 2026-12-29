@@ -21,361 +21,57 @@ import {
   MediaDeviceSettings,
 } from '../types/rune';
 import { getAndroidBridge } from '../utils/profileMeta';
+import { buildSignalDedupKey, SignalDedupCache } from './signalDedup';
+import { SFrameContext } from './sframeTransform';
+import {
+  acquireUserMicrophone,
+  applySinkId,
+  createAudioContextSafe,
+  ensureAudioSinkContainer,
+  isAnalyserSpeaking,
+  sampleAnalyserFrequencyBars,
+  teardownMusicAnalyser,
+  teardownMusicWebAudioFallback,
+} from './voiceRtcAudio';
+import {
+  adoptRemoteMusicTransceiver as adoptRemoteMusicTransceiverHelper,
+  reclassifyRemoteAudioStreams as reclassifyRemoteAudioStreamsHelper,
+  reclassifyRemoteVideoStreams as reclassifyRemoteVideoStreamsHelper,
+} from './voiceRtcMedia';
+import {
+  applyCodecPreferences as applyCodecPreferencesHelper,
+  applyMusicEncoderParams as applyMusicEncoderParamsHelper,
+  applyMusicReceiverJitterBuffer as applyMusicReceiverJitterBufferHelper,
+  applyScreenEncoderParams as applyScreenEncoderParamsHelper,
+  buildRtcConfiguration,
+  effectiveConnectionState,
+  enhanceSdpForStereoMusic,
+  findTransceiverMid as findTransceiverMidHelper,
+} from './voiceRtcSdp';
+import type {
+  CallPeerLifecycleSignal,
+  CallResponseSignal,
+  CallSignalingNodeHint,
+  IncomingCallInvite,
+  MusicControlCommand,
+  MusicRoomState,
+  PeerSlot,
+  RemotePeerMedia,
+  SignalEnvelope,
+  VoiceRtcSnapshot,
+} from './voiceRtcTypes';
 
-export interface MusicTrackMeta {
-  id: string;
-  title: string;
-  author: string;
-  durationSec: number;
-  source: 'youtube' | 'local';
-  thumbnailUrl?: string | null;
-  sourceUrl?: string;
-  addedByName?: string;
-  /** Optimistic UI state while a YouTube URL is resolving in the background. */
-  resolving?: boolean;
-  error?: string;
-}
-
-export interface MusicRoomState {
-  seq: number;
-  hostPeerId: string;
-  hostDisplayName: string;
-  allowEveryoneControl: boolean;
-  /** Host's current music volume (0..100) for listeners with "Sync with host" enabled. */
-  hostVolume: number;
-  playing: boolean;
-  /** True while the host is fetching/decoding the selected track (clock must stay paused!). */
-  loading?: boolean;
-  positionMs: number;
-  updatedAtMs: number;
-  /** Currently playing track (always mirrored inside `queue[currentIndex]`). */
-  current: MusicTrackMeta | null;
-  /** Non-destructive playlist: playing tracks stay in the queue until explicitly removed. */
-  queue: MusicTrackMeta[];
-  /** Index of `current` inside `queue` (`-1` when queue is empty). */
-  currentIndex: number;
-}
-
-export type MusicControlCommand =
-  | { action: 'toggle_play' }
-  | { action: 'seek'; positionMs: number }
-  | { action: 'next' }
-  | { action: 'previous' }
-  | { action: 'stop' }
-  | { action: 'remove_queue'; trackId: string }
-  | { action: 'reorder_queue'; fromIndex: number; toIndex: number }
-  | { action: 'play_queue_item'; trackId: string }
-  | { action: 'enqueue_url'; url: string; requesterName?: string };
-
-export interface RemotePeerMedia {
-  peerId: string;
-  audioStream: MediaStream | null;
-  screenAudioStream: MediaStream | null;
-  musicAudioStream: MediaStream | null;
-  cameraStream: MediaStream | null;
-  screenStream: MediaStream | null;
-  /** Convenience fallback (`screenStream ?? cameraStream`). */
-  videoStream: MediaStream | null;
-  /** True when the remote peer announced an active screen share (even before we opt in to watch). */
-  remoteScreenAvailable: boolean;
-  /** True when the remote peer opted in to watch OUR screen share. */
-  watchingMyScreen: boolean;
-  connectionState: RTCPeerConnectionState;
-  iceConnectionState: RTCIceConnectionState;
-  speaking: boolean;
-}
-
-export interface CallSignalingNodeHint {
-  node_id: string;
-  api_url: string | null;
-  relay_url?: string | null;
-  direct_addrs?: string[];
-}
-
-export interface IncomingCallInvite {
-  callId?: string;
-  senderId: string;
-  senderName: string;
-  roomId: string;
-  roomLabel: string;
-  callType?: 'dm' | 'group' | 'guild';
-  guildId?: string;
-  channelId?: string;
-  senderNodes?: CallSignalingNodeHint[];
-  receivedAt: number;
-}
-
-export interface CallResponseSignal {
-  callId?: string;
-  senderId: string;
-  senderName: string;
-  roomId: string;
-  senderNodes?: CallSignalingNodeHint[];
-}
-
-export interface CallPeerLifecycleSignal {
-  callId?: string;
-  senderId: string;
-  roomId: string;
-}
-
-export interface VoiceRtcSnapshot {
-  localSpeaking: boolean;
-  micAvailable: boolean;
-  micError: string | null;
-  remotePeers: Record<string, RemotePeerMedia>;
-}
-
-interface RemoteTrackMeta {
-  seq: number;
-  micMid: string | null;
-  micTrackId: string | null;
-  cameraMid: string | null;
-  screenMid: string | null;
-  screenAudioMid: string | null;
-  musicAudioMid: string | null;
-  cameraStreamId: string | null;
-  cameraTrackId: string | null;
-  screenStreamId: string | null;
-  screenTrackId: string | null;
-  screenAudioTrackId: string | null;
-  musicAudioTrackId: string | null;
-  hasCamera: boolean;
-  hasScreen: boolean;
-  hasScreenAudio: boolean;
-  hasMusicAudio: boolean;
-}
-
-type SignalEnvelope =
-  | { kind: 'offer'; sdp: RTCSessionDescriptionInit; seq?: number; epoch?: number }
-  | { kind: 'answer'; sdp: RTCSessionDescriptionInit; seq?: number; epoch?: number }
-  | { kind: 'ice'; candidate: RTCIceCandidateInit; epoch?: number }
-  | { kind: 'request_offer'; iceRestart?: boolean; epoch?: number }
-  | { kind: 'stream_announce'; active: boolean; seq?: number; epoch?: number }
-  | { kind: 'stream_watch'; watching: boolean; seq?: number; epoch?: number }
-  | {
-      kind: 'track_meta';
-      seq?: number;
-      epoch?: number;
-      micMid?: string | null;
-      micTrackId?: string | null;
-      cameraMid?: string | null;
-      screenMid?: string | null;
-      screenAudioMid?: string | null;
-      musicAudioMid?: string | null;
-      cameraStreamId: string | null;
-      cameraTrackId: string | null;
-      screenStreamId: string | null;
-      screenTrackId: string | null;
-      screenAudioTrackId?: string | null;
-      musicAudioTrackId?: string | null;
-      hasCamera?: boolean;
-      hasScreen?: boolean;
-      hasScreenAudio?: boolean;
-      hasMusicAudio?: boolean;
-    }
-  | { kind: 'music_state'; state: MusicRoomState | null; seq?: number; epoch?: number }
-  | { kind: 'music_vol'; volume: number; seq?: number; epoch?: number }
-  | { kind: 'music_cmd'; cmd: MusicControlCommand; seq?: number; epoch?: number }
-  | { kind: 'music_listen'; listening: boolean; seq?: number; epoch?: number }
-  | {
-      kind: 'call_invite';
-      callId?: string;
-      seq?: number;
-      roomLabel: string;
-      senderName: string;
-      callType?: 'dm' | 'group' | 'guild';
-      guildId?: string;
-      channelId?: string;
-      senderNodes?: CallSignalingNodeHint[];
-    }
-  | {
-      kind: 'call_accept';
-      callId?: string;
-      seq?: number;
-      senderName: string;
-      senderNodes?: CallSignalingNodeHint[];
-    }
-  | { kind: 'call_decline'; callId?: string; seq?: number; senderName: string }
-  | { kind: 'call_cancel'; callId?: string; seq?: number; senderName: string }
-  | { kind: 'call_leave'; callId?: string; seq?: number }
-  | { kind: 'call_end'; callId?: string; seq?: number };
-
-interface PeerSlot {
-  peerId: string;
-  pc: RTCPeerConnection;
-  /** Direct P2P DTLS/SCTP control channel (`< 30 ms` music/volume/stream sync without node polling!). */
-  ctrlChannel: RTCDataChannel | null;
-  remoteEpoch: number;
-  lastMusicVolSeq: number;
-  makingOffer: boolean;
-  ignoreOffer: boolean;
-  polite: boolean;
-  initialized: boolean;
-  suppressNegotiationNeeded: boolean;
-  needsRenegotiation: boolean;
-  pendingIceRestart: boolean;
-  iceRestartCount: number;
-  disconnectTimer: number | null;
-  handshakeWatchdog: number | null;
-  departTimer: number | null;
-  signalQueue: Promise<void>;
-  pendingIceCandidates: RTCIceCandidateInit[];
-  micTransceiver: RTCRtpTransceiver | null;
-  micSender: RTCRtpSender | null;
-  cameraSender: RTCRtpSender | null;
-  screenSenders: RTCRtpSender[];
-  screenVideoSender: RTCRtpSender | null;
-  screenAudioSender: RTCRtpSender | null;
-  musicTransceiver: RTCRtpTransceiver | null;
-  musicSender: RTCRtpSender | null;
-  musicSenderNegotiatedWithTrack: boolean;
-  lastMusicListenSeq: number;
-  musicUnmuteBoundTrackId: string | null;
-  watchingMyScreen: boolean;
-  listeningMyMusic: boolean;
-  remoteScreenAnnounced: boolean;
-  audioEl: HTMLAudioElement;
-  screenAudioEl: HTMLAudioElement;
-  musicAudioEl: HTMLAudioElement;
-  audioStream: MediaStream | null;
-  screenAudioStream: MediaStream | null;
-  musicAudioStream: MediaStream | null;
-  remoteAudioTracks: Map<
-    string,
-    { track: MediaStreamTrack; streamId: string | null; mid: string | null }
-  >;
-  remoteVideoTracks: Map<
-    string,
-    { track: MediaStreamTrack; streamId: string | null; mid: string | null }
-  >;
-  remoteMeta: RemoteTrackMeta | null;
-  cameraStream: MediaStream | null;
-  screenStream: MediaStream | null;
-  analyser: AnalyserNode | null;
-  analyserSource: MediaStreamAudioSourceNode | null;
-  musicAnalyser: AnalyserNode | null;
-  musicAnalyserSource: MediaStreamAudioSourceNode | null;
-  musicAnalyserCloneTrack: MediaStreamTrack | null;
-  musicFallbackSource: MediaStreamAudioSourceNode | null;
-  musicFallbackGain: GainNode | null;
-  speaking: boolean;
-}
-
-const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-];
-
-const AUDIO_SINK_ID = 'rune-rtc-audio-sink';
-
-function ensureAudioSinkContainer(): HTMLElement | null {
-  if (typeof document === 'undefined' || !document.body) return null;
-  let el = document.getElementById(AUDIO_SINK_ID);
-  if (!el) {
-    el = document.createElement('div');
-    el.id = AUDIO_SINK_ID;
-    el.setAttribute('aria-hidden', 'true');
-    el.style.position = 'fixed';
-    el.style.left = '-9999px';
-    el.style.top = '-9999px';
-    el.style.width = '1px';
-    el.style.height = '1px';
-    el.style.overflow = 'hidden';
-    el.style.opacity = '0';
-    el.style.pointerEvents = 'none';
-    document.body.appendChild(el);
-  }
-  return el;
-}
-
-function effectiveConnectionState(pc: RTCPeerConnection): RTCPeerConnectionState {
-  const ice = pc.iceConnectionState;
-  const conn = pc.connectionState;
-  // Safari/WKWebView frequently leaves `pc.connectionState` on 'connecting' after ICE connects!
-  if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
-    return 'connected';
-  }
-  if (ice === 'failed' || conn === 'failed') return 'failed';
-  if (ice === 'disconnected' || conn === 'disconnected') return 'disconnected';
-  if (ice === 'closed' || conn === 'closed') return 'closed';
-  return conn || 'connecting';
-}
-
-function applySinkId(audioEl: HTMLAudioElement, sinkId: string | undefined): void {
-  if (!sinkId || sinkId === 'default') return;
-  const elWithSink = audioEl as HTMLAudioElement & {
-    setSinkId?: (id: string) => Promise<void>;
-  };
-  if (typeof elWithSink.setSinkId === 'function') {
-    void elWithSink.setSinkId(sinkId).catch(() => {});
-  }
-}
-
-/**
- * Enhances ALL Opus fmtp lines in SDP for crisp wideband/stereo audio
- * (`maxplaybackrate=48000;sprop-maxcapturerate=48000;stereo=1;sprop-stereo=1;maxaveragebitrate=192000;usedtx=0`)
- * across every audio m-line (mic + music) to prevent narrowband "call-mode" compression.
- */
-function enhanceSdpForStereoMusic(sdp: string | undefined, stereoMusic: boolean): string | undefined {
-  if (!sdp) return sdp;
-  const lines = sdp.split('\r\n');
-  const opusPayloads = new Set<string>();
-  for (const line of lines) {
-    const m = /^a=rtpmap:(\d+)\s+opus\/48000\/2/i.exec(line);
-    if (m) {
-      opusPayloads.add(m[1]);
-    }
-  }
-  if (opusPayloads.size === 0) return sdp;
-
-  const patchedPayloads = new Set<string>();
-  const out = lines.map((line) => {
-    for (const pt of opusPayloads) {
-      const prefix = `a=fmtp:${pt} `;
-      if (line.startsWith(prefix)) {
-        patchedPayloads.add(pt);
-        let params = line.slice(prefix.length);
-        const setParam = (key: string, val: string) => {
-          const re = new RegExp(`(^|;\\s*)${key}=[^;\\s]+`, 'i');
-          if (re.test(params)) {
-            params = params.replace(re, `$1${key}=${val}`);
-          } else {
-            params = params ? `${params};${key}=${val}` : `${key}=${val}`;
-          }
-        };
-        setParam('maxplaybackrate', '48000');
-        setParam('sprop-maxcapturerate', '48000');
-        setParam('useinbandfec', '1');
-        if (stereoMusic) {
-          setParam('stereo', '1');
-          setParam('sprop-stereo', '1');
-          setParam('maxaveragebitrate', '128000');
-          setParam('usedtx', '0');
-          setParam('cbr', '0');
-          setParam('ptime', '20');
-        }
-        return `${prefix}${params}`;
-      }
-    }
-    return line;
-  });
-
-  for (const pt of opusPayloads) {
-    if (patchedPayloads.has(pt)) continue;
-    const idx = out.findIndex((l) => l.startsWith(`a=rtpmap:${pt} `));
-    if (idx >= 0) {
-      out.splice(
-        idx + 1,
-        0,
-        stereoMusic
-          ? `a=fmtp:${pt} minptime=10;ptime=20;useinbandfec=1;maxplaybackrate=48000;sprop-maxcapturerate=48000;stereo=1;sprop-stereo=1;maxaveragebitrate=128000;usedtx=0;cbr=0`
-          : `a=fmtp:${pt} minptime=10;useinbandfec=1;maxplaybackrate=48000;sprop-maxcapturerate=48000`,
-      );
-    }
-  }
-  return out.join('\r\n');
-}
+export type {
+  CallPeerLifecycleSignal,
+  CallResponseSignal,
+  CallSignalingNodeHint,
+  IncomingCallInvite,
+  MusicControlCommand,
+  MusicRoomState,
+  MusicTrackMeta,
+  RemotePeerMedia,
+  VoiceRtcSnapshot,
+} from './voiceRtcTypes';
 
 export class VoiceRtcManager {
   private selfId = '';
@@ -403,9 +99,11 @@ export class VoiceRtcManager {
   private screenContentHint: 'motion' | 'text' = 'motion';
   private peerVolumes: Record<string, number> = {};
   private watchedRemoteStreams = new Set<string>();
+  private allowedPeers: Set<string> | null = null;
+  private sframe = new SFrameContext();
   private peers = new Map<string, PeerSlot>();
   private speakingTimer: number | null = null;
-  private seenSignals = new Set<string>();
+  private signalDedup = new SignalDedupCache(2048, 120_000);
   private signalSeq = 0;
   private joinEpoch = 0;
   /** Short-lived buffer for early WebRTC offer/ICE packets arriving right before `joinRoom()` finishes. */
@@ -460,6 +158,56 @@ export class VoiceRtcManager {
     return this.roomId;
   }
 
+  public isSframeActive(): boolean {
+    return this.sframe.isActive();
+  }
+
+  /**
+   * Restricts room WebRTC negotiation strictly to authorized peer RuneIds.
+   * Any `offer`/`answer`/`ice`/media control from a peer outside this set is dropped!
+   */
+  public setAllowedPeers(peers: Iterable<string> | null): void {
+    if (peers === null) {
+      this.allowedPeers = null;
+      return;
+    }
+    const next = new Set<string>();
+    for (const id of peers) {
+      if (id && id !== this.selfId) next.add(id);
+    }
+    this.allowedPeers = next;
+  }
+
+  public allowPeer(peerId: string): void {
+    if (!peerId || peerId === this.selfId) return;
+    if (this.allowedPeers) {
+      this.allowedPeers.add(peerId);
+    }
+  }
+
+  private isPeerAuthorizedForRoom(peerId: string): boolean {
+    if (!peerId || peerId === this.selfId) return false;
+    if (this.allowedPeers === null) return true;
+    return this.allowedPeers.has(peerId);
+  }
+
+  /** Configures a real MLS-derived 32-byte AES-256-GCM SFrame media key when supported. */
+  public async setSframeKey(keyB64: string | null): Promise<boolean> {
+    const ok = await this.sframe.setKeyBase64(keyB64);
+    if (ok) {
+      for (const slot of this.peers.values()) {
+        for (const sender of slot.pc.getSenders()) {
+          this.sframe.attachToSender(sender);
+        }
+        for (const receiver of slot.pc.getReceivers()) {
+          this.sframe.attachToReceiver(receiver);
+        }
+      }
+    }
+    this.emitSnapshot();
+    return this.sframe.isActive();
+  }
+
   public setNodeIceServers(servers: RTCIceServer[]): void {
     this.nodeIceServers = servers;
   }
@@ -490,128 +238,19 @@ export class VoiceRtcManager {
   }
 
   private buildRtcConfig(): RTCConfiguration {
-    const turnUrl = this.mediaSettings.turnServerUrl?.trim();
-    const forceRelay = Boolean(this.mediaSettings.forceTurnRelay);
-    const iceServers: RTCIceServer[] = [];
-    const seenUrls = new Set<string>();
-    const pushServer = (entry: RTCIceServer) => {
-      const key = Array.isArray(entry.urls) ? entry.urls.join(',') : String(entry.urls);
-      if (!key || seenUrls.has(key)) return;
-      seenUrls.add(key);
-      iceServers.push(entry);
-    };
-
-    const isTurnEntry = (entry: RTCIceServer): boolean => {
-      const list = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
-      return list.some((u) => {
-        const lower = String(u).toLowerCase();
-        return lower.startsWith('turn:') || lower.startsWith('turns:');
-      });
-    };
-
-    // 1. User-configured manual TURN override (highest priority if provided).
-    if (turnUrl) {
-      pushServer({
-        urls: turnUrl,
-        ...(this.mediaSettings.turnUsername?.trim()
-          ? { username: this.mediaSettings.turnUsername.trim() }
-          : {}),
-        ...(this.mediaSettings.turnCredential?.trim()
-          ? { credential: this.mediaSettings.turnCredential.trim() }
-          : {}),
-      });
+    const { config, turnWarning } = buildRtcConfiguration({
+      mediaSettings: this.mediaSettings,
+      nodeIceServers: this.nodeIceServers,
+      hasSframeKey: this.sframe.hasKey(),
+    });
+    if (turnWarning) {
+      this.micError = turnWarning;
     }
-
-    // 2. Embedded STUN/TURN servers automatically provisioned by connected `rune-node`s.
-    for (const nodeIce of this.nodeIceServers) {
-      if (!forceRelay || isTurnEntry(nodeIce)) {
-        pushServer(nodeIce);
-      }
-    }
-
-    // 3. Public fallback STUN servers ONLY when IP-protection (`forceTurnRelay`) is disabled.
-    // When `forceTurnRelay` is active, NEVER query third-party STUN servers and NEVER fail open!
-    if (!forceRelay) {
-      for (const stun of DEFAULT_STUN_SERVERS) {
-        pushServer(stun);
-      }
-    }
-
-    const filteredServers = forceRelay ? iceServers.filter(isTurnEntry) : iceServers;
-    if (forceRelay && filteredServers.length === 0) {
-      this.micError =
-        'Защита IP активна: нет доступного TURN-сервера (подключите ноду с TURN или укажите свой в настройках медиа)';
-    }
-    return {
-      iceServers: filteredServers,
-      iceTransportPolicy: forceRelay ? 'relay' : 'all',
-      iceCandidatePoolSize: forceRelay && filteredServers.length === 0 ? 0 : 4,
-    };
+    return config;
   }
 
   private applyCodecPreferences(pc: RTCPeerConnection): void {
-    if (typeof RTCRtpReceiver === 'undefined' || typeof RTCRtpReceiver.getCapabilities !== 'function') {
-      return;
-    }
-    const videoCaps = RTCRtpReceiver.getCapabilities('video')?.codecs ?? [];
-    const audioCaps = RTCRtpReceiver.getCapabilities('audio')?.codecs ?? [];
-
-    const preferredVideoOrder: string[] = (() => {
-      switch (this.mediaSettings.callVideoCodec) {
-        case 'h264':
-          return ['video/h264', 'video/vp8', 'video/vp9', 'video/av1'];
-        case 'vp8':
-          return ['video/vp8', 'video/h264', 'video/vp9'];
-        case 'vp9':
-          return ['video/vp9', 'video/h264', 'video/vp8'];
-        case 'av1':
-          return ['video/av1', 'video/h264', 'video/vp8', 'video/vp9'];
-        default:
-          // H264 first then VP8 guarantees smooth hardware decode across macOS WKWebView & Android
-          return ['video/h264', 'video/vp8', 'video/vp9', 'video/av1'];
-      }
-    })();
-
-    const preferredAudioOrder: string[] = (() => {
-      switch (this.mediaSettings.callAudioCodec) {
-        case 'g722':
-          return ['audio/g722', 'audio/opus', 'audio/pcmu'];
-        case 'pcmu':
-          return ['audio/pcmu', 'audio/opus'];
-        default:
-          return ['audio/opus', 'audio/g722', 'audio/pcmu'];
-      }
-    })();
-
-    const rankCodec = (mime: string, order: string[]): number => {
-      const lower = mime.toLowerCase();
-      const idx = order.indexOf(lower);
-      return idx >= 0 ? idx : order.length + 1;
-    };
-
-    for (const tr of pc.getTransceivers()) {
-      if (typeof tr.setCodecPreferences !== 'function') continue;
-      const kind = tr.sender.track?.kind ?? tr.receiver.track?.kind;
-      try {
-        if (kind === 'video' && videoCaps.length > 0) {
-          const sorted = [...videoCaps].sort(
-            (a, b) =>
-              rankCodec(a.mimeType, preferredVideoOrder) -
-              rankCodec(b.mimeType, preferredVideoOrder),
-          );
-          tr.setCodecPreferences(sorted);
-        } else if (kind === 'audio' && audioCaps.length > 0) {
-          const sorted = [...audioCaps].sort(
-            (a, b) =>
-              rankCodec(a.mimeType, preferredAudioOrder) -
-              rankCodec(b.mimeType, preferredAudioOrder),
-          );
-          tr.setCodecPreferences(sorted);
-        }
-      } catch {
-        // Browser may reject codec ordering on certain transceivers; safe to ignore.
-      }
-    }
+    applyCodecPreferencesHelper(pc, this.mediaSettings);
   }
 
   public async joinRoom(
@@ -622,18 +261,24 @@ export class VoiceRtcManager {
       deafened: boolean;
       screenStream?: MediaStream | null;
       cameraStream?: MediaStream | null;
+      sframeKeyB64?: string | null;
     },
   ): Promise<{ micOk: boolean; micError: string | null }> {
     if (this.roomId && this.roomId !== roomId) {
       this.leaveRoom();
     }
     const myJoinEpoch = ++this.joinEpoch;
+    if (opts.sframeKeyB64 !== undefined) {
+      await this.setSframeKey(opts.sframeKeyB64);
+      if (this.joinEpoch !== myJoinEpoch) {
+        return { micOk: false, micError: null };
+      }
+    }
     this.selfId = selfId;
     this.muted = opts.muted;
     this.deafened = opts.deafened;
     this.screenStream = opts.screenStream ?? null;
     this.cameraStream = opts.cameraStream ?? null;
-    this.seenSignals.clear();
     this.watchedRemoteStreams.clear();
 
     const ctx = this.ensureAudioContext();
@@ -643,7 +288,7 @@ export class VoiceRtcManager {
 
     // Acquire microphone BEFORE exposing `this.roomId` so early offers never race into
     // mic-less `recvonly` transceivers while the OS mic prompt/device open is in flight!
-    const micRes = await this.acquireMicrophone();
+    const micRes = await this.acquireMicrophone(myJoinEpoch);
     if (this.joinEpoch !== myJoinEpoch) {
       return micRes;
     }
@@ -652,13 +297,14 @@ export class VoiceRtcManager {
     this.emitSnapshot();
 
     // Replay any early offer/ICE/track_meta signals that arrived while we were accepting/acquiring mic!
+    // Pass `isReplay = true` so `signalDedup` (which already deduplicated on arrival) does NOT drop them!
     const early = this.pendingEarlySignals.get(roomId);
     if (early && early.length > 0) {
       this.pendingEarlySignals.delete(roomId);
       const now = Date.now();
       for (const entry of early) {
         if (now - entry.receivedAt <= 15_000) {
-          void this.handleSignalPacket(entry.packet);
+          void this.handleSignalPacket(entry.packet, true);
         }
       }
     }
@@ -666,7 +312,11 @@ export class VoiceRtcManager {
   }
 
   public async retryMicrophone(): Promise<{ micOk: boolean; micError: string | null }> {
-    const res = await this.acquireMicrophone();
+    const myEpoch = this.joinEpoch;
+    const res = await this.acquireMicrophone(myEpoch);
+    if (this.joinEpoch !== myEpoch) {
+      return res;
+    }
     if (res.micOk && this.micStream) {
       const micTrack = this.micStream.getAudioTracks()[0] ?? null;
       if (micTrack) {
@@ -705,68 +355,30 @@ export class VoiceRtcManager {
     return res;
   }
 
-  private async acquireMicrophone(): Promise<{ micOk: boolean; micError: string | null }> {
+  private async acquireMicrophone(expectedJoinEpoch = this.joinEpoch): Promise<{ micOk: boolean; micError: string | null }> {
     if (this.micStream && this.micStream.getAudioTracks().some((t) => t.readyState === 'live')) {
       this.micError = null;
       this.applyLocalMuteState();
       return { micOk: true, micError: null };
     }
 
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== 'function'
-    ) {
+    const { stream: acquired, error } = await acquireUserMicrophone(this.mediaSettings);
+    if (!acquired) {
       this.micStream = null;
-      this.micError = 'MediaDevices API unavailable in this environment';
+      this.micError = error;
       return { micOk: false, micError: this.micError };
     }
 
-    const ms = this.mediaSettings;
-    // Avoid triggering macOS CoreAudio VPIO & Android MODE_IN_COMMUNICATION telephony DSP ("barrel" audio)
-    // when hardware echoCancellation/AGC are off.
-    const constraints: MediaTrackConstraints & Record<string, unknown> = {
-      echoCancellation: ms.echoCancellationInCalls,
-      noiseSuppression: ms.noiseSuppression !== 'off',
-      autoGainControl: ms.autoGainControl,
-      sampleRate: 48000,
-      channelCount: 1,
-      googEchoCancellation: ms.echoCancellationInCalls,
-      googAutoGainControl: ms.autoGainControl,
-      googNoiseSuppression: ms.noiseSuppression !== 'off',
-      googHighpassFilter: ms.noiseSuppression !== 'off',
-      ...(ms.audioInputId && ms.audioInputId !== 'default'
-        ? { deviceId: { ideal: ms.audioInputId } }
-        : {}),
-    };
-
-    try {
-      this.micStream = await navigator.mediaDevices.getUserMedia({
-        audio: constraints,
-        video: false,
-      });
-      this.micError = null;
-      getAndroidBridge()?.setAudioMode?.(this.musicStream || this.listenedMusicHostId ? 'music' : 'voice');
-    } catch (firstErr) {
-      try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({
-          audio: true,
-          video: false,
-        });
-        this.micError = null;
-      } catch (secondErr) {
-        this.micStream = null;
-        const err =
-          secondErr instanceof Error
-            ? secondErr
-            : firstErr instanceof Error
-              ? firstErr
-              : null;
-        this.micError = err ? `${err.name}: ${err.message}` : 'Microphone permission denied';
-        return { micOk: false, micError: this.micError };
-      }
+    // CRITICAL: If user hung up (`leaveRoom()`) or switched rooms while `getUserMedia` was awaiting,
+    // immediately stop ALL acquired hardware microphone tracks so the OS mic indicator NEVER leaks!
+    if (this.joinEpoch !== expectedJoinEpoch) {
+      for (const t of acquired.getTracks()) t.stop();
+      return { micOk: false, micError: null };
     }
 
+    this.micError = null;
+    this.micStream = acquired;
+    getAndroidBridge()?.setAudioMode?.(this.musicStream || this.listenedMusicHostId ? 'music' : 'voice');
     this.applyLocalMuteState();
     this.attachLocalAnalyser(this.micStream);
     return { micOk: true, micError: null };
@@ -788,22 +400,11 @@ export class VoiceRtcManager {
   }
 
   private applyScreenEncoderParams(sender: RTCRtpSender): void {
-    if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
-      return;
-    }
-    try {
-      const params = sender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
-      }
-      params.encodings[0].maxBitrate = this.screenTargetBitrateKbps * 1000;
-      params.encodings[0].maxFramerate = this.screenTargetFps;
-      (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
-        this.screenContentHint === 'text' ? 'maintain-resolution' : 'maintain-framerate';
-      void sender.setParameters(params).catch(() => {});
-    } catch {
-      // Ignore unsupported encoder parameter hints.
-    }
+    applyScreenEncoderParamsHelper(sender, {
+      bitrateKbps: this.screenTargetBitrateKbps,
+      fps: this.screenTargetFps,
+      contentHint: this.screenContentHint,
+    });
   }
 
   /** Called on user interactions in the voice room to unblock any paused WebKit audio elements. */
@@ -852,7 +453,8 @@ export class VoiceRtcManager {
       this.disposeSlot(slot);
     }
     this.peers.clear();
-    this.seenSignals.clear();
+    this.allowedPeers = null;
+    this.sframe.reset();
     this.watchedRemoteStreams.clear();
 
     if (this.micStream) {
@@ -1064,21 +666,7 @@ export class VoiceRtcManager {
     const candidates = preferred ? [preferred] : Array.from(this.peers.values());
     for (const slot of candidates) {
       if (slot.musicAnalyser && slot.musicAudioStream) {
-        const bins = new Uint8Array(slot.musicAnalyser.frequencyBinCount);
-        slot.musicAnalyser.getByteFrequencyData(bins);
-        const usable = Math.max(barCount, Math.floor(bins.length * 0.78));
-        const step = usable / barCount;
-        const out: number[] = [];
-        for (let i = 0; i < barCount; i += 1) {
-          const start = Math.floor(i * step);
-          const end = Math.max(start + 1, Math.floor((i + 1) * step));
-          let sum = 0;
-          for (let j = start; j < end && j < bins.length; j += 1) {
-            sum += bins[j];
-          }
-          out.push(Math.min(1, sum / ((end - start) * 235)));
-        }
-        return out;
+        return sampleAnalyserFrequencyBars(slot.musicAnalyser, barCount);
       }
     }
     return new Array<number>(barCount).fill(0);
@@ -1306,28 +894,40 @@ export class VoiceRtcManager {
     }
   }
 
-  private rememberSignalKey(key: string): boolean {
-    if (this.seenSignals.has(key)) return false;
-    this.seenSignals.add(key);
-    if (this.seenSignals.size > 600) {
-      const first = this.seenSignals.values().next().value;
-      if (first) this.seenSignals.delete(first);
-    }
-    return true;
-  }
-
-  public handleSignalPacket(packet: {
-    sender: string;
-    room_id: string;
-    signal_json: string;
-    created_at: number;
-  }): Promise<void> {
+  public handleSignalPacket(
+    packet: {
+      sender: string;
+      room_id: string;
+      signal_json: string;
+      created_at: number;
+    },
+    isReplay = false,
+  ): Promise<void> {
     if (!packet.sender || packet.sender === this.selfId) return Promise.resolve();
     let parsed: SignalEnvelope;
     try {
       parsed = JSON.parse(packet.signal_json) as SignalEnvelope;
     } catch {
       return Promise.resolve();
+    }
+
+    // Persistent TTL-based deduplication across ALL signal kinds (including call_leave, call_end,
+    // music_cmd, offer, answer, ice) — NOT cleared on reconnect!
+    // Skip re-checking dedup strictly when replaying already-deduplicated `pendingEarlySignals`.
+    const sigEpoch = 'epoch' in parsed ? parsed.epoch : undefined;
+    const sigSeq = 'seq' in parsed ? parsed.seq : undefined;
+    if (!isReplay) {
+      const dedupKey = buildSignalDedupKey(
+        packet.sender,
+        packet.room_id,
+        parsed.kind,
+        sigEpoch,
+        sigSeq,
+        packet.signal_json,
+      );
+      if (!this.signalDedup.remember(dedupKey)) {
+        return Promise.resolve();
+      }
     }
 
     if (parsed.kind === 'call_invite') {
@@ -1378,6 +978,9 @@ export class VoiceRtcManager {
     }
 
     if (parsed.kind === 'call_leave' || parsed.kind === 'call_end') {
+      if (this.roomId && packet.room_id === this.roomId && !this.isPeerAuthorizedForRoom(packet.sender)) {
+        return Promise.resolve();
+      }
       this.pendingEarlySignals.delete(packet.room_id);
       const existing = this.peers.get(packet.sender);
       if (existing && (!this.roomId || packet.room_id === this.roomId)) {
@@ -1419,49 +1022,63 @@ export class VoiceRtcManager {
     }
     if (packet.room_id !== this.roomId) return Promise.resolve();
 
-    const dedupKey = `${packet.sender}|${packet.room_id}|${packet.signal_json}`;
-    if (
-      parsed.kind !== 'stream_watch' &&
-      parsed.kind !== 'stream_announce' &&
-      parsed.kind !== 'track_meta' &&
-      parsed.kind !== 'music_state' &&
-      parsed.kind !== 'music_vol' &&
-      parsed.kind !== 'music_cmd' &&
-      parsed.kind !== 'music_listen' &&
-      parsed.kind !== 'request_offer' &&
-      !this.rememberSignalKey(dedupKey)
-    ) {
+    // CRITICAL: Enforce strict room peer allowlist so unauthorized third parties can NEVER
+    // inject WebRTC offers/ICE to join and eavesdrop on an active call!
+    if (!this.isPeerAuthorizedForRoom(packet.sender)) {
       return Promise.resolve();
     }
 
-    const slot = this.ensurePeerSlot(packet.sender);
+    let slot = this.ensurePeerSlot(packet.sender);
+    // If the remote peer restarted with a strictly newer `sessionEpoch`, tear down the stale
+    // half-open RTCPeerConnection cleanly and build a fresh slot before processing the signal!
+    if (
+      typeof sigEpoch === 'number' &&
+      sigEpoch > 0 &&
+      slot.remoteEpoch > 0 &&
+      sigEpoch > slot.remoteEpoch
+    ) {
+      this.disposeSlot(slot);
+      this.peers.delete(packet.sender);
+      slot = this.ensurePeerSlot(packet.sender);
+      slot.remoteEpoch = sigEpoch;
+    }
+
     if (slot.departTimer !== null) {
       window.clearTimeout(slot.departTimer);
       slot.departTimer = null;
     }
 
     // Strictly serialize all WebRTC state mutations for this peer!
+    const expectedRoomId = this.roomId;
     slot.signalQueue = slot.signalQueue
-      .then(() => this.processPeerSignal(slot, parsed))
+      .then(() => this.processPeerSignal(slot, parsed, expectedRoomId))
       .catch(() => {
         // Keep queue alive after transient errors.
       });
     return slot.signalQueue;
   }
 
-  private async processPeerSignal(slot: PeerSlot, parsed: SignalEnvelope): Promise<void> {
-    if (!this.roomId || this.peers.get(slot.peerId) !== slot) return;
+  private async processPeerSignal(
+    slot: PeerSlot,
+    parsed: SignalEnvelope,
+    expectedRoomId = this.roomId,
+  ): Promise<void> {
+    if (!this.roomId || this.roomId !== expectedRoomId || this.peers.get(slot.peerId) !== slot) return;
     const { pc } = slot;
 
-    // Reset per-peer monotonic seq guards whenever the remote peer starts a new session epoch
-    // (e.g. reload/rejoin within the 6s departTimer grace window).
+    // Track monotonic session epoch from remote peer and ignore stale epochs!
     const incomingEpoch = 'epoch' in parsed ? parsed.epoch : undefined;
-    if (incomingEpoch && incomingEpoch !== slot.remoteEpoch) {
-      slot.remoteEpoch = incomingEpoch;
-      slot.lastMusicVolSeq = 0;
-      slot.lastMusicListenSeq = 0;
-      if (slot.remoteMeta) {
-        slot.remoteMeta.seq = 0;
+    if (typeof incomingEpoch === 'number' && incomingEpoch > 0) {
+      if (slot.remoteEpoch > 0 && incomingEpoch < slot.remoteEpoch) {
+        return;
+      }
+      if (incomingEpoch > slot.remoteEpoch) {
+        slot.remoteEpoch = incomingEpoch;
+        slot.lastMusicVolSeq = 0;
+        slot.lastMusicListenSeq = 0;
+        if (slot.remoteMeta) {
+          slot.remoteMeta.seq = 0;
+        }
       }
     }
 
@@ -1632,9 +1249,12 @@ export class VoiceRtcManager {
       try {
         if (offerCollision && pc.signalingState === 'have-local-offer') {
           await pc.setLocalDescription({ type: 'rollback' });
+          if (this.roomId !== expectedRoomId || this.peers.get(slot.peerId) !== slot) return;
         }
         await pc.setRemoteDescription(new RTCSessionDescription(parsed.sdp));
+        if (this.roomId !== expectedRoomId || this.peers.get(slot.peerId) !== slot) return;
         await this.flushPendingIce(slot);
+        if (this.roomId !== expectedRoomId || this.peers.get(slot.peerId) !== slot) return;
 
         // Adopt dedicated persistent music transceiver (m-line 1) before creating Answer!
         this.adoptRemoteMusicTransceiver(slot);
@@ -1642,6 +1262,7 @@ export class VoiceRtcManager {
         if (isOffer) {
           this.applyCodecPreferences(pc);
           const answer = await pc.createAnswer();
+          if (this.roomId !== expectedRoomId || this.peers.get(slot.peerId) !== slot) return;
           const useStereo = Boolean(
             this.musicStream ||
               this.listenedMusicHostId === slot.peerId ||
@@ -1657,6 +1278,7 @@ export class VoiceRtcManager {
           } catch {
             await pc.setLocalDescription(answer);
           }
+          if (this.roomId !== expectedRoomId || this.peers.get(slot.peerId) !== slot) return;
           if (pc.localDescription && this.roomId) {
             this.sendLocalTrackMeta(slot);
             this.sendSignalFn(
@@ -1666,6 +1288,7 @@ export class VoiceRtcManager {
                 kind: 'answer',
                 sdp: pc.localDescription,
                 seq: ++this.signalSeq,
+                epoch: this.sessionEpoch,
               } satisfies SignalEnvelope),
             );
           }
@@ -1681,6 +1304,8 @@ export class VoiceRtcManager {
     }
 
     if (parsed.kind === 'ice') {
+      // RFC Perfect Negotiation: drop ICE candidates belonging to an ignored colliding offer!
+      if (slot.ignoreOffer) return;
       if (!pc.remoteDescription || !pc.remoteDescription.type) {
         slot.pendingIceCandidates.push(parsed.candidate);
         return;
@@ -1706,11 +1331,7 @@ export class VoiceRtcManager {
   }
 
   private findTransceiverMid(pc: RTCPeerConnection, sender: RTCRtpSender | null): string | null {
-    if (!sender) return null;
-    for (const tr of pc.getTransceivers()) {
-      if (tr.sender === sender && tr.mid) return tr.mid;
-    }
-    return null;
+    return findTransceiverMidHelper(pc, sender);
   }
 
   private sendLocalTrackMeta(slot: PeerSlot): void {
@@ -1861,484 +1482,46 @@ export class VoiceRtcManager {
     };
   }
 
-  /**
-   * Configures a smooth 280 ms playout/jitter buffer specifically on the music receiver so stereo
-   * music never stutters on Wi-Fi/mobile jitter (well within ±1s sync tolerance) while keeping
-   * the voice microphone receiver ultra-low-latency!
-   */
   private applyMusicReceiverJitterBuffer(receiver: RTCRtpReceiver | null | undefined): void {
-    if (!receiver) return;
-    const ext = receiver as RTCRtpReceiver & {
-      playoutDelayHint?: number;
-      jitterBufferTarget?: number;
-    };
-    try {
-      if ('playoutDelayHint' in ext) ext.playoutDelayHint = 0.28;
-    } catch {
-      // Ignore unsupported hint.
-    }
-    try {
-      if ('jitterBufferTarget' in ext) ext.jitterBufferTarget = 280;
-    } catch {
-      // Ignore unsupported target.
-    }
+    applyMusicReceiverJitterBufferHelper(receiver);
   }
 
   private adoptRemoteMusicTransceiver(slot: PeerSlot): void {
-    const trs = slot.pc.getTransceivers();
-    const audioTrs = trs.filter(
-      (tr) =>
-        tr.sender.track?.kind === 'audio' ||
-        tr.receiver.track?.kind === 'audio',
-    );
-    if (audioTrs.length < 2) return;
-
-    const micTr =
-      audioTrs.find((tr) => slot.micSender && tr.sender === slot.micSender) ?? audioTrs[0];
-    const screenAudioTr = audioTrs.find(
-      (tr) => slot.screenAudioSender && tr.sender === slot.screenAudioSender,
-    );
-
-    const existing =
-      slot.musicTransceiver && slot.musicTransceiver.currentDirection !== 'stopped'
-        ? slot.musicTransceiver
-        : null;
-    const picked =
-      existing ??
-      audioTrs.find(
-        (tr) =>
-          tr !== micTr &&
-          tr !== screenAudioTr &&
-          tr.currentDirection !== 'stopped' &&
-          ((slot.remoteMeta?.musicAudioMid && tr.mid === slot.remoteMeta.musicAudioMid) ||
-            tr.mid !== slot.remoteMeta?.screenAudioMid),
-      ) ??
-      null;
-
-    if (!picked) return;
-    slot.musicTransceiver = picked;
-    slot.musicSender = picked.sender;
-    this.applyMusicReceiverJitterBuffer(picked.receiver);
-    if (picked.direction !== 'sendrecv' && picked.currentDirection !== 'stopped') {
-      try {
-        picked.direction = 'sendrecv';
-      } catch {
-        // Ignore if browser locks transceiver direction in current state.
-      }
-    }
-    if (slot.listeningMyMusic && this.musicStream && !picked.sender.track) {
-      const liveMusic = this.musicStream.getAudioTracks().find((t) => t.readyState === 'live');
-      if (liveMusic) {
-        void picked.sender.replaceTrack(liveMusic).catch(() => {});
-        this.applyMusicEncoderParams(picked.sender);
-      }
-    }
+    adoptRemoteMusicTransceiverHelper(slot, this.musicStream);
   }
 
   private teardownMusicWebAudioFallback(slot: PeerSlot): void {
-    try {
-      slot.musicFallbackSource?.disconnect();
-    } catch {
-      // Ignore.
-    }
-    try {
-      slot.musicFallbackGain?.disconnect();
-    } catch {
-      // Ignore.
-    }
-    slot.musicFallbackSource = null;
-    slot.musicFallbackGain = null;
+    teardownMusicWebAudioFallback(slot);
   }
 
   private teardownMusicAnalyser(slot: PeerSlot): void {
-    try {
-      slot.musicAnalyserSource?.disconnect();
-    } catch {
-      // Ignore.
-    }
-    try {
-      slot.musicAnalyserCloneTrack?.stop();
-    } catch {
-      // Ignore.
-    }
-    slot.musicAnalyserSource = null;
-    slot.musicAnalyser = null;
-    slot.musicAnalyserCloneTrack = null;
-  }
-
-  /** Fallback WebAudio output used automatically if `<audio>.play()` is blocked by WebView autoplay policy. */
-  private startMusicWebAudioFallback(slot: PeerSlot, stream: MediaStream): void {
-    const ctx = this.ensureAudioContext();
-    if (!ctx) return;
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
-    }
-    this.teardownMusicWebAudioFallback(slot);
-    try {
-      // Keep `<audio>` muted + playing so Chromium decodes remote WebRTC frames (crbug.com/933677)
-      slot.musicAudioEl.muted = true;
-      void slot.musicAudioEl.play().catch(() => {});
-
-      const src = ctx.createMediaStreamSource(stream);
-      const gain = ctx.createGain();
-      const shouldHear =
-        !this.deafened && !this.musicMuted && this.listenedMusicHostId === slot.peerId;
-      gain.gain.value = shouldHear ? Math.max(0, Math.min(1, this.musicVolume / 100)) : 0;
-      src.connect(gain);
-      gain.connect(ctx.destination);
-      slot.musicFallbackSource = src;
-      slot.musicFallbackGain = gain;
-    } catch {
-      // Ignore if AudioContext cannot attach remote stream.
-    }
-  }
-
-  private isTransceiverReceiving(pc: RTCPeerConnection, trackId: string, mid: string | null): boolean {
-    // Never prune newly arriving tracks mid-offer/answer before `setLocalDescription(answer)`!
-    if (pc.signalingState !== 'stable') return true;
-    const trs = pc.getTransceivers();
-    for (const tr of trs) {
-      if (tr.receiver.track?.id === trackId || (mid && tr.mid === mid)) {
-        const cur = tr.currentDirection;
-        if (cur === 'inactive' || cur === 'sendonly' || cur === 'stopped') {
-          return false;
-        }
-        return true;
-      }
-    }
-    return true;
+    teardownMusicAnalyser(slot);
   }
 
   private reclassifyRemoteVideoStreams(slot: PeerSlot): void {
-    let nextCam: MediaStream | null = null;
-    let nextScreen: MediaStream | null = null;
-    const meta = slot.remoteMeta;
-    const isWatchingScreen = this.watchedRemoteStreams.has(slot.peerId);
-
-    // Prune ended OR inactive (sender-removed) video tracks so turned-off cameras NEVER linger!
-    for (const [tid, entry] of Array.from(slot.remoteVideoTracks.entries())) {
-      if (
-        entry.track.readyState === 'ended' ||
-        !this.isTransceiverReceiving(slot.pc, tid, entry.mid)
-      ) {
-        slot.remoteVideoTracks.delete(tid);
-      }
-    }
-
-    const entries = Array.from(slot.remoteVideoTracks.values());
-    const usedTrackIds = new Set<string>();
-
-    const reuseOrCreate = (
-      existing: MediaStream | null,
-      track: MediaStreamTrack,
-    ): MediaStream => {
-      if (existing && existing.getVideoTracks().some((t) => t.id === track.id)) {
-        return existing;
-      }
-      return new MediaStream([track]);
-    };
-
-    const cameraAllowed = !meta || meta.hasCamera;
-    const screenAllowed = isWatchingScreen && (!meta || meta.hasScreen);
-
-    if (meta) {
-      for (const { track, streamId, mid } of entries) {
-        const matchesScreen =
-          meta.hasScreen &&
-          ((meta.screenMid && mid && mid === meta.screenMid) ||
-            (meta.screenStreamId && streamId && streamId === meta.screenStreamId) ||
-            (meta.screenTrackId && track.id === meta.screenTrackId));
-        const matchesCam =
-          meta.hasCamera &&
-          ((meta.cameraMid && mid && mid === meta.cameraMid) ||
-            (meta.cameraStreamId && streamId && streamId === meta.cameraStreamId) ||
-            (meta.cameraTrackId && track.id === meta.cameraTrackId));
-
-        if (matchesScreen && !nextScreen) {
-          usedTrackIds.add(track.id);
-          if (screenAllowed) {
-            nextScreen = reuseOrCreate(slot.screenStream, track);
-          }
-        } else if (matchesCam && !nextCam) {
-          usedTrackIds.add(track.id);
-          if (cameraAllowed) {
-            nextCam = reuseOrCreate(slot.cameraStream, track);
-          }
-        }
-      }
-    }
-
-    // Fallback ONLY for explicitly active kinds (never resurrect camera when meta.hasCamera === false!).
-    for (const { track } of entries) {
-      if (usedTrackIds.has(track.id)) continue;
-      if (track.readyState !== 'live') continue;
-      if (screenAllowed && (meta?.hasScreen || slot.remoteScreenAnnounced) && !nextScreen) {
-        nextScreen = reuseOrCreate(slot.screenStream, track);
-        usedTrackIds.add(track.id);
-      } else if (cameraAllowed && !track.muted && !nextCam) {
-        nextCam = reuseOrCreate(slot.cameraStream, track);
-        usedTrackIds.add(track.id);
-      } else if (cameraAllowed && meta?.hasCamera && !nextCam) {
-        nextCam = reuseOrCreate(slot.cameraStream, track);
-        usedTrackIds.add(track.id);
-      }
-    }
-
-    slot.cameraStream = cameraAllowed ? nextCam : null;
-    slot.screenStream = screenAllowed ? nextScreen : null;
+    reclassifyRemoteVideoStreamsHelper(slot, this.watchedRemoteStreams.has(slot.peerId));
   }
 
   private reclassifyRemoteAudioStreams(slot: PeerSlot): void {
-    const meta = slot.remoteMeta;
-    const isWatchingScreen = this.watchedRemoteStreams.has(slot.peerId);
-
-    // Harvest ALL live remote audio receiver tracks directly from transceivers so no track is
-    // ever lost across renegotiations or WebKit `currentDirection` transitions!
-    for (const tr of slot.pc.getTransceivers()) {
-      const rxTrack = tr.receiver.track;
-      if (!rxTrack || rxTrack.kind !== 'audio' || rxTrack.readyState !== 'live') continue;
-      const cur = tr.currentDirection;
-      if (
-        slot.pc.signalingState === 'stable' &&
-        (cur === 'inactive' || cur === 'sendonly' || cur === 'stopped')
-      ) {
-        continue;
-      }
-      const prevEntry = slot.remoteAudioTracks.get(rxTrack.id);
-      slot.remoteAudioTracks.set(rxTrack.id, {
-        track: rxTrack,
-        streamId: prevEntry?.streamId ?? null,
-        mid: tr.mid ?? prevEntry?.mid ?? null,
-      });
-    }
-
-    for (const [tid, entry] of Array.from(slot.remoteAudioTracks.entries())) {
-      if (
-        entry.track.readyState === 'ended' ||
-        !this.isTransceiverReceiving(slot.pc, tid, entry.mid)
-      ) {
-        slot.remoteAudioTracks.delete(tid);
-      }
-    }
-
-    let micTrack: MediaStreamTrack | null = null;
-    let screenAudioTrack: MediaStreamTrack | null = null;
-    let musicAudioTrack: MediaStreamTrack | null = null;
-    const entries = Array.from(slot.remoteAudioTracks.values());
-    const dedicatedMusicMid = slot.musicTransceiver?.mid ?? null;
-    const dedicatedMusicRxId = slot.musicTransceiver?.receiver.track?.id ?? null;
-
-    for (const { track, streamId, mid } of entries) {
-      const isMusicByMeta =
-        Boolean(meta?.hasMusicAudio) &&
-        ((meta?.musicAudioMid && mid && mid === meta.musicAudioMid) ||
-          (meta?.musicAudioTrackId && track.id === meta.musicAudioTrackId));
-      const isMusicByDedicated =
-        (dedicatedMusicMid && mid && mid === dedicatedMusicMid) ||
-        (dedicatedMusicRxId && track.id === dedicatedMusicRxId);
-      const isScreenAudio =
-        Boolean(meta?.hasScreenAudio) &&
-        ((meta?.screenAudioMid && mid && mid === meta.screenAudioMid) ||
-          (meta?.screenAudioTrackId && track.id === meta.screenAudioTrackId) ||
-          (meta?.screenStreamId && streamId && streamId === meta.screenStreamId));
-      const isMic =
-        (meta?.micMid && mid && mid === meta.micMid) ||
-        (meta?.micTrackId && track.id === meta.micTrackId);
-
-      if ((isMusicByMeta || isMusicByDedicated) && !isScreenAudio && !musicAudioTrack) {
-        musicAudioTrack = track;
-      } else if (isScreenAudio && !screenAudioTrack) {
-        screenAudioTrack = track;
-      } else if (isMic && !micTrack) {
-        micTrack = track;
-      }
-    }
-
-    // Fallback assignment: keep first audio track on mic, additional tracks on music/screen
-    for (const { track } of entries) {
-      if (track === micTrack || track === screenAudioTrack || track === musicAudioTrack) continue;
-      if (!micTrack) {
-        micTrack = track;
-      } else if (!musicAudioTrack && (meta?.hasMusicAudio || this.listenedMusicHostId === slot.peerId)) {
-        musicAudioTrack = track;
-      } else if (
-        !screenAudioTrack &&
-        (meta?.hasScreenAudio || meta?.hasScreen || slot.remoteScreenAnnounced)
-      ) {
-        screenAudioTrack = track;
-      } else if (!musicAudioTrack) {
-        musicAudioTrack = track;
-      }
-    }
-
-    const peerVol = Math.max(0, Math.min(1, (this.peerVolumes[slot.peerId] ?? 100) / 100));
-
-    // 1. Bind peer voice microphone audio (never clobbered by screen share audio!)
-    if (micTrack) {
-      const alreadyBound = slot.audioStream?.getAudioTracks().some((t) => t.id === micTrack!.id);
-      if (!alreadyBound) {
-        const freshAudio = new MediaStream([micTrack]);
-        slot.audioStream = freshAudio;
-        slot.audioEl.srcObject = freshAudio;
-        slot.audioEl.muted = this.deafened;
-        slot.audioEl.volume = peerVol;
-        applySinkId(slot.audioEl, this.mediaSettings.audioOutputId);
-        void slot.audioEl.play().catch(() => {});
-
-        const ctx = this.ensureAudioContext();
-        if (ctx) {
-          if (ctx.state === 'suspended') {
-            void ctx.resume().catch(() => {});
-          }
-          try {
-            if (slot.analyserSource) {
-              slot.analyserSource.disconnect();
-            }
-            const src = ctx.createMediaStreamSource(freshAudio);
-            const analyser = ctx.createAnalyser();
-            analyser.fftSize = 256;
-            src.connect(analyser);
-            slot.analyserSource = src;
-            slot.analyser = analyser;
-          } catch {
-            // Audio playback still works via `<audio>` even if AnalyserNode fails.
-          }
-        }
-      }
-    }
-
-    // 2. Bind dedicated screen-share audio (plays ONLY while watching stream & not deafened)
-    if (screenAudioTrack && isWatchingScreen) {
-      const alreadyBound = slot.screenAudioStream
-        ?.getAudioTracks()
-        .some((t) => t.id === screenAudioTrack!.id);
-      if (!alreadyBound) {
-        const freshScreenAudio = new MediaStream([screenAudioTrack]);
-        slot.screenAudioStream = freshScreenAudio;
-        slot.screenAudioEl.srcObject = freshScreenAudio;
-      }
-      slot.screenAudioEl.muted = this.deafened;
-      slot.screenAudioEl.volume = peerVol;
-      applySinkId(slot.screenAudioEl, this.mediaSettings.audioOutputId);
-      void slot.screenAudioEl.play().catch(() => {});
-    } else {
-      slot.screenAudioStream = null;
-      slot.screenAudioEl.muted = true;
-      if (slot.screenAudioEl.srcObject) {
-        slot.screenAudioEl.srcObject = null;
-      }
-    }
-
-    // 3. Bind dedicated stereo music audio track (always pre-bound so clicking "Listen" unmutes
-    //    synchronously inside the user gesture with zero autoplay failure!)
-    const isListeningMusic = this.listenedMusicHostId === slot.peerId;
-    if (musicAudioTrack) {
-      if (slot.musicTransceiver?.receiver) {
-        this.applyMusicReceiverJitterBuffer(slot.musicTransceiver.receiver);
-      } else {
-        const rxTr = slot.pc
-          .getTransceivers()
-          .find((tr) => tr.receiver.track?.id === musicAudioTrack!.id);
-        this.applyMusicReceiverJitterBuffer(rxTr?.receiver);
-      }
-      const alreadyBound = slot.musicAudioStream
-        ?.getAudioTracks()
-        .some((t) => t.id === musicAudioTrack!.id);
-      if (!alreadyBound) {
-        const freshMusic = new MediaStream([musicAudioTrack]);
-        slot.musicAudioStream = freshMusic;
-        slot.musicAudioEl.srcObject = freshMusic;
-        applySinkId(slot.musicAudioEl, this.mediaSettings.audioOutputId);
-
-        const retryPlay = () => {
-          if (
-            this.listenedMusicHostId === slot.peerId &&
-            !this.deafened &&
-            !this.musicMuted
-          ) {
-            slot.musicAudioEl.muted = false;
-            slot.musicAudioEl.volume = Math.max(0, Math.min(1, this.musicVolume / 100));
-            void slot.musicAudioEl
-              .play()
-              .then(() => {
-                this.teardownMusicWebAudioFallback(slot);
-              })
-              .catch(() => {
-                this.startMusicWebAudioFallback(slot, freshMusic);
-              });
-          }
-        };
-        if (slot.musicUnmuteBoundTrackId !== musicAudioTrack.id) {
-          slot.musicUnmuteBoundTrackId = musicAudioTrack.id;
-          musicAudioTrack.addEventListener('unmute', retryPlay);
-        }
-      }
-
-      if (isListeningMusic) {
-        const shouldHear = !this.deafened && !this.musicMuted;
-        const targetVol = Math.max(0, Math.min(1, this.musicVolume / 100));
-        slot.musicAudioEl.volume = targetVol;
-        applySinkId(slot.musicAudioEl, this.mediaSettings.audioOutputId);
-
-        if (shouldHear) {
-          if (slot.musicFallbackGain) {
-            slot.musicFallbackGain.gain.value = targetVol;
-          } else {
-            slot.musicAudioEl.muted = false;
-            const curStream = slot.musicAudioStream!;
-            void slot.musicAudioEl
-              .play()
-              .then(() => {
-                this.teardownMusicWebAudioFallback(slot);
-              })
-              .catch(() => {
-                // If WebView blocks `<audio>.play()` outside user gesture, play via unlocked AudioContext!
-                this.startMusicWebAudioFallback(slot, curStream);
-              });
-          }
-        } else {
-          slot.musicAudioEl.muted = true;
-          if (slot.musicFallbackGain) slot.musicFallbackGain.gain.value = 0;
-        }
-
-        // Attach FFT equalizer using a CLONED track so WebAudio never interferes with `<audio>` on WebKit!
-        if (!slot.musicAnalyser) {
-          const ctx = this.ensureAudioContext();
-          if (ctx) {
-            if (ctx.state === 'suspended') {
-              void ctx.resume().catch(() => {});
-            }
-            try {
-              const cloned = musicAudioTrack.clone();
-              const anStream = new MediaStream([cloned]);
-              const src = ctx.createMediaStreamSource(anStream);
-              const an = ctx.createAnalyser();
-              an.fftSize = 128;
-              an.smoothingTimeConstant = 0.78;
-              src.connect(an);
-              slot.musicAnalyserCloneTrack = cloned;
-              slot.musicAnalyserSource = src;
-              slot.musicAnalyser = an;
-            } catch {
-              // Playback via `<audio>` still works cleanly even if clone/analyser fails.
-            }
-          }
-        }
-      } else {
-        // Keep `srcObject` attached & muted so next "Listen" click unmutes in 0ms!
-        slot.musicAudioEl.muted = true;
-        this.teardownMusicWebAudioFallback(slot);
-        this.teardownMusicAnalyser(slot);
-      }
-    } else {
-      slot.musicAudioStream = null;
-      slot.musicAudioEl.muted = true;
-      if (slot.musicAudioEl.srcObject) {
-        slot.musicAudioEl.srcObject = null;
-      }
-      this.teardownMusicWebAudioFallback(slot);
-      this.teardownMusicAnalyser(slot);
-    }
+    reclassifyRemoteAudioStreamsHelper(
+      slot,
+      {
+        isWatchingScreen: this.watchedRemoteStreams.has(slot.peerId),
+        listenedMusicHostId: this.listenedMusicHostId,
+        deafened: this.deafened,
+        musicMuted: this.musicMuted,
+        musicVolume: this.musicVolume,
+        peerVolumePercent: this.peerVolumes[slot.peerId] ?? 100,
+        audioOutputId: this.mediaSettings.audioOutputId,
+        ensureAudioContext: () => this.ensureAudioContext(),
+      },
+      () => ({
+        listenedMusicHostId: this.listenedMusicHostId,
+        deafened: this.deafened,
+        musicMuted: this.musicMuted,
+        musicVolume: this.musicVolume,
+      }),
+    );
   }
 
   private applyLocalMuteState(): void {
@@ -2352,17 +1535,8 @@ export class VoiceRtcManager {
 
   private ensureAudioContext(): AudioContext | null {
     if (this.audioCtx) return this.audioCtx;
-    if (typeof window === 'undefined') return null;
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return null;
-    try {
-      this.audioCtx = new AudioCtx();
-      return this.audioCtx;
-    } catch {
-      return null;
-    }
+    this.audioCtx = createAudioContextSafe();
+    return this.audioCtx;
   }
 
   private attachLocalAnalyser(stream: MediaStream): void {
@@ -2531,7 +1705,11 @@ export class VoiceRtcManager {
         this.sendSignalFn(
           this.roomId,
           peerId,
-          JSON.stringify({ kind: 'ice', candidate: ev.candidate.toJSON() } satisfies SignalEnvelope),
+          JSON.stringify({
+            kind: 'ice',
+            candidate: ev.candidate.toJSON(),
+            epoch: this.sessionEpoch,
+          } satisfies SignalEnvelope),
         );
       }
     };
@@ -2571,6 +1749,9 @@ export class VoiceRtcManager {
     };
 
     pc.ontrack = (ev) => {
+      if (this.sframe.hasKey() && ev.receiver) {
+        this.sframe.attachToReceiver(ev.receiver);
+      }
       const track = ev.track;
       const streamId = ev.streams[0]?.id ?? null;
       const mid = ev.transceiver?.mid ?? null;
@@ -2602,12 +1783,24 @@ export class VoiceRtcManager {
       this.emitSnapshot();
     };
 
+    // Attach SFrame Insertable Streams transforms to pre-allocated senders when MLS key is active.
+    if (this.sframe.hasKey()) {
+      for (const sender of pc.getSenders()) {
+        this.sframe.attachToSender(sender);
+      }
+    }
+
     // Announce our active screen share & music session to the newly connected peer!
     if (this.screenStream && this.roomId) {
       this.sendSignalFn(
         this.roomId,
         peerId,
-        JSON.stringify({ kind: 'stream_announce', active: true } satisfies SignalEnvelope),
+        JSON.stringify({
+          kind: 'stream_announce',
+          active: true,
+          seq: ++this.signalSeq,
+          epoch: this.sessionEpoch,
+        } satisfies SignalEnvelope),
       );
     }
     if (this.localMusicState && this.roomId) {
@@ -2618,6 +1811,7 @@ export class VoiceRtcManager {
           kind: 'music_state',
           state: this.localMusicState,
           seq: ++this.signalSeq,
+          epoch: this.sessionEpoch,
         } satisfies SignalEnvelope),
       );
     }
@@ -2843,21 +2037,7 @@ export class VoiceRtcManager {
   }
 
   private applyMusicEncoderParams(sender: RTCRtpSender): void {
-    if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
-      return;
-    }
-    try {
-      const params = sender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
-      }
-      params.encodings[0].maxBitrate = 128_000;
-      (params.encodings[0] as RTCRtpEncodingParameters & { networkPriority?: string }).networkPriority =
-        'high';
-      void sender.setParameters(params).catch(() => {});
-    } catch {
-      // Ignore unsupported bitrate hints.
-    }
+    applyMusicEncoderParamsHelper(sender);
   }
 
   private syncMusicTrackForSlot(slot: PeerSlot, negotiate: boolean): void {
@@ -2946,7 +2126,14 @@ export class VoiceRtcManager {
       slot.needsRenegotiation = true;
       return;
     }
-    void this.negotiateSlot(slot, slot.pendingIceRestart);
+    const expectedRoomId = this.roomId;
+    // Serialize negotiation strictly inside `slot.signalQueue` so `negotiateSlot()` NEVER
+    // races with `processPeerSignal()` (Perfect Negotiation invariant!).
+    slot.signalQueue = slot.signalQueue
+      .then(() => this.negotiateSlot(slot, slot.pendingIceRestart, expectedRoomId))
+      .catch(() => {
+        // Keep queue alive.
+      });
   }
 
   private flushPendingNegotiation(slot: PeerSlot): void {
@@ -2958,19 +2145,39 @@ export class VoiceRtcManager {
       this.peers.get(slot.peerId) === slot
     ) {
       const iceRestart = slot.pendingIceRestart;
+      const expectedRoomId = this.roomId;
       slot.needsRenegotiation = false;
       slot.pendingIceRestart = false;
-      void this.negotiateSlot(slot, iceRestart);
+      slot.signalQueue = slot.signalQueue
+        .then(() => this.negotiateSlot(slot, iceRestart, expectedRoomId))
+        .catch(() => {});
     }
   }
 
-  private async negotiateSlot(slot: PeerSlot, iceRestart = false): Promise<void> {
-    if (!this.roomId || slot.makingOffer || this.peers.get(slot.peerId) !== slot) return;
+  private async negotiateSlot(
+    slot: PeerSlot,
+    iceRestart = false,
+    expectedRoomId = this.roomId,
+  ): Promise<void> {
+    if (
+      !this.roomId ||
+      this.roomId !== expectedRoomId ||
+      slot.makingOffer ||
+      this.peers.get(slot.peerId) !== slot
+    ) {
+      return;
+    }
     try {
       slot.makingOffer = true;
       slot.pendingIceRestart = false;
+      if (this.sframe.hasKey()) {
+        for (const sender of slot.pc.getSenders()) {
+          this.sframe.attachToSender(sender);
+        }
+      }
       this.applyCodecPreferences(slot.pc);
       const offer = await slot.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      if (this.roomId !== expectedRoomId || this.peers.get(slot.peerId) !== slot) return;
       if (slot.pc.signalingState !== 'stable') {
         slot.needsRenegotiation = true;
         return;
@@ -2990,6 +2197,7 @@ export class VoiceRtcManager {
       } catch {
         await slot.pc.setLocalDescription(offer);
       }
+      if (this.roomId !== expectedRoomId || this.peers.get(slot.peerId) !== slot) return;
       if (slot.pc.localDescription && this.roomId) {
         // Send track_meta AFTER setLocalDescription so transceiver `mid` values are guaranteed populated!
         this.sendLocalTrackMeta(slot);
@@ -3000,6 +2208,7 @@ export class VoiceRtcManager {
             kind: 'offer',
             sdp: slot.pc.localDescription,
             seq: ++this.signalSeq,
+            epoch: this.sessionEpoch,
           } satisfies SignalEnvelope),
         );
       }
@@ -3062,24 +2271,17 @@ export class VoiceRtcManager {
 
   private startSpeakingDetector(): void {
     if (this.speakingTimer !== null) return;
-    const buf = new Uint8Array(64);
-    const computeLevel = (analyser: AnalyserNode | null): boolean => {
-      if (!analyser) return false;
-      analyser.getByteFrequencyData(buf);
-      let sum = 0;
-      for (let i = 0; i < buf.length; i += 1) sum += buf[i];
-      return sum / buf.length > 14;
-    };
+    const buf = new Uint8Array(new ArrayBuffer(64));
 
     this.speakingTimer = window.setInterval(() => {
       let changed = false;
-      const nextLocal = !this.muted && !this.deafened && computeLevel(this.localAnalyser);
+      const nextLocal = !this.muted && !this.deafened && isAnalyserSpeaking(this.localAnalyser, buf);
       if (nextLocal !== this.localSpeaking) {
         this.localSpeaking = nextLocal;
         changed = true;
       }
       for (const slot of this.peers.values()) {
-        const nextRemote = computeLevel(slot.analyser);
+        const nextRemote = isAnalyserSpeaking(slot.analyser, buf);
         if (nextRemote !== slot.speaking) {
           slot.speaking = nextRemote;
           changed = true;
@@ -3111,6 +2313,7 @@ export class VoiceRtcManager {
       localSpeaking: this.localSpeaking,
       micAvailable: Boolean(this.micStream),
       micError: this.micError,
+      sframeActive: this.sframe.isActive(),
       remotePeers,
     });
   }

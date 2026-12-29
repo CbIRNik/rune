@@ -491,6 +491,11 @@ export interface ForumPostMeta {
   isThreadRoot?: boolean;
 }
 
+export interface MessageReaderEntry {
+  userId: string;
+  readAt: number;
+}
+
 export interface ChatMessage {
   id: string;
   scopeId: string;
@@ -503,6 +508,7 @@ export interface ChatMessage {
   isSystem?: boolean;
   privacyLevel: PrivacyLevel;
   receiptStatus?: ReceiptStatus;
+  readBy?: MessageReaderEntry[];
   deliveryState?: 'sending' | 'failed';
   deliveryError?: string;
   expiresAtMs?: number;

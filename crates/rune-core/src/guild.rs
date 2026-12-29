@@ -124,7 +124,9 @@ pub fn create_genesis_guild_config(
     };
 
     let signing_bytes = cfg.canonical_signing_bytes()?;
-    cfg.signature = owner.sign(&signing_bytes);
+    // Genesis v1 is signed by the ephemeral `GuildKeyPair` whose public key IS `cfg.guild_id`,
+    // cryptographically binding `guild_id` to `owner_pubkey` so nobody can forge a genesis for another `GuildId`.
+    cfg.signature = guild_kp.sign(&signing_bytes);
     Ok((guild_kp, cfg))
 }
 
@@ -143,11 +145,30 @@ pub fn verify_genesis_guild_config(cfg: &GuildConfig) -> Result<(), CoreError> {
     }
     if cfg.signed_by != cfg.owner_pubkey {
         return Err(CoreError::GuildConfigInvalid(
-            "genesis config must be signed by owner_pubkey".into(),
+            "genesis config must declare owner_pubkey as signed_by".into(),
+        ));
+    }
+    if cfg.banned.contains(&cfg.owner_pubkey) {
+        return Err(CoreError::GuildConfigInvalid(
+            "genesis owner cannot be banned".into(),
         ));
     }
     let signing_bytes = cfg.canonical_signing_bytes()?;
-    verify_ed25519(&cfg.owner_pubkey.0, &signing_bytes, &cfg.signature)
+    verify_ed25519(&cfg.guild_id.0, &signing_bytes, &cfg.signature)
+}
+
+/// Verifies a complete `GuildConfig` hash-chain starting from genesis version 1 through `chain.last()`.
+pub fn verify_guild_config_chain(chain: &[GuildConfig]) -> Result<&GuildConfig, CoreError> {
+    let first = chain.first().ok_or_else(|| {
+        CoreError::GuildConfigInvalid("empty GuildConfig chain".into())
+    })?;
+    verify_genesis_guild_config(first)?;
+    let mut prev = first;
+    for next in &chain[1..] {
+        verify_guild_config_transition(prev, next)?;
+        prev = next;
+    }
+    Ok(prev)
 }
 
 /// Signs the next version of a `GuildConfig`, automatically bumping `version` and chaining `prev_hash`.

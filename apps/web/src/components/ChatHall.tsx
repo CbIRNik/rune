@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDownRight,
@@ -74,12 +74,18 @@ import { ContextMenu, ContextMenuItem, ContextMenuState } from './ContextMenu';
 import { PrivacyIcon } from './PrivacyIcon';
 import { RuneCrystal3D } from './RuneCrystal3D';
 import { AvatarMark, RuneBrandMark } from './RuneEmblem';
-import { ScreenStreamStage } from './ScreenStreamStage';
-import {
+import type {
+  GroupRingingPeer,
   OutgoingCallInfo,
-  VoiceRoomStage,
   VoiceStageParticipant,
 } from './VoiceRoomStage';
+
+const LazyVoiceRoomStage = lazy(() =>
+  import('./VoiceRoomStage').then((m) => ({ default: m.VoiceRoomStage })),
+);
+const LazyScreenStreamStage = lazy(() =>
+  import('./ScreenStreamStage').then((m) => ({ default: m.ScreenStreamStage })),
+);
 
 interface PendingAttachment {
   id: string;
@@ -132,6 +138,7 @@ interface ChatHallProps {
   voiceViewMode: 'room' | 'chat';
   isGuildVoiceChannel: boolean;
   outgoingCall: OutgoingCallInfo | null;
+  ringingGroupPeers?: GroupRingingPeer[];
   voiceStageParticipants: VoiceStageParticipant[];
   remoteVoiceMedia: Record<string, RemotePeerMedia>;
   voiceInvitableContacts: Contact[];
@@ -178,8 +185,10 @@ interface ChatHallProps {
   getMusicEqBars: (hostPeerId: string, barCount: number) => number[];
   recentCallBanner: RecentCallBannerInfo | null;
   activeVoiceChannelName: string;
+  voiceSframeActive?: boolean;
   onSetVoiceViewMode: (next: 'room' | 'chat') => void;
   onCancelOutgoingCall: () => void;
+  onCancelRingingPeer?: (peerId: string) => void;
   onWatchStream: (peerId: string) => void;
   onStopWatchingStream: (peerId: string) => void;
   onReconnectCall: () => void;
@@ -924,6 +933,7 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
   voiceViewMode,
   isGuildVoiceChannel,
   outgoingCall,
+  ringingGroupPeers = [],
   voiceStageParticipants,
   remoteVoiceMedia,
   voiceInvitableContacts,
@@ -970,8 +980,10 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
   getMusicEqBars,
   recentCallBanner,
   activeVoiceChannelName,
+  voiceSframeActive = false,
   onSetVoiceViewMode,
   onCancelOutgoingCall,
+  onCancelRingingPeer,
   onWatchStream,
   onStopWatchingStream,
   onReconnectCall,
@@ -1052,6 +1064,8 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
   const [liveEqBars, setLiveEqBars] = useState<number[]>([]);
   const [msgContextMenu, setMsgContextMenu] = useState<ContextMenuState | null>(null);
   const [touchActiveMsgId, setTouchActiveMsgId] = useState<string | null>(null);
+  const [openReadersMsgId, setOpenReadersMsgId] = useState<string | null>(null);
+  const readersPopoverRef = useRef<HTMLDivElement | null>(null);
   const capturedWaveformRef = useRef<number[]>([]);
   const voiceRecorderRef = useRef<RuneVoiceRecorder | null>(null);
   const isStartingRecordRef = useRef(false);
@@ -1197,6 +1211,69 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
   }, [isRecording]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setOpenReadersMsgId(null);
+  }, [scopeKey]);
+
+  useEffect(() => {
+    if (!openReadersMsgId) return;
+    const onOutside = (e: MouseEvent) => {
+      if (readersPopoverRef.current && !readersPopoverRef.current.contains(e.target as Node)) {
+        setOpenReadersMsgId(null);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [openReadersMsgId]);
+
+  // Compute per-message group readers (explicit + cumulative read watermark in chronological order)
+  const groupReadersByMsgId = useMemo(() => {
+    const result = new Map<
+      string,
+      Array<{ userId: string; displayName: string; avatarUrl?: string; readAt: number }>
+    >();
+    if (mode !== 'group' || !groupChat) return result;
+    const memberMap = new Map(
+      groupChat.members.map((m) => [m.id, { displayName: m.displayName, avatarUrl: m.avatarUrl }]),
+    );
+    // Walk newest -> oldest so anyone who read a newer message is also counted as having read older ones.
+    const latestReaderAt = new Map<string, number>();
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.isSystem || m.callEvent) continue;
+      if (m.readBy && m.readBy.length > 0) {
+        for (const r of m.readBy) {
+          if (!r.userId || r.userId === currentUser.runeId || r.userId === 'me') continue;
+          const prevAt = latestReaderAt.get(r.userId);
+          // Prefer exact message read timestamp if earlier/available
+          if (prevAt === undefined || r.readAt < prevAt) {
+            latestReaderAt.set(r.userId, r.readAt);
+          }
+        }
+      }
+      const readers: Array<{
+        userId: string;
+        displayName: string;
+        avatarUrl?: string;
+        readAt: number;
+      }> = [];
+      for (const [uid, readAt] of latestReaderAt.entries()) {
+        if (uid === m.senderId || uid === currentUser.runeId) continue;
+        const explicit = m.readBy?.find((r) => r.userId === uid);
+        const info = memberMap.get(uid);
+        readers.push({
+          userId: uid,
+          displayName: info?.displayName || `${uid.slice(0, 8)}…`,
+          avatarUrl: info?.avatarUrl,
+          readAt: explicit ? explicit.readAt : readAt,
+        });
+      }
+      readers.sort((a, b) => a.readAt - b.readAt);
+      result.set(m.id, readers);
+    }
+    return result;
+  }, [mode, groupChat, messages, currentUser.runeId]);
+
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -1624,10 +1701,12 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
   if (voiceViewMode === 'room' && (activeVoiceRoomId || outgoingCall)) {
     return (
       <main className="chat-main voice-room-full">
-        <VoiceRoomStage
+        <Suspense fallback={<div className="voice-stage-loading" />}>
+          <LazyVoiceRoomStage
           roomLabel={activeVoiceChannelName}
           isGuildVoiceChannel={isGuildVoiceChannel}
           outgoingCall={outgoingCall}
+          ringingPeers={ringingGroupPeers}
           participants={voiceStageParticipants}
           remoteMedia={remoteVoiceMedia}
           localScreenStream={activeScreenStream?.stream ?? null}
@@ -1684,9 +1763,11 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
           onUnlockAudio={onUnlockAudio}
           onLeaveVoice={onLeaveVoice}
           onCancelOutgoingCall={onCancelOutgoingCall}
+          onCancelRingingPeer={onCancelRingingPeer}
           onSetPeerVolume={onSetPeerVolume}
           onInviteToCall={onInviteToCall}
         />
+        </Suspense>
       </main>
     );
   }
@@ -1783,6 +1864,8 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
     );
   }
 
+  // When privacy modes feature is disabled, keep all chats cleanly in standard Common mode
+  // (no Secret lock screen, no Anti-Spy blur overlay, no Burn buttons).
   const isSecretLocked =
     privacyModesEnabled &&
     ((mode === 'dm' && dmChat?.chatType === 'secret') ||
@@ -2166,14 +2249,17 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
       )}
 
       {activeScreenStream && !activeVoiceRoomId && (
-        <ScreenStreamStage
-          activeStream={activeScreenStream}
-          config={streamConfig}
-          channelName={activeVoiceChannelName}
-          onSelectPresetLive={onSelectStreamPresetLive}
-          onOpenStreamSettings={onOpenStreamSettings}
-          onStopStream={onStopScreenStream}
-        />
+        <Suspense fallback={null}>
+          <LazyScreenStreamStage
+            activeStream={activeScreenStream}
+            config={streamConfig}
+            channelName={activeVoiceChannelName}
+            sframeActive={voiceSframeActive}
+            onSelectPresetLive={onSelectStreamPresetLive}
+            onOpenStreamSettings={onOpenStreamSettings}
+            onStopStream={onStopScreenStream}
+          />
+        </Suspense>
       )}
 
       {isSecretLocked ? (
@@ -2426,6 +2512,11 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
                 const forwardAllowed = !isOwn && !isWhisper && canForwardMessage(msg.privacyLevel);
                 const deleteAllowed = isOwn || canDeleteAny;
                 const hasTtl = typeof msg.expiresAtMs === 'number';
+                const groupReaders = mode === 'group' ? (groupReadersByMsgId.get(msg.id) ?? []) : [];
+                const effectiveReceiptStatus =
+                  mode === 'group' && groupReaders.length > 0
+                    ? 'read'
+                    : msg.receiptStatus;
 
                 const openMsgContextMenu = (e: React.MouseEvent) => {
                   e.preventDefault();
@@ -2447,6 +2538,18 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
                         }),
                     },
                   ];
+                  if (mode === 'group') {
+                    items.push({
+                      id: 'read-by',
+                      label:
+                        locale === 'en'
+                          ? `Read by (${groupReaders.length})`
+                          : `Кто прочитал (${groupReaders.length})`,
+                      icon: <Eye size={13} color="var(--gold-hover)" />,
+                      onClick: () =>
+                        setOpenReadersMsgId((curr) => (curr === msg.id ? null : msg.id)),
+                    });
+                  }
                   if (!isOwn && !isWhisper) {
                     items.push({
                       id: 'forward',
@@ -2578,24 +2681,113 @@ export const ChatHall: React.FC<ChatHallProps> = React.memo(({
                             <AlertCircle size={12.5} />
                           </span>
                         )}
-                        {isOwn && !msg.deliveryState && msg.receiptStatus && (
-                          <span
-                            className={`msg-receipt ${msg.receiptStatus === 'read' ? 'read' : ''}`}
-                            title={
-                              msg.receiptStatus === 'read'
-                                ? t('receiptRead')
-                                : msg.receiptStatus === 'delivered'
-                                  ? t('receiptDelivered')
-                                  : t('receiptSent')
-                            }
-                          >
-                            {msg.receiptStatus === 'sent' ? (
-                              <Check size={12} />
-                            ) : (
-                              <CheckCheck size={12.5} />
-                            )}
-                          </span>
-                        )}
+                        {!msg.deliveryState &&
+                          (mode === 'group' ? isOwn || groupReaders.length > 0 : isOwn && Boolean(effectiveReceiptStatus)) && (
+                            <span
+                              className="msg-readers-anchor"
+                              ref={openReadersMsgId === msg.id ? readersPopoverRef : undefined}
+                            >
+                              {mode === 'group' ? (
+                                <button
+                                  type="button"
+                                  className={`msg-receipt msg-receipt-btn ${
+                                    effectiveReceiptStatus === 'read' || groupReaders.length > 0
+                                      ? 'read'
+                                      : ''
+                                  }`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenReadersMsgId((curr) =>
+                                      curr === msg.id ? null : msg.id,
+                                    );
+                                  }}
+                                  title={
+                                    groupReaders.length > 0
+                                      ? `${locale === 'en' ? 'Read by' : 'Прочитали'}: ${groupReaders
+                                          .map((r) => r.displayName)
+                                          .join(', ')}`
+                                      : locale === 'en'
+                                        ? 'Not read yet — click to view'
+                                        : 'Пока никто не прочитал'
+                                  }
+                                >
+                                  {effectiveReceiptStatus === 'sent' && groupReaders.length === 0 ? (
+                                    <Check size={12} />
+                                  ) : (
+                                    <CheckCheck size={12.5} />
+                                  )}
+                                  {groupReaders.length > 0 && (
+                                    <span className="msg-receipt-count">{groupReaders.length}</span>
+                                  )}
+                                </button>
+                              ) : (
+                                <span
+                                  className={`msg-receipt ${effectiveReceiptStatus === 'read' ? 'read' : ''}`}
+                                  title={
+                                    effectiveReceiptStatus === 'read'
+                                      ? t('receiptRead')
+                                      : effectiveReceiptStatus === 'delivered'
+                                        ? t('receiptDelivered')
+                                        : t('receiptSent')
+                                  }
+                                >
+                                  {effectiveReceiptStatus === 'sent' ? (
+                                    <Check size={12} />
+                                  ) : (
+                                    <CheckCheck size={12.5} />
+                                  )}
+                                </span>
+                              )}
+
+                              {mode === 'group' && openReadersMsgId === msg.id && (
+                                <div
+                                  className="msg-readers-popover"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="msg-readers-popover-head">
+                                    <Eye size={12} color="var(--gold-hover)" />
+                                    <span>
+                                      {locale === 'en'
+                                        ? `Read by (${groupReaders.length})`
+                                        : `Прочитали (${groupReaders.length})`}
+                                    </span>
+                                  </div>
+                                  {groupReaders.length === 0 ? (
+                                    <div className="msg-readers-empty">
+                                      {locale === 'en'
+                                        ? 'No one has read this yet'
+                                        : 'Пока никто не прочитал'}
+                                    </div>
+                                  ) : (
+                                    <div className="msg-readers-list">
+                                      {groupReaders.map((reader) => {
+                                        const dt = new Date(reader.readAt * 1000);
+                                        const timeStr = Number.isFinite(dt.getTime())
+                                          ? `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`
+                                          : '';
+                                        return (
+                                          <div key={reader.userId} className="msg-readers-row">
+                                            <AvatarMark
+                                              name={reader.displayName}
+                                              crystalSeed={reader.userId}
+                                              avatarUrl={reader.avatarUrl}
+                                              size={20}
+                                            />
+                                            <span className="msg-readers-name">
+                                              {reader.displayName}
+                                            </span>
+                                            {timeStr && (
+                                              <span className="msg-readers-time">{timeStr}</span>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </span>
+                          )}
                       </div>
 
                       {isEditing ? (

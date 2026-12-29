@@ -139,7 +139,7 @@ async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> R
             headers.insert(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(
-                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
                 ),
             );
             resp
@@ -186,7 +186,7 @@ async fn android_verify_password_handler(
         );
     };
     let valid = {
-        let eng = state.engine().lock().await;
+        let mut eng = state.engine().lock().await;
         eng.verify_profile_password(pid, &password)
             .await
             .unwrap_or(false)
@@ -361,7 +361,15 @@ pub fn start_embedded_android_daemon(
                 };
                 let ipc_base = format!("http://127.0.0.1:{}", ipc_addr.port());
 
-                let ipc_cfg = IpcConfig::default_for_port(ipc_addr.port(), vec![ui_origin.clone()]);
+                #[allow(unused_mut)]
+                let mut ipc_cfg = IpcConfig::default_for_port(ipc_addr.port(), vec![ui_origin.clone()]);
+                // Strictly lock Android IPC exclusively to the embedded loopback WebView UI origin
+                // in release builds (eliminating localhost:5173 dev-server origin exposure).
+                #[cfg(not(debug_assertions))]
+                {
+                    ipc_cfg.allowed_origins.clear();
+                    ipc_cfg.allowed_origins.push(ui_origin.to_ascii_lowercase());
+                }
                 let ipc_state = IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg);
                 let ipc_router = build_ipc_router(ipc_state.clone())
                     .merge(build_android_biometric_router(ipc_state.clone()));

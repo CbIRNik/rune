@@ -3521,3 +3521,993 @@ async fn ipc_seamless_seed_signin_multi_device_and_login_screen_local_delete() {
     ipc2.handle.abort();
     node_task.abort();
 }
+
+#[tokio::test]
+async fn lock_free_file_blob_backup_and_daemon_enforced_forward_over_ipc() {
+    use base64::Engine as _;
+    use rune_daemon::ipc::DEFAULT_DM_CHANNEL_ID;
+
+    let dir = tempfile::tempdir().unwrap();
+    let node_dir = tempfile::tempdir().unwrap();
+    let (node_ep, node_task) = spawn_node(&node_dir).await;
+
+    let alice_ipc = spawn_ipc_daemon(&dir, "alice-ipc-fast").await;
+    let bob_ipc = spawn_ipc_daemon(&dir, "bob-ipc-fast").await;
+
+    let mut alice_ws =
+        connect_ws(alice_ipc.addr, &alice_ipc.token, Some("http://localhost:5173")).await;
+    let mut bob_ws =
+        connect_ws(bob_ipc.addr, &bob_ipc.token, Some("http://localhost:5173")).await;
+
+    for (ws, name) in [(&mut alice_ws, "alice-fast"), (&mut bob_ws, "bob-fast")] {
+        send_cmd(
+            ws,
+            &ClientCommand::Handshake {
+                client_name: name.into(),
+                ipc_version: IPC_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        let _ = recv_until(ws, |ev| {
+            matches!(ev, DaemonEvent::HandshakeAck { compatible: true, .. }).then_some(())
+        })
+        .await;
+    }
+
+    // 1. Create Alice & Bob and connect them to the node.
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Alice".into(),
+            local_password: "alice-pw".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let _alice_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::CreateAccount {
+            display_name: "Bob".into(),
+            local_password: "bob-pw".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let bob_id = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::AccountCreated { rune_id, .. } => Some(rune_id),
+        _ => None,
+    })
+    .await;
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    // 2. Lock-free UploadFileBlob + DownloadFileBlob + ExportProfileBackup roundtrip over IPC!
+    let raw_bytes = b"lock-free-blob-content-1234567890";
+    let b64_in = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::UploadFileBlob {
+            node: Some(node_ep.clone()),
+            guild_id: None,
+            filename: "note.txt".into(),
+            mime_type: "text/plain".into(),
+            data_b64: b64_in.clone(),
+            p2p_only: false,
+        },
+    )
+    .await;
+    let (blob_ref_json, size_bytes) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::FileBlobUploaded {
+            blob_ref_json,
+            size_bytes,
+        } => Some((blob_ref_json, size_bytes)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(size_bytes, raw_bytes.len() as u64);
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::DownloadFileBlob {
+            blob_ref_json,
+            peer_owner: None,
+        },
+    )
+    .await;
+    let (dl_name, dl_b64) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::FileBlobDownloaded {
+            filename,
+            data_b64,
+            ..
+        } => Some((filename, data_b64)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(dl_name.as_deref(), Some("note.txt"));
+    assert_eq!(dl_b64, b64_in);
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ExportProfileBackup {
+            backup_password: "backup-pw-lock-free".into(),
+        },
+    )
+    .await;
+    let (bk_name, bk_b64) = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::ProfileBackupExported {
+            filename,
+            bytes_b64,
+        } => Some((filename, bytes_b64)),
+        _ => None,
+    })
+    .await;
+    assert!(bk_name.ends_with(".rune-profile"));
+    assert!(!bk_b64.is_empty());
+
+    // 3. Exchange contact runes, create a Group, send Common & Secret DMs, and verify daemon-enforced ForwardMessage!
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::GenerateContactRune {
+            routing_hints: vec![node_ep.clone()],
+        },
+    )
+    .await;
+    let bob_rune = recv_until(&mut bob_ws, |ev| match ev {
+        DaemonEvent::ContactRuneGenerated { link } => Some(link),
+        _ => None,
+    })
+    .await;
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ImportRuneLink { link: bob_rune },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::FriendAdded { .. } | DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ConfigureSecretLayer {
+            secret_password: "sec-pin".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::UnlockSecretLayer {
+            secret_password: "sec-pin".into(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut alice_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut bob_ws,
+        &ClientCommand::PublishKeyPackage {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+    let _ = recv_until(&mut bob_ws, |ev| {
+        matches!(ev, DaemonEvent::CommandOk { .. }).then_some(())
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::CreateGroup {
+            name: "Forward Target Group".into(),
+            chat_level: PrivacyLevel::Common,
+            primary_node: Some(node_ep.clone()),
+            members: vec![bob_id],
+        },
+    )
+    .await;
+    let target_group_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::GroupCreated { group_id, .. } => Some(group_id),
+        _ => None,
+    })
+    .await;
+
+    // Send a Common DM and a Secret DM to Bob.
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: None,
+            privacy_level: PrivacyLevel::Common,
+            body: "forwardable common text".into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
+        },
+    )
+    .await;
+    let common_msg_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageReceived { msg_id, body, .. }
+            if body == "forwardable common text" =>
+        {
+            Some(msg_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: None,
+            privacy_level: PrivacyLevel::Secret,
+            body: "forbidden secret text".into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
+        },
+    )
+    .await;
+    let secret_msg_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageReceived { msg_id, body, .. }
+            if body == "forbidden secret text" =>
+        {
+            Some(msg_id)
+        }
+        _ => None,
+    })
+    .await;
+
+    // Forward Common DM -> Group MUST succeed and carry forwarded display metadata!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ForwardMessage {
+            source_scope_id: format!("dm:{}", bob_id.0),
+            source_channel_id: DEFAULT_DM_CHANNEL_ID,
+            source_msg_id: common_msg_id,
+            target_peer: None,
+            target_chat_id: None,
+            target_guild_id: None,
+            target_channel_id: None,
+            target_group_id: Some(target_group_id),
+            hide_original_sender: false,
+            forwarded_sender_name: Some("Alice".into()),
+            forwarded_original_time: Some("12:00".into()),
+        },
+    )
+    .await;
+    let fwd_id = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageForwarded { msg_id, .. } => Some(msg_id),
+        _ => None,
+    })
+    .await;
+
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ListMessages {
+            scope_id: format!("group:{}", target_group_id.0),
+            channel_id: DEFAULT_DM_CHANNEL_ID,
+            limit: Some(20),
+            before_ts: None,
+            include_secret: false,
+        },
+    )
+    .await;
+    let grp_msgs = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::MessageHistory { messages, .. } => Some(messages),
+        _ => None,
+    })
+    .await;
+    let fwd_msg = grp_msgs
+        .iter()
+        .find(|m| m.msg_id == fwd_id)
+        .expect("forwarded message must exist in target group");
+    assert!(fwd_msg.body.contains("forwardable common text"));
+    assert!(fwd_msg.body.contains("Alice"));
+
+    // Attempting to forward a Secret message over IPC MUST be rejected by daemon policy!
+    send_cmd(
+        &mut alice_ws,
+        &ClientCommand::ForwardMessage {
+            source_scope_id: format!("dm:{}", bob_id.0),
+            source_channel_id: DEFAULT_DM_CHANNEL_ID,
+            source_msg_id: secret_msg_id,
+            target_peer: None,
+            target_chat_id: None,
+            target_guild_id: None,
+            target_channel_id: None,
+            target_group_id: Some(target_group_id),
+            hide_original_sender: false,
+            forwarded_sender_name: Some("Alice".into()),
+            forwarded_original_time: Some("12:01".into()),
+        },
+    )
+    .await;
+    let err_msg = recv_until(&mut alice_ws, |ev| match ev {
+        DaemonEvent::Error { message, .. } => Some(message),
+        _ => None,
+    })
+    .await;
+    assert!(
+        err_msg.to_lowercase().contains("forward") || err_msg.to_lowercase().contains("secret"),
+        "expected daemon forward policy rejection, got: {err_msg}"
+    );
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    node_task.abort();
+}
+
+#[tokio::test]
+async fn concurrency_lock_free_backup_blob_header_leak_and_strict_forward_policy() {
+    use axum::{Router, http::HeaderMap, routing::get};
+    use base64::Engine as _;
+    use rune_daemon::ipc::DEFAULT_DM_CHANNEL_ID;
+    use rune_proto::{
+        BlobId, BlobLocation, ExternalBlobRef, FileKeyBytes, Hash32, NodeId, PublicKeyBytes,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let tmp = TempDir::new().unwrap();
+    let node_dir = TempDir::new().unwrap();
+    let (node_ep, node_task) = spawn_node(&node_dir).await;
+    let alice_ipc = spawn_ipc_daemon(&tmp, "alice-conc").await;
+    let bob_ipc = spawn_ipc_daemon(&tmp, "bob-conc").await;
+
+    let http = Client::new();
+    let alice_cmd_url = format!("http://{}/v1/command", alice_ipc.addr);
+    let bob_cmd_url = format!("http://{}/v1/command", bob_ipc.addr);
+    let alice_tok = alice_ipc.token.clone();
+    let bob_tok = bob_ipc.token.clone();
+
+    let post_cmd = |url: String, tok: String, cmd: ClientCommand| {
+        let client = http.clone();
+        async move {
+            let resp = client
+                .post(&url)
+                .header("Authorization", format!("Bearer {tok}"))
+                .header("Origin", "http://localhost:5173")
+                .json(&cmd)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.json::<Vec<DaemonEvent>>().await.unwrap()
+        }
+    };
+
+    // 1. Create Alice & Bob accounts over HTTP IPC.
+    let alice_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::CreateAccount {
+            display_name: "Alice".into(),
+            local_password: "alice-pw".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let alice_pid = alice_evs
+        .iter()
+        .find_map(|e| match e {
+            DaemonEvent::AccountCreated { profile_id, .. } => Some(*profile_id),
+            _ => None,
+        })
+        .unwrap();
+    post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+
+    let bob_evs = post_cmd(
+        bob_cmd_url.clone(),
+        bob_tok.clone(),
+        ClientCommand::CreateAccount {
+            display_name: "Bob".into(),
+            local_password: "bob-pw".into(),
+            hidden: false,
+            word_count: 12,
+        },
+    )
+    .await;
+    let bob_id = bob_evs
+        .iter()
+        .find_map(|e| match e {
+            DaemonEvent::AccountCreated { rune_id, .. } => Some(*rune_id),
+            _ => None,
+        })
+        .unwrap();
+    post_cmd(
+        bob_cmd_url.clone(),
+        bob_tok.clone(),
+        ClientCommand::AddKnownNode {
+            node: node_ep.clone(),
+        },
+    )
+    .await;
+
+    // 2. Empirical lock-free proof for `UploadFileBlob`:
+    //    Slow mock storage node sleeps 400ms on `/v1/info`; concurrent `GetWorkspaceSnapshot`
+    //    MUST acquire `Mutex<DaemonEngine>` and return quickly while upload is still in flight!
+    let slow_node_id = NodeId(PublicKeyBytes([0x42; 32]));
+    let slow_app = Router::new().route(
+        "/v1/info",
+        get(move || async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            axum::Json(serde_json::json!({
+                "node_id": slow_node_id,
+                "relay_mode": "public",
+                "storage_mode": "public",
+                "allow_public_vaults": true,
+                "accepting_new_guilds": true,
+                "current_guilds": 0,
+                "max_guilds": 10,
+                "max_inline_event_kb": 64,
+                "max_stored_blob_bytes": 1048576,
+                "max_vault_size_kb": 1024,
+                "blob_ttl_days": 30,
+                "pow_difficulty": 0,
+                "envelope_count": 0,
+                "blob_count": 0,
+                "total_blob_bytes": 0,
+                "vault_count": 0
+            }))
+        }),
+    );
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_task = tokio::spawn(async move {
+        let _ = axum::serve(slow_listener, slow_app).await;
+    });
+    let slow_node_ep = NodeEndpoint {
+        node_id: slow_node_id,
+        relay_url: None,
+        api_url: Some(format!("http://{slow_addr}")),
+        direct_addrs: vec![],
+    };
+
+    let upload_task = tokio::spawn(post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::UploadFileBlob {
+            node: Some(slow_node_ep.clone()),
+            guild_id: None,
+            filename: "slow.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(b"slow-blob-data"),
+            p2p_only: false,
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t0 = Instant::now();
+    let snap_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::GetWorkspaceSnapshot,
+    )
+    .await;
+    let snap_elapsed = t0.elapsed();
+    assert!(
+        snap_evs
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::WorkspaceSnapshot(_))),
+        "GetWorkspaceSnapshot must succeed while UploadFileBlob is in flight"
+    );
+    assert!(
+        snap_elapsed < Duration::from_millis(250),
+        "GetWorkspaceSnapshot must not block on 400ms UploadFileBlob network I/O (took {snap_elapsed:?})"
+    );
+    // Lock the profile BEFORE the 400ms slow upload reaches the upload phase -> `session_epoch`
+    // guard MUST abort it cleanly with `profile_locked`!
+    let _ = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::LockProfile,
+    )
+    .await;
+    let upload_evs = upload_task.await.unwrap();
+    assert!(
+        upload_evs
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::Error { code, .. } if code == "profile_locked")),
+        "UploadFileBlob must fail with profile_locked when session locks mid-flight, got: {upload_evs:?}"
+    );
+    slow_task.abort();
+
+    // Unlock Alice again.
+    let unlock_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::UnlockProfile {
+            profile_id: Some(alice_pid),
+            password: "alice-pw".into(),
+        },
+    )
+    .await;
+    assert!(
+        unlock_evs
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::ProfileUnlocked { .. }))
+    );
+
+    // 3. Empirical lock-free proof for `ExportProfileBackup` (Argon2id 64 MiB off Tokio worker
+    //    and outside `Mutex<DaemonEngine>`) + verify JSON backup parses in `ImportProfileBackup`!
+    let backup_task = tokio::spawn(post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ExportProfileBackup {
+            backup_password: "backup-pw-conc".into(),
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let t_bk = Instant::now();
+    let snap2 = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::GetWorkspaceSnapshot,
+    )
+    .await;
+    let snap2_elapsed = t_bk.elapsed();
+    assert!(
+        snap2
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::WorkspaceSnapshot(_)))
+    );
+    assert!(
+        snap2_elapsed < Duration::from_millis(250),
+        "GetWorkspaceSnapshot must stay responsive while Argon2id ExportProfileBackup runs (took {snap2_elapsed:?})"
+    );
+    let backup_evs = backup_task.await.unwrap();
+    let exported_b64 = backup_evs
+        .iter()
+        .find_map(|e| match e {
+            DaemonEvent::ProfileBackupExported { bytes_b64, .. } => Some(bytes_b64.clone()),
+            _ => None,
+        })
+        .expect("ExportProfileBackup must succeed");
+    // Ensure `import_profile_backup_b64` parses the exported JSON format (reaches decryption/seed check
+    // rather than failing with "invalid .rune-profile file"!).
+    let imp_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ImportProfileBackup {
+            bytes_b64: exported_b64,
+            backup_password: "backup-pw-conc".into(),
+            local_password: "new-local-pw".into(),
+            hidden: false,
+        },
+    )
+    .await;
+    let imp_err = imp_evs
+        .iter()
+        .find_map(|e| match e {
+            DaemonEvent::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert!(
+        !imp_err.contains("invalid .rune-profile file"),
+        "import_profile_backup_b64 must parse JSON .rune-profile exported by ExportProfileBackup; got: {imp_err}"
+    );
+
+    // 4. Signed `x-rune-*` header non-leakage when known node has `api_url: None`:
+    //    Register a P2P-only known node (no api_url) and point a blob ref with the SAME `node_id`
+    //    at a spy HTTP server -> spy MUST receive ZERO `x-rune-*` headers!
+    let p2p_only_node_id = NodeId(PublicKeyBytes([0x77; 32]));
+    post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::AddKnownNode {
+            node: NodeEndpoint {
+                node_id: p2p_only_node_id,
+                relay_url: None,
+                api_url: None,
+                direct_addrs: vec![],
+            },
+        },
+    )
+    .await;
+    let spy_hit = Arc::new(AtomicBool::new(false));
+    let spy_saw_auth = Arc::new(AtomicBool::new(false));
+    let spy_hit_c = Arc::clone(&spy_hit);
+    let spy_auth_c = Arc::clone(&spy_saw_auth);
+    let spy_app = Router::new().route(
+        "/v1/blobs/{blob_id}",
+        get(move |headers: HeaderMap| {
+            let hit = Arc::clone(&spy_hit_c);
+            let auth = Arc::clone(&spy_auth_c);
+            async move {
+                hit.store(true, Ordering::SeqCst);
+                for name in headers.keys() {
+                    if name.as_str().to_ascii_lowercase().starts_with("x-rune-") {
+                        auth.store(true, Ordering::SeqCst);
+                    }
+                }
+                axum::http::StatusCode::NOT_FOUND
+            }
+        }),
+    );
+    let spy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spy_addr = spy_listener.local_addr().unwrap();
+    let spy_task = tokio::spawn(async move {
+        let _ = axum::serve(spy_listener, spy_app).await;
+    });
+    let malicious_ref = ExternalBlobRef {
+        blob_id: BlobId(Hash32([0xaa; 32])),
+        size_bytes: 12,
+        mime_type: "text/plain".into(),
+        filename: Some("probe.txt".into()),
+        blurhash: None,
+        thumbnail: None,
+        file_key: FileKeyBytes([0x11; 32]),
+        nonce: [0x22; 24],
+        locations: vec![BlobLocation::StorageNode(NodeEndpoint {
+            node_id: p2p_only_node_id,
+            relay_url: None,
+            api_url: Some(format!("http://{spy_addr}")),
+            direct_addrs: vec![],
+        })],
+    };
+    let _ = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::DownloadFileBlob {
+            blob_ref_json: serde_json::to_string(&malicious_ref).unwrap(),
+            peer_owner: None,
+        },
+    )
+    .await;
+    assert!(
+        spy_hit.load(Ordering::SeqCst),
+        "spy server should have received the unauthenticated blob fetch"
+    );
+    assert!(
+        !spy_saw_auth.load(Ordering::SeqCst),
+        "DownloadFileBlob MUST NOT leak signed x-rune-* auth headers to untrusted URL when known node has api_url: None!"
+    );
+    spy_task.abort();
+
+    // 5. Strict forward policy hardening:
+    //    - Mismatched `source_scope_id` rejected
+    //    - `hide_original_sender: true` strips prior rich `"r"` and `"f"` fields
+    //    - Downgrading a Common DM chat to Secret retroactively blocks forwarding its older messages!
+    let bob_rune = post_cmd(
+        bob_cmd_url.clone(),
+        bob_tok.clone(),
+        ClientCommand::GenerateContactRune {
+            routing_hints: vec![node_ep.clone()],
+        },
+    )
+    .await
+    .into_iter()
+    .find_map(|e| match e {
+        DaemonEvent::ContactRuneGenerated { link } => Some(link),
+        _ => None,
+    })
+    .unwrap();
+    post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ImportRuneLink { link: bob_rune },
+    )
+    .await;
+
+    let chat_id = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::CreateDmChat {
+            peer: bob_id,
+            chat_level: PrivacyLevel::Common,
+            title: Some("Downgrade Test".into()),
+            primary_node: Some(node_ep.clone()),
+        },
+    )
+    .await
+    .into_iter()
+    .find_map(|e| match e {
+        DaemonEvent::DmChatCreated { chat_id, .. } => Some(chat_id),
+        _ => None,
+    })
+    .unwrap();
+    let dm_scope = format!("dm:{}:{}", bob_id.0, chat_id.0);
+
+    let rich_src_body = "\u{2063}RUNE_RICH\u{2063}{\"t\":\"clean body\",\"r\":{\"senderName\":\"OldReply\",\"excerpt\":\"stale\"},\"f\":{\"senderName\":\"HiddenOrigin\",\"originalTime\":\"08:00\"}}";
+    let sent_msg_id = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: Some(chat_id),
+            privacy_level: PrivacyLevel::Common,
+            body: rich_src_body.into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
+        },
+    )
+    .await
+    .into_iter()
+    .find_map(|e| match e {
+        DaemonEvent::MessageReceived { msg_id, .. } => Some(msg_id),
+        _ => None,
+    })
+    .unwrap();
+
+    // 5a. Forged/mismatched `source_scope_id` MUST be rejected!
+    let bad_scope_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ForwardMessage {
+            source_scope_id: format!("dm:{}", bob_id.0),
+            source_channel_id: DEFAULT_DM_CHANNEL_ID,
+            source_msg_id: sent_msg_id,
+            target_peer: Some(bob_id),
+            target_chat_id: None,
+            target_guild_id: None,
+            target_channel_id: None,
+            target_group_id: None,
+            hide_original_sender: false,
+            forwarded_sender_name: None,
+            forwarded_original_time: None,
+        },
+    )
+    .await;
+    assert!(
+        bad_scope_evs
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::Error { .. })),
+        "mismatched source_scope_id must be rejected, got: {bad_scope_evs:?}"
+    );
+
+    // 5b. Forwarding with `hide_original_sender: true` strips prior `"r"` and `"f"` fields!
+    let fwd_ok_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ForwardMessage {
+            source_scope_id: dm_scope.clone(),
+            source_channel_id: DEFAULT_DM_CHANNEL_ID,
+            source_msg_id: sent_msg_id,
+            target_peer: Some(bob_id),
+            target_chat_id: None,
+            target_guild_id: None,
+            target_channel_id: None,
+            target_group_id: None,
+            hide_original_sender: true,
+            forwarded_sender_name: None,
+            forwarded_original_time: None,
+        },
+    )
+    .await;
+    let fwd_msg_id = fwd_ok_evs
+        .iter()
+        .find_map(|e| match e {
+            DaemonEvent::MessageForwarded { msg_id, .. } => Some(*msg_id),
+            _ => None,
+        })
+        .expect("valid forward must succeed");
+    let target_hist = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ListMessages {
+            scope_id: format!("dm:{}", bob_id.0),
+            channel_id: DEFAULT_DM_CHANNEL_ID,
+            include_secret: false,
+            limit: Some(20),
+            before_ts: None,
+        },
+    )
+    .await;
+    let fwd_body = target_hist
+        .into_iter()
+        .find_map(|e| match e {
+            DaemonEvent::MessageHistory { messages, .. } => {
+                messages.into_iter().find(|m| m.msg_id == fwd_msg_id).map(|m| m.body)
+            }
+            _ => None,
+        })
+        .expect("forwarded message must exist in target DM");
+    assert!(fwd_body.contains("clean body"));
+    assert!(
+        !fwd_body.contains("HiddenOrigin") && !fwd_body.contains("OldReply"),
+        "hide_original_sender forward must scrub prior f & r rich fields; got: {fwd_body}"
+    );
+
+    // 5c. Create a Secret DM chat, send a Secret message, downgrade the chat Secret -> Common,
+    //     and verify forwarding the older Secret message STILL fails with `forward_not_allowed`!
+    post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ConfigureSecretLayer {
+            secret_password: "sec-pin-conc".into(),
+        },
+    )
+    .await;
+    post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::UnlockSecretLayer {
+            secret_password: "sec-pin-conc".into(),
+        },
+    )
+    .await;
+    let secret_chat_id = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::CreateDmChat {
+            peer: bob_id,
+            chat_level: PrivacyLevel::Secret,
+            title: Some("Secret Chat".into()),
+            primary_node: Some(node_ep.clone()),
+        },
+    )
+    .await
+    .into_iter()
+    .find_map(|e| match e {
+        DaemonEvent::DmChatCreated { chat_id, .. } => Some(chat_id),
+        _ => None,
+    })
+    .unwrap();
+    let secret_dm_scope = format!("dm:{}:{}", bob_id.0, secret_chat_id.0);
+    let secret_msg_id = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: Some(secret_chat_id),
+            privacy_level: PrivacyLevel::Secret,
+            body: "top secret message".into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: None,
+        },
+    )
+    .await
+    .into_iter()
+    .find_map(|e| match e {
+        DaemonEvent::MessageReceived { msg_id, .. } => Some(msg_id),
+        _ => None,
+    })
+    .unwrap();
+    let dg_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::DowngradeDmChat {
+            chat_id: secret_chat_id,
+            peer: bob_id,
+            new_level: PrivacyLevel::Common,
+        },
+    )
+    .await;
+    assert!(
+        dg_evs
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::ChatPrivacyChanged { new_level: PrivacyLevel::Common, .. })),
+        "Secret -> Common downgrade must succeed, got: {dg_evs:?}"
+    );
+    let post_downgrade_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ForwardMessage {
+            source_scope_id: secret_dm_scope,
+            source_channel_id: DEFAULT_DM_CHANNEL_ID,
+            source_msg_id: secret_msg_id,
+            target_peer: Some(bob_id),
+            target_chat_id: None,
+            target_guild_id: None,
+            target_channel_id: None,
+            target_group_id: None,
+            hide_original_sender: false,
+            forwarded_sender_name: None,
+            forwarded_original_time: None,
+        },
+    )
+    .await;
+    assert!(
+        post_downgrade_evs
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::Error { code, .. } if code == "forward_not_allowed")),
+        "forwarding a Secret message after downgrading its chat to Common must STILL be rejected with forward_not_allowed, got: {post_downgrade_evs:?}"
+    );
+
+    // 5d. Forwarding an expired TTL message MUST be rejected!
+    let ttl_msg_id = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::SendDirectMessage {
+            peer: bob_id,
+            chat_id: Some(chat_id),
+            privacy_level: PrivacyLevel::Common,
+            body: "ephemeral ttl msg".into(),
+            reply_to: None,
+            large_file_strategy: None,
+            voice_meta: None,
+            link_preview: None,
+            ttl_secs: Some(1),
+        },
+    )
+    .await
+    .into_iter()
+    .find_map(|e| match e {
+        DaemonEvent::MessageReceived { msg_id, .. } => Some(msg_id),
+        _ => None,
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let expired_fwd_evs = post_cmd(
+        alice_cmd_url.clone(),
+        alice_tok.clone(),
+        ClientCommand::ForwardMessage {
+            source_scope_id: dm_scope,
+            source_channel_id: DEFAULT_DM_CHANNEL_ID,
+            source_msg_id: ttl_msg_id,
+            target_peer: Some(bob_id),
+            target_chat_id: None,
+            target_guild_id: None,
+            target_channel_id: None,
+            target_group_id: None,
+            hide_original_sender: false,
+            forwarded_sender_name: None,
+            forwarded_original_time: None,
+        },
+    )
+    .await;
+    assert!(
+        expired_fwd_evs
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::Error { message, .. } if message.contains("expired"))),
+        "forwarding an expired TTL message must be rejected, got: {expired_fwd_evs:?}"
+    );
+
+    alice_ipc.handle.abort();
+    bob_ipc.handle.abort();
+    node_task.abort();
+}

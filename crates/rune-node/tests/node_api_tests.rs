@@ -315,8 +315,29 @@ async fn public_node_full_http_ws_flow_and_security_checks() {
             .status(),
         StatusCode::CREATED
     );
+    // Private guild blob MUST reject unauthenticated & non-member downloads (IDOR fix),
+    // while authenticated guild member Alice downloads it cleanly!
+    let dl_path = format!("/v1/blobs/{}", small_blob.blob_id.0.to_hex());
+    assert_eq!(
+        http.get(format!("{base}{dl_path}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.get(format!("{base}{dl_path}"))
+            .headers(signed_headers(&charlie, "GET", &dl_path, &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     let downloaded = http
-        .get(format!("{base}/v1/blobs/{}", small_blob.blob_id.0.to_hex()))
+        .get(format!("{base}{dl_path}"))
+        .headers(signed_headers(&alice, "GET", &dl_path, &[], None))
         .send()
         .await
         .unwrap()
@@ -1486,5 +1507,538 @@ async fn embedded_turn_stun_auth_relay_and_anti_ssrf_e2e() {
     c2.close().await.unwrap();
     strict_turn.close().await.unwrap();
     cfg.turn.enabled = false;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn audit_p0_p1_node_fixes_hot_cache_mailbox_seq_idor_ws_turn_relay_and_voice() {
+    use rune_core::{
+        mls::MlsClient,
+        voice::sign_voice_state,
+    };
+    use rune_node::{
+        api::{HEADER_NONCE, HEADER_SIGNATURE_V2},
+        service::canonical_auth_v2_bytes,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = NodeConfig::public_preset(tmp.path().join("pub-node"), None);
+    let (addr, node_kp, handle) = spawn_test_node(cfg).await;
+    let base = format!("http://{addr}");
+    let http = Client::new();
+
+    let (s_a, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_b, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let alice = s_a.derive_identity_keypair().unwrap();
+    let bob = s_b.derive_identity_keypair().unwrap();
+
+    // 1. Mailbox monotonic seq NEVER resets after `purge_mailbox`!
+    let mb_path = format!("/v1/mailboxes/{}", alice.rune_id().to_hex());
+    let mut last_seq = 0u64;
+    for i in 0..3 {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "msg_id": MessageId::new(),
+            "ciphertext": vec![i as u8; 8],
+        }))
+        .unwrap();
+        let resp = http
+            .post(format!("{base}{mb_path}"))
+            .headers(signed_headers(&bob, "POST", &mb_path, &body, None))
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let j: serde_json::Value = resp.json().await.unwrap();
+        last_seq = j["seq"].as_u64().unwrap();
+    }
+    assert_eq!(last_seq, 3);
+    assert_eq!(
+        http.delete(format!("{base}{mb_path}"))
+            .headers(signed_headers(&alice, "DELETE", &mb_path, &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let post_purge_body = serde_json::to_vec(&serde_json::json!({
+        "msg_id": MessageId::new(),
+        "ciphertext": vec![9u8; 8],
+    }))
+    .unwrap();
+    let after_purge = http
+        .post(format!("{base}{mb_path}"))
+        .headers(signed_headers(&bob, "POST", &mb_path, &post_purge_body, None))
+        .body(post_purge_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_purge.status(), StatusCode::CREATED);
+    let next_seq = after_purge.json::<serde_json::Value>().await.unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(next_seq, 4, "mailbox seq MUST NOT reset to 1 after purge!");
+
+    // 2. Private guild config IDOR on Public node: outsider Bob gets 403 Forbidden!
+    let node_ep = NodeEndpoint {
+        node_id: node_kp.node_id(),
+        relay_url: None,
+        api_url: Some(base.clone()),
+        direct_addrs: vec![],
+    };
+    let (_gkp, priv_g) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "Private Vault Guild".into(),
+            description: "Secret".into(),
+            primary_node: node_ep,
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Private,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 64 * 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
+            now: now_secs(),
+        },
+    )
+    .unwrap();
+    let ghex = priv_g.guild_id.0.to_hex();
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{ghex}/config"))
+            .json(&priv_g)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let cfg_path = format!("/v1/guilds/{ghex}/config");
+    assert_eq!(
+        http.get(format!("{base}{cfg_path}"))
+            .headers(signed_headers(&bob, "GET", &cfg_path, &[], None))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "outsider must NOT read Private guild config even on Public node!"
+    );
+
+    // 3. No hot_cache poisoning: 215 envelopes with expired TTL inside first 200 STILL paginates past 200!
+    let env_path = format!("/v1/guilds/{ghex}/envelopes");
+    for i in 0..215u64 {
+        let env = Envelope {
+            guild_id: priv_g.guild_id,
+            seq: 0,
+            msg_id: MessageId::new(),
+            prev_hash: Hash32::ZERO,
+            sender_pubkey: alice.rune_id(),
+            mls_epoch: 1,
+            kind: EnvelopeKind::MlsApplication,
+            ciphertext: format!("msg-{i}").into_bytes(),
+            created_at: now_secs(),
+            expires_at: if i == 5 { Some(now_secs() + 1) } else { None },
+        };
+        let b = serde_json::to_vec(&env).unwrap();
+        let st = http
+            .post(format!("{base}{env_path}"))
+            .headers(signed_headers(&alice, "POST", &env_path, &b, None))
+            .body(b)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let p1: Vec<Envelope> = http
+        .get(format!("{base}{env_path}?after_seq=0&limit=200"))
+        .headers(signed_headers(&alice, "GET", &env_path, &[], None))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(p1.len() >= 199);
+    let p2: Vec<Envelope> = http
+        .get(format!("{base}{env_path}?after_seq=200&limit=200"))
+        .headers(signed_headers(&alice, "GET", &env_path, &[], None))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p2.len(), 15, "envelopes 201..=215 MUST NOT be hidden!");
+
+    // 4. KeyPackage upload rejects unsigned/spoofed credentials and accepts certified KeyPackage!
+    let bob_dev = DeviceKeyPair::generate();
+    let spoofed_mls = MlsClient::new(alice.rune_id(), bob_dev.device_id()).unwrap();
+    let spoofed_kp = spoofed_mls.generate_key_package().unwrap();
+    let bad_kp_body = serde_json::to_vec(&serde_json::json!({
+        "device_id": bob_dev.device_id().0,
+        "raw_key_package": spoofed_kp,
+    }))
+    .unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/key-packages"))
+            .headers(signed_headers(&bob, "POST", "/v1/key-packages", &bad_kp_body, None))
+            .body(bad_kp_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let bob_cert = sign_device_certificate(&bob, &bob_dev, "BobMac", now_secs()).unwrap();
+    let good_mls = MlsClient::new_certified(&bob_dev, bob_cert).unwrap();
+    let good_kp = good_mls.generate_key_package().unwrap();
+    let good_kp_body = serde_json::to_vec(&serde_json::json!({
+        "device_id": bob_dev.device_id().0,
+        "raw_key_package": good_kp,
+    }))
+    .unwrap();
+    assert_eq!(
+        http.post(format!("{base}/v1/key-packages"))
+            .headers(signed_headers(&bob, "POST", "/v1/key-packages", &good_kp_body, None))
+            .body(good_kp_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // 5. Pure-v2 HTTP auth (NO legacy v1 signature) works AND rejects replay!
+    let ts = now_secs();
+    let nonce = "pure-v2-nonce-abcdef123456";
+    let pq = format!("{env_path}?after_seq=200&limit=10");
+    let v2_sig = alice.sign(&canonical_auth_v2_bytes("GET", &pq, ts, nonce, &[]));
+    let mut pure_v2 = reqwest::header::HeaderMap::new();
+    pure_v2.insert(HEADER_PUBKEY, alice.public_key().to_hex().parse().unwrap());
+    pure_v2.insert(HEADER_TIMESTAMP, ts.to_string().parse().unwrap());
+    pure_v2.insert(HEADER_NONCE, nonce.parse().unwrap());
+    pure_v2.insert(HEADER_SIGNATURE_V2, v2_sig.to_hex().parse().unwrap());
+    assert_eq!(
+        http.get(format!("{base}{pq}"))
+            .headers(pure_v2.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{base}{pq}"))
+            .headers(pure_v2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 6. Multi-device Ephemeral Relay per-device cursors: devA polling does NOT erase packet for devB!
+    let relay_push_path = format!("/v1/relay/{}", alice.rune_id().to_hex());
+    let relay_body = serde_json::to_vec(&serde_json::json!({
+        "payload": [1, 2, 3, 4, 5],
+        "require_online": false,
+    }))
+    .unwrap();
+    assert_eq!(
+        http.post(format!("{base}{relay_push_path}"))
+            .headers(signed_headers(&bob, "POST", &relay_push_path, &relay_body, None))
+            .body(relay_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let poll_path = format!("/v1/relay/{}/poll", alice.rune_id().to_hex());
+    let dev_a_pkts: Vec<serde_json::Value> = http
+        .get(format!("{base}{poll_path}"))
+        .headers(signed_headers(&alice, "GET", &poll_path, &[], None))
+        .header("x-rune-device-id", "dev-A")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dev_a_pkts.len(), 1);
+    let dev_a_again: Vec<serde_json::Value> = http
+        .get(format!("{base}{poll_path}"))
+        .headers(signed_headers(&alice, "GET", &poll_path, &[], None))
+        .header("x-rune-device-id", "dev-A")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dev_a_again.len(), 0, "Device A must not see duplicate packets on second poll");
+    let dev_b_pkts: Vec<serde_json::Value> = http
+        .get(format!("{base}{poll_path}"))
+        .headers(signed_headers(&alice, "GET", &poll_path, &[], None))
+        .header("x-rune-device-id", "dev-B")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dev_b_pkts.len(),
+        1,
+        "Device B MUST still receive ephemeral relay packet after Device A polled!"
+    );
+
+    // 7. Multi-device VoiceState: old device leaving MUST NOT evict transferred new device!
+    let dev1 = DeviceKeyPair::generate();
+    let dev2 = DeviceKeyPair::generate();
+    let c1 = sign_device_certificate(&alice, &dev1, "Mac1", now_secs()).unwrap();
+    let c2 = sign_device_certificate(&alice, &dev2, "Mac2", now_secs()).unwrap();
+    let vs1 = sign_voice_state(&dev1, c1.clone(), "voice:dm:room1", 10, true, false, false, false, now_secs()).unwrap();
+    let vs2 = sign_voice_state(&dev2, c2, "voice:dm:room1", 20, true, false, false, false, now_secs()).unwrap();
+    let vs1_leave = sign_voice_state(&dev1, c1, "voice:dm:room1", 30, false, false, false, false, now_secs()).unwrap();
+    for st in [&vs1, &vs2, &vs1_leave] {
+        let b = serde_json::to_vec(st).unwrap();
+        assert_eq!(
+            http.post(format!("{base}/v1/voice/state"))
+                .header("content-type", "application/json")
+                .headers(signed_headers(&alice, "POST", "/v1/voice/state", &b, None))
+                .body(b)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let peers: Vec<rune_proto::VoiceState> = http
+        .get(format!("{base}/v1/voice/peers?room_id=voice:dm:room1"))
+        .headers(signed_headers(&alice, "GET", "/v1/voice/peers", &[], None))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].device_id, dev2.device_id());
+
+    handle.abort();
+
+    // 8. Private node WS admission check: unadmitted stranger MUST be rejected on WS Auth!
+    let priv_cfg = NodeConfig::private_preset(tmp.path().join("priv-ws-node"), Some(alice.rune_id()));
+    let (p_addr, _p_kp, p_handle) = spawn_test_node(priv_cfg).await;
+    let (mut ws, _) = connect_async(format!("ws://{p_addr}/v1/ws")).await.unwrap();
+    let ws_ts = now_secs();
+    let ws_nonce = "ws-nonce-xyz-123";
+    let ws_sig = bob.sign(&canonical_auth_v2_bytes("WS", "/v1/ws", ws_ts, ws_nonce, &[]));
+    ws.send(TungMsg::Text(
+        serde_json::json!({
+            "type": "auth",
+            "pubkey": bob.public_key(),
+            "timestamp": ws_ts,
+            "nonce": ws_nonce,
+            "signature": ws_sig,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_reply: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(
+        matches!(ws_reply, NodePushEvent::Error { ref code, .. } if code == "forbidden"),
+        "private node WS Auth MUST reject unadmitted stranger, got {ws_reply:?}"
+    );
+    p_handle.abort();
+}
+
+#[tokio::test]
+async fn review_fixes_v2_auth_extension_room_switch_disconnect_and_garbage_group_info() {
+    use rune_core::voice::sign_voice_state;
+    use rune_node::{
+        api::{HEADER_NONCE, HEADER_SIGNATURE_V2},
+        service::canonical_auth_v2_bytes,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = NodeConfig::public_preset(tmp.path().join("node-review"), None);
+    let (addr, node_kp, handle) = spawn_test_node(cfg).await;
+    let base = format!("http://{addr}");
+    let http = Client::new();
+
+    let (s_a, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let (s_b, _) = MasterSeed::generate(SeedWordCount::Words12).unwrap();
+    let alice = s_a.derive_identity_keypair().unwrap();
+    let bob = s_b.derive_identity_keypair().unwrap();
+
+    // 1. Forged v2 headers (garbage signature) MUST fail closed with 401 across ALL routes
+    //    (including `/v1/updates/artifacts/{blake3}` AND `/v1/voice/peers`)!
+    let mut forged = reqwest::header::HeaderMap::new();
+    forged.insert(HEADER_PUBKEY, alice.public_key().to_hex().parse().unwrap());
+    forged.insert(HEADER_TIMESTAMP, now_secs().to_string().parse().unwrap());
+    forged.insert(HEADER_NONCE, "forged-nonce-1".parse().unwrap());
+    forged.insert(HEADER_SIGNATURE_V2, "00".repeat(64).parse().unwrap());
+    let r_voice = http
+        .get(format!("{base}/v1/voice/peers?room_id=voice:dm:test"))
+        .headers(forged.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_voice.status(), StatusCode::UNAUTHORIZED);
+
+    let fake_b3 = "ab".repeat(32);
+    let r_rel = http
+        .put(format!("{base}/v1/updates/artifacts/{fake_b3}"))
+        .headers(forged)
+        .body(b"evil".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rel.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Garbage `PUT /v1/guilds/{id}/group-info` MUST be rejected (cannot poison External Commit!).
+    let (_gkp, gcfg) = create_genesis_guild_config(
+        &alice,
+        NewGuildParams {
+            name: "GroupInfo Validated Guild".into(),
+            description: String::new(),
+            primary_node: NodeEndpoint {
+                node_id: node_kp.node_id(),
+                relay_url: None,
+                api_url: Some(base.clone()),
+                direct_addrs: vec![],
+            },
+            backup_nodes: vec![],
+            join_policy: JoinPolicy::Public,
+            history_visibility: HistoryVisibility::Strict,
+            max_file_size_bytes: 64 * 1024,
+            auto_failover: false,
+            failover_timeout_secs: 0,
+            now: now_secs(),
+        },
+    )
+    .unwrap();
+    let gid = gcfg.guild_id;
+    let gcfg_body = serde_json::to_vec(&gcfg).unwrap();
+    assert_eq!(
+        http.put(format!("{base}/v1/guilds/{}/config", gid.0))
+            .header("content-type", "application/json")
+            .headers(signed_headers(
+                &alice,
+                "PUT",
+                &format!("/v1/guilds/{}/config", gid.0),
+                &gcfg_body,
+                None,
+            ))
+            .body(gcfg_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let bad_gi_body = serde_json::to_vec(&serde_json::json!({
+        "epoch": 0,
+        "raw_group_info": b"garbage-not-tls-group-info".to_vec(),
+    }))
+    .unwrap();
+    let gi_path = format!("/v1/guilds/{}/group-info", gid.0);
+    let gi_resp = http
+        .put(format!("{base}{gi_path}"))
+        .header("content-type", "application/json")
+        .headers(signed_headers(&alice, "PUT", &gi_path, &bad_gi_body, None))
+        .body(bad_gi_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        gi_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "malformed GroupInfo bytes MUST be rejected"
+    );
+
+    // 3. Room-switch on live voice emits `VoicePeerDisconnected` (NOT an invalid mutated VoiceState!)
+    //    to subscribers of the departed room, and WS resubscribe after unsubscribe works without dupes!
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/ws")).await.unwrap();
+    let ws_ts = now_secs();
+    let ws_nonce = "ws-review-nonce-1";
+    let ws_sig = bob.sign(&canonical_auth_v2_bytes("WS", "/v1/ws", ws_ts, ws_nonce, &[]));
+    ws.send(TungMsg::Text(
+        serde_json::json!({
+            "type": "auth",
+            "pubkey": bob.public_key(),
+            "timestamp": ws_ts,
+            "nonce": ws_nonce,
+            "signature": ws_sig,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _auth_ev: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+
+    // Subscribe -> Unsubscribe -> Re-subscribe to voice:dm:roomA (verifies mux generation fix!)
+    for msg in [
+        serde_json::json!({"type": "subscribe_voice_room", "room_id": "voice:dm:roomA"}),
+        serde_json::json!({"type": "unsubscribe_voice_room", "room_id": "voice:dm:roomA"}),
+        serde_json::json!({"type": "subscribe_voice_room", "room_id": "voice:dm:roomA"}),
+    ] {
+        ws.send(TungMsg::Text(msg.to_string().into())).await.unwrap();
+        let _ack = ws.next().await.unwrap().unwrap();
+    }
+
+    let dev = DeviceKeyPair::generate();
+    let cert = sign_device_certificate(&alice, &dev, "Mac", now_secs()).unwrap();
+    let vs_a = sign_voice_state(&dev, cert.clone(), "voice:dm:roomA", 1, true, false, false, false, now_secs()).unwrap();
+    let vs_b = sign_voice_state(&dev, cert, "voice:dm:roomB", 2, true, false, false, false, now_secs()).unwrap();
+    for st in [&vs_a, &vs_b] {
+        let b = serde_json::to_vec(st).unwrap();
+        assert_eq!(
+            http.post(format!("{base}/v1/voice/state"))
+                .header("content-type", "application/json")
+                .headers(signed_headers(&alice, "POST", "/v1/voice/state", &b, None))
+                .body(b)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    // Bob subscribed to roomA MUST receive: (1) VoiceStateUpdated(active=true), (2) VoicePeerDisconnected!
+    let ev1: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let ev2: NodePushEvent =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(matches!(ev1, NodePushEvent::VoiceStateUpdated { ref state } if state.active && state.room_id == "voice:dm:roomA"));
+    assert!(
+        matches!(
+            ev2,
+            NodePushEvent::VoicePeerDisconnected { ref room_id, rune_id, device_id, .. }
+                if room_id == "voice:dm:roomA" && rune_id == alice.rune_id() && device_id == dev.device_id()
+        ),
+        "room switch MUST publish VoicePeerDisconnected instead of invalidly mutating signed VoiceState, got {ev2:?}"
+    );
+    // And NO duplicate ev1/ev2 from leaked unsubscribed receiver!
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(120), ws.next())
+            .await
+            .is_err(),
+        "unsubscribed WS receiver must not leak duplicate events after re-subscribe"
+    );
+
     handle.abort();
 }

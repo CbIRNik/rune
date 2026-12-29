@@ -249,7 +249,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.24';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.25';
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -1241,29 +1241,29 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 </button>
               </div>
 
-              <div className="setting-row">
-                <div style={{ paddingRight: 12 }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
-                    {locale === 'en' ? 'Chat Privacy Modes' : 'Режимы приватности'}
-                  </div>
-                  <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
-                    {locale === 'en'
-                      ? 'Off by default (1 Common E2EE chat per friend, like Discord). When on, Shadow/Secret/Ephemeral chats activate selectively only with friends who also enabled privacy modes.'
-                      : 'По умолчанию выключены (1 общий E2EE-чат на друга, как в Discord). Когда включены — действуют выборочно только с теми собеседниками, у кого режимы приватности тоже включены.'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className={privacyModesEnabled ? 'btn-primary' : 'btn-ghost'}
-                  style={{ height: 30, fontSize: 12, flexShrink: 0 }}
-                  onClick={onTogglePrivacyModes}
-                >
-                  {privacyModesEnabled ? t('on') : t('off')}
-                </button>
-              </div>
-
               {privacyModesEnabled && (
                 <>
+                  <div className="setting-row">
+                    <div style={{ paddingRight: 12 }}>
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--text-strong)' }}>
+                        {locale === 'en' ? 'Chat Privacy Modes' : 'Режимы приватности'}
+                      </div>
+                      <div style={{ fontSize: 11.8, color: 'var(--text-muted)', marginTop: 2 }}>
+                        {locale === 'en'
+                          ? 'Off by default (1 Common E2EE chat per friend, like Discord). When on, Shadow/Secret/Ephemeral chats activate selectively only with friends who also enabled privacy modes.'
+                          : 'По умолчанию выключены (1 общий E2EE-чат на друга, как в Discord). Когда включены — действуют выборочно только с теми собеседниками, у кого режимы приватности тоже включены.'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={privacyModesEnabled ? 'btn-primary' : 'btn-ghost'}
+                      style={{ height: 30, fontSize: 12, flexShrink: 0 }}
+                      onClick={onTogglePrivacyModes}
+                    >
+                      {privacyModesEnabled ? t('on') : t('off')}
+                    </button>
+                  </div>
+
                   <div className="nav-section-title" style={{ paddingLeft: 0, marginTop: 14, marginBottom: 8 }}>
                     {t('privacyLevelsHeading')}
                   </div>
@@ -1310,24 +1310,22 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                       );
                     })}
                   </div>
-                </>
-              )}
 
-              {(advancedMode || privacyModesEnabled) && (
-                <div className="setting-row">
-                  <div>
-                    <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>{t('antiSpyTitle')}</div>
-                    <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>{t('antiSpyDesc')}</div>
+                  <div className="setting-row">
+                    <div>
+                      <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>{t('antiSpyTitle')}</div>
+                      <div style={{ fontSize: 11.8, color: 'var(--text-muted)' }}>{t('antiSpyDesc')}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className={antiSpyDefault ? 'btn-primary' : 'btn-ghost'}
+                      style={{ height: 28, fontSize: 12 }}
+                      onClick={onToggleAntiSpyDefault}
+                    >
+                      {antiSpyDefault ? t('on') : t('off')}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className={antiSpyDefault ? 'btn-primary' : 'btn-ghost'}
-                    style={{ height: 28, fontSize: 12 }}
-                    onClick={onToggleAntiSpyDefault}
-                  >
-                    {antiSpyDefault ? t('on') : t('off')}
-                  </button>
-                </div>
+                </>
               )}
 
               <div className="setting-row">
@@ -1399,7 +1397,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
                 </button>
               </div>
 
-              {(advancedMode || privacyModesEnabled) && (
+              {privacyModesEnabled && (
                 <div className="setting-row">
                   <div style={{ flex: 1 }}>
                     <div style={{ fontSize: 13, color: 'var(--text-strong)' }}>

@@ -284,12 +284,12 @@ export function hydrateWorkspaceSnapshot(
 
   const contactById = new Map(contacts.map((c) => [c.id, c]));
 
-  // DM Sub-chats from SocialGraph.dm_chats
-  const dmChats: DirectChat[] = Object.values(snap.social_graph.dm_chats ?? {})
+  // DM Chats from SocialGraph.dm_chats — while privacy modes are disabled, collapse to strictly
+  // 1 primary chat per friend (preferring `common`, avoiding duplicate/split sub-chats!).
+  const rawDmChats: DirectChat[] = Object.values(snap.social_graph.dm_chats ?? {})
     .sort((a, b) => a.sort_order - b.sort_order || b.created_at - a.created_at)
     .map((chat) => {
       const peer = contactById.get(chat.peer);
-      const lvl = fromWirePrivacy(chat.chat_level);
       return {
         id: chat.chat_id,
         peerId: chat.peer,
@@ -297,8 +297,8 @@ export function hydrateWorkspaceSnapshot(
         peerName: peer?.petname || peer?.displayName || `${chat.peer.slice(0, 8)}…`,
         peerAvatarUrl: peer?.avatarUrl,
         peerStatus: peer?.status ?? 'offline',
-        peerPrivacyModesEnabled: Boolean(peer?.privacyModesEnabled),
-        chatType: lvl,
+        peerPrivacyModesEnabled: false,
+        chatType: fromWirePrivacy(chat.chat_level),
         title: chat.title ?? undefined,
         localAlias: chat.local_alias ?? undefined,
         pinned: chat.pinned,
@@ -307,6 +307,22 @@ export function hydrateWorkspaceSnapshot(
         lastActivity: formatUnixClock(chat.created_at),
       };
     });
+  const dmByPeer = new Map<string, DirectChat>();
+  for (const chat of rawDmChats) {
+    // Exclude locked/secret-tier DM sub-chats while privacy modes are disabled so users
+    // are never stuck in a chat requiring a hidden PIN unlock.
+    if (chat.chatType === 'secret' || chat.chatType === 'super_secret') {
+      continue;
+    }
+    const existing = dmByPeer.get(chat.peerId);
+    if (!existing || (existing.chatType !== 'common' && chat.chatType === 'common')) {
+      dmByPeer.set(chat.peerId, chat);
+    }
+  }
+  // Preserve each selected chat's actual wire `chatType` (`common` for all new chats, or
+  // legacy `shadow` if a user only had a legacy Shadow DM) so daemon `validate_message_level`
+  // never rejects outgoing messages while UI renders a clean single chat per contact.
+  const dmChats: DirectChat[] = Array.from(dmByPeer.values());
 
   // Guilds from GuildSnapshot[]
   const guilds: Guild[] = snap.guilds.map((g: GuildSnapshotWire) => {
@@ -528,6 +544,11 @@ export function hydrateMessages(
         else if (m.receipt_status === 'Delivered') receiptStatus = 'delivered';
         else receiptStatus = 'sent';
       }
+      const readBy = Array.isArray(m.read_by)
+        ? m.read_by
+            .filter((r) => r.by && r.by !== selfRuneId && r.status === 'Read')
+            .map((r) => ({ userId: r.by, readAt: r.at }))
+        : [];
       return {
         id: m.msg_id,
         scopeId: uiScopeKey,
@@ -539,6 +560,7 @@ export function hydrateMessages(
         edited: Boolean(m.edited_at),
         privacyLevel: fromWirePrivacy(m.privacy_level),
         receiptStatus,
+        readBy: readBy.length > 0 ? readBy : undefined,
         expiresAtMs: typeof m.expires_at === 'number' && m.expires_at > 0 ? m.expires_at * 1000 : undefined,
         whisperTo: rich.whisperTo,
         callEvent: rich.callEvent,

@@ -25,6 +25,7 @@ interface ScreenStreamStageProps {
   activeStream: ActiveScreenStream;
   config: ScreenStreamConfig;
   channelName: string;
+  sframeActive?: boolean;
   onSelectPresetLive: (preset: StreamQualityPreset) => void;
   onOpenStreamSettings: () => void;
   onStopStream: () => void;
@@ -34,6 +35,7 @@ export const ScreenStreamStage: React.FC<ScreenStreamStageProps> = ({
   activeStream,
   config,
   channelName,
+  sframeActive = false,
   onSelectPresetLive,
   onOpenStreamSettings,
   onStopStream,
@@ -112,9 +114,12 @@ export const ScreenStreamStage: React.FC<ScreenStreamStageProps> = ({
             </span>
           )}
 
-          <span className="stream-e2ee-chip" title="SFrame E2EE">
+          <span
+            className="stream-e2ee-chip"
+            title={sframeActive ? 'SFrame + DTLS-SRTP E2EE' : 'DTLS-SRTP E2EE'}
+          >
             <Shield size={11} />
-            <span>SFrame</span>
+            <span>{sframeActive ? 'SFrame' : 'DTLS-SRTP'}</span>
           </span>
 
           <span

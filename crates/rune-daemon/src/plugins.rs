@@ -251,6 +251,16 @@ impl PluginManager {
             .user_agent(format!("Rune/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(YTDLP_DOWNLOAD_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("too many redirects");
+                }
+                // Strictly block HTTPS -> HTTP downgrade redirects during plugin download!
+                if attempt.url().scheme() != "https" {
+                    return attempt.error("blocked insecure non-HTTPS redirect during plugin download");
+                }
+                attempt.follow()
+            }))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -497,6 +507,7 @@ impl PluginManager {
 
         // Fast-path: if already installed with identical SHA-256, just bump last_updated_at.
         if let Some(mut existing) = self.load_ytdlp_manifest()
+            && is_safe_plugin_binary_name(&existing.binary_name)
             && existing.sha256.eq_ignore_ascii_case(&expected_sha256)
             && self
                 .verify_installed_binary(&dir.join(&existing.binary_name), &existing)
@@ -611,6 +622,11 @@ impl PluginManager {
         binary_path: &Path,
         manifest: &PluginManifest,
     ) -> Result<(), DaemonError> {
+        if !is_safe_plugin_binary_name(&manifest.binary_name) {
+            return Err(DaemonError::InvalidState(
+                "plugin manifest binary_name contains invalid path components".into(),
+            ));
+        }
         let meta = tokio::fs::metadata(binary_path).await.map_err(|_| {
             DaemonError::InvalidState("plugin binary is missing; reinstall plugin".into())
         })?;
@@ -1217,6 +1233,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
+fn is_safe_plugin_binary_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+        && name != "."
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1227,6 +1253,16 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_binary_name_rejects_path_traversal() {
+        assert!(is_safe_plugin_binary_name("yt-dlp_macos"));
+        assert!(is_safe_plugin_binary_name("yt-dlp.exe"));
+        assert!(!is_safe_plugin_binary_name("../evil"));
+        assert!(!is_safe_plugin_binary_name("/bin/sh"));
+        assert!(!is_safe_plugin_binary_name("sub\\cmd.exe"));
+        assert!(!is_safe_plugin_binary_name(""));
+    }
 
     #[test]
     fn youtube_url_validation_accepts_youtube_and_rejects_injection_or_other_hosts() {

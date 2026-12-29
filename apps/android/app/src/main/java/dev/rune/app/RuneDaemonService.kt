@@ -20,6 +20,7 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class RuneDaemonService : Service() {
 
@@ -43,6 +44,8 @@ class RuneDaemonService : Service() {
 
         @Volatile
         private var readyLatch = CountDownLatch(1)
+
+        private val serviceGen = AtomicLong(0L)
 
         fun ensureStarted(context: Context) {
             val intent = Intent(context, RuneDaemonService::class.java)
@@ -82,9 +85,17 @@ class RuneDaemonService : Service() {
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var mediaCallActive = false
+    @Volatile
+    private var serviceDestroyed = false
+    private var instanceGen = 0L
 
     override fun onCreate() {
         super.onCreate()
+        serviceDestroyed = false
+        instanceGen = serviceGen.incrementAndGet()
+        if (bootstrap == null) {
+            readyLatch = CountDownLatch(1)
+        }
         createNotificationChannels()
         startForegroundSafe(false)
         bootDaemonAsync()
@@ -156,12 +167,26 @@ class RuneDaemonService : Service() {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
+        val destroyedGen = instanceGen
         updatePowerLocks(false)
-        // NativeDaemon.stop() gracefully calls `lock_profile()` -> `leave_active_voice_now()`
-        // on the embedded Rust Tokio runtime (off the Android main thread).
-        NativeDaemon.stop()
-        bootstrap = null
-        readyLatch = CountDownLatch(1)
+        // Dispatch NativeDaemon.stop() on the single-threaded daemon executor so it NEVER blocks
+        // the Android main UI thread (zero ANR!) and cleanly serializes with start() without
+        // clobbering a recreated Service instance's latch.
+        executor.execute {
+            try {
+                if (serviceGen.get() == destroyedGen) {
+                    NativeDaemon.stop()
+                }
+            } finally {
+                if (serviceGen.get() == destroyedGen) {
+                    bootstrap = null
+                    startupError = null
+                    readyLatch.countDown()
+                    readyLatch = CountDownLatch(1)
+                }
+            }
+        }
         super.onDestroy()
     }
 
@@ -256,6 +281,10 @@ class RuneDaemonService : Service() {
 
     private fun bootDaemonAsync() {
         executor.execute {
+            if (serviceDestroyed) {
+                readyLatch.countDown()
+                return@execute
+            }
             if (bootstrap != null) {
                 readyLatch.countDown()
                 return@execute
@@ -263,6 +292,10 @@ class RuneDaemonService : Service() {
             try {
                 val webDir = extractWebAssetsIfNeeded()
                 val res = NativeDaemon.start(filesDir.absolutePath, webDir.absolutePath)
+                if (serviceDestroyed) {
+                    NativeDaemon.stop()
+                    return@execute
+                }
                 res.onSuccess { boot ->
                     bootstrap = boot
                     startupError = null

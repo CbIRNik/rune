@@ -62,6 +62,14 @@ export interface VoiceStageParticipant {
   connectionState?: RTCPeerConnectionState;
 }
 
+export interface GroupRingingPeer {
+  peerId: string;
+  displayName: string;
+  avatarUrl?: string;
+  crystalSeed: string;
+  startedAt: number;
+}
+
 export interface OutgoingCallInfo {
   callId: string;
   roomKey: string;
@@ -89,6 +97,7 @@ interface VoiceRoomStageProps {
   roomLabel: string;
   isGuildVoiceChannel: boolean;
   outgoingCall: OutgoingCallInfo | null;
+  ringingPeers?: GroupRingingPeer[];
   participants: VoiceStageParticipant[];
   remoteMedia: Record<string, RemotePeerMedia>;
   localScreenStream: MediaStream | null;
@@ -145,6 +154,7 @@ interface VoiceRoomStageProps {
   onUnlockAudio: () => void;
   onLeaveVoice: () => void;
   onCancelOutgoingCall: () => void;
+  onCancelRingingPeer?: (peerId: string) => void;
   onSetPeerVolume: (peerId: string, volume: number) => void;
   onInviteToCall: (contact: Contact) => void;
 }
@@ -291,6 +301,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   roomLabel,
   isGuildVoiceChannel,
   outgoingCall,
+  ringingPeers = [],
   participants,
   remoteMedia,
   localScreenStream,
@@ -347,6 +358,7 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
   onUnlockAudio,
   onLeaveVoice,
   onCancelOutgoingCall,
+  onCancelRingingPeer,
   onSetPeerVolume,
   onInviteToCall,
 }) => {
@@ -755,12 +767,18 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
     );
   };
 
+  const activeRingingPeers = useMemo(() => {
+    if (!ringingPeers || ringingPeers.length === 0) return [];
+    const joinedIds = new Set(participants.map((p) => p.id));
+    return ringingPeers.filter((rp) => !joinedIds.has(rp.peerId));
+  }, [ringingPeers, participants]);
+
   useEffect(() => {
-    if (!outgoingCall) return;
+    if (!outgoingCall && activeRingingPeers.length === 0) return;
     setRingNow(Date.now());
     const timer = window.setInterval(() => setRingNow(Date.now()), 500);
     return () => window.clearInterval(timer);
-  }, [outgoingCall]);
+  }, [outgoingCall, activeRingingPeers.length]);
 
   useEffect(() => {
     if (!showInvitePopover) return;
@@ -932,10 +950,19 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
 
   const hasScreenCards =
     remoteScreenBroadcasters.length > 0 || hasLiveVideoTrack(localScreenStream);
+  const screenCardCount =
+    remoteScreenBroadcasters.length + (hasLiveVideoTrack(localScreenStream) ? 1 : 0);
+  const totalGridTiles =
+    participants.length +
+    activeRingingPeers.length +
+    screenCardCount +
+    (isGuildVoiceChannel && participants.length === 1 && !hasScreenCards && activeRingingPeers.length === 0
+      ? 1
+      : 0);
   const participantGridMode =
-    participants.length === 1 && !hasScreenCards && !isGuildVoiceChannel
+    totalGridTiles <= 1
       ? 'single-card'
-      : participants.length <= 2
+      : totalGridTiles === 2
         ? 'two-up'
         : 'multi-grid';
 
@@ -968,7 +995,14 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                 ? 'in room'
                 : participants.length === 1
                   ? 'участник'
-                  : 'участников'}
+                  : participants.length >= 2 && participants.length <= 4
+                    ? 'участника'
+                    : 'участников'}
+              {activeRingingPeers.length > 0
+                ? locale === 'en'
+                  ? ` · calling ${activeRingingPeers.length}`
+                  : ` · вызов ${activeRingingPeers.length}`
+                : ''}
             </span>
           )}
           {!outgoingCall && !micAvailable && (
@@ -1203,6 +1237,30 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                     </div>
                   );
                 })}
+                {activeRingingPeers.map((rp) => (
+                  <div
+                    key={`ring-compact:${rp.peerId}`}
+                    className="voice-full-card compact voice-ringing-tile"
+                  >
+                    <div className="voice-ringing-tile-avatar-wrap compact">
+                      <span className="voice-ringing-pulse" aria-hidden="true" />
+                      <span className="voice-ringing-pulse delay" aria-hidden="true" />
+                      <AvatarMark
+                        name={rp.displayName}
+                        crystalSeed={rp.crystalSeed}
+                        avatarUrl={rp.avatarUrl}
+                        size={40}
+                        ringColor="var(--gold-hover)"
+                      />
+                    </div>
+                    <div className="voice-full-card-footer">
+                      <span className="voice-full-name-pill">{rp.displayName}</span>
+                      <span className="voice-ringing-badge">
+                        {locale === 'en' ? 'Calling…' : 'Вызов…'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
               </div>
             </>
           ) : (
@@ -1559,8 +1617,66 @@ export const VoiceRoomStage: React.FC<VoiceRoomStageProps> = ({
                 );
               })}
 
+              {/* Per-Participant Group Ringing Cards (independent per member while others connect/decline!) */}
+              {activeRingingPeers.map((rp) => (
+                <div
+                  key={`ring:${rp.peerId}`}
+                  className="voice-full-card voice-ringing-tile"
+                >
+                  {onCancelRingingPeer && (
+                    <div className="voice-card-top-overlay right-align">
+                      <button
+                        type="button"
+                        className="voice-focus-action-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCancelRingingPeer(rp.peerId);
+                        }}
+                        title={
+                          locale === 'en'
+                            ? `Stop calling ${rp.displayName}`
+                            : `Отменить вызов: ${rp.displayName}`
+                        }
+                      >
+                        <X size={12.5} />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="voice-ringing-tile-avatar-wrap">
+                    <span className="voice-ringing-pulse" aria-hidden="true" />
+                    <span className="voice-ringing-pulse delay" aria-hidden="true" />
+                    <AvatarMark
+                      name={rp.displayName}
+                      crystalSeed={rp.crystalSeed}
+                      avatarUrl={rp.avatarUrl}
+                      size={72}
+                      ringColor="var(--gold-hover)"
+                    />
+                  </div>
+
+                  <div className="voice-ringing-tile-status">
+                    <span className="voice-ringing-badge">
+                      {locale === 'en' ? 'Calling…' : 'Вызов…'}
+                    </span>
+                    <span className="voice-ringing-clock">
+                      {formatRingElapsed(rp.startedAt, ringNow)}
+                    </span>
+                  </div>
+
+                  <div className="voice-full-card-footer">
+                    <span className="voice-full-name-pill">
+                      <span>{rp.displayName}</span>
+                    </span>
+                  </div>
+                </div>
+              ))}
+
               {/* Companion Invite Card when sitting alone in a Guild Voice Channel */}
-              {isGuildVoiceChannel && participants.length === 1 && !hasScreenCards && (
+              {isGuildVoiceChannel &&
+                participants.length === 1 &&
+                activeRingingPeers.length === 0 &&
+                !hasScreenCards && (
                 <div className="voice-full-card voice-full-invite-card">
                   <UserPlus size={22} color="var(--text-muted)" strokeWidth={1.5} />
                   <div className="voice-invite-caption">

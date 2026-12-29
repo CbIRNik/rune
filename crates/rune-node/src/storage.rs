@@ -66,6 +66,7 @@ impl NodeStorage {
             .foreign_keys(true)
             .pragma("secure_delete", "ON")
             .pragma("cache_size", "-16000")
+            .pragma("mmap_size", "67108864")
             .pragma("temp_store", "MEMORY")
             .busy_timeout(Duration::from_secs(5));
 
@@ -223,6 +224,12 @@ impl NodeStorage {
             );
             "#,
             r#"
+            CREATE TABLE IF NOT EXISTS mailbox_seq_counters (
+                recipient_pubkey BLOB PRIMARY KEY,
+                last_seq         INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+            r#"
             CREATE TABLE IF NOT EXISTS vaults (
                 owner_pubkey    BLOB PRIMARY KEY,
                 version         INTEGER NOT NULL,
@@ -269,6 +276,25 @@ impl NodeStorage {
         for sql in stmts {
             sqlx::query(sql).execute(&self.pool).await?;
         }
+        // Seamless migration for pre-existing SQLite databases:
+        // 1. Backfill monotonic `mailbox_seq_counters` from existing `mailboxes` rows so an immediate
+        //    `purge_mailbox` after upgrade can NEVER reset `seq` back to 1!
+        sqlx::query(
+            r#"
+            INSERT INTO mailbox_seq_counters (recipient_pubkey, last_seq)
+            SELECT recipient_pubkey, MAX(seq)
+            FROM mailboxes
+            GROUP BY recipient_pubkey
+            ON CONFLICT(recipient_pubkey) DO UPDATE SET
+                last_seq = MAX(mailbox_seq_counters.last_seq, excluded.last_seq)
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        // 2. Clear lingering `expires_at` on legacy tombstones so `fetch_envelopes` never filters them out.
+        sqlx::query("UPDATE envelopes SET expires_at = NULL WHERE is_tombstone = 1 AND expires_at IS NOT NULL")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -293,6 +319,16 @@ impl NodeStorage {
     // -------------------------------------------------------------------------
 
     pub async fn put_guild_config(&self, config: &GuildConfig) -> Result<(), NodeError> {
+        self.put_guild_config_checked(config, None).await
+    }
+
+    /// Atomically persists a `GuildConfig` inside `BEGIN IMMEDIATE`, optionally enforcing
+    /// `max_guilds` for genesis inserts without a TOCTOU race.
+    pub async fn put_guild_config_checked(
+        &self,
+        config: &GuildConfig,
+        enforce_max_guilds: Option<u32>,
+    ) -> Result<(), NodeError> {
         let hash = config.config_hash()?;
         let raw = postcard::to_allocvec(config)
             .map_err(|e| NodeError::Proto(rune_proto::ProtoError::Serialization(e.to_string())))?;
@@ -300,6 +336,28 @@ impl NodeStorage {
 
         let mut tx = self.begin_immediate().await?;
         Self::ensure_not_tombstoned_tx(&mut tx, &config.signed_by).await?;
+
+        if let Some(max_guilds) = enforce_max_guilds
+            && config.version == 1
+        {
+            let already_exists: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM guild_configs WHERE guild_id = ?1 LIMIT 1",
+            )
+            .bind(config.guild_id.0.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if already_exists.is_none() {
+                let count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(DISTINCT guild_id) FROM guild_configs")
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if (count.max(0) as u64) >= u64::from(max_guilds) {
+                    return Err(NodeError::QuotaExceeded(format!(
+                        "node reached max_guilds limit ({max_guilds})"
+                    )));
+                }
+            }
+        }
 
         sqlx::query(
             r#"
@@ -497,7 +555,8 @@ impl NodeStorage {
     }
 
     /// Physically shreds ciphertexts of all expired TTL envelopes while preserving `envelope_hash`
-    /// so the guild's hash chain remains unbroken!
+    /// so the guild's hash chain remains unbroken, and clears `expires_at = NULL` so tombstones
+    /// are no longer repeatedly filtered as expired rows!
     pub async fn purge_expired_envelopes(&self, now: i64) -> Result<u64, NodeError> {
         let empty: &[u8] = &[];
         let res = sqlx::query(
@@ -506,6 +565,7 @@ impl NodeStorage {
             SET ciphertext = ?1,
                 kind = ?2,
                 is_tombstone = 1,
+                expires_at = NULL,
                 deleted_at = ?3
             WHERE expires_at IS NOT NULL AND expires_at <= ?3 AND is_tombstone = 0
             "#,
@@ -629,7 +689,44 @@ impl NodeStorage {
         raw_group_info: &[u8],
         now: i64,
     ) -> Result<(), NodeError> {
+        self.put_mls_group_info_checked(guild_id, epoch, raw_group_info, false, now)
+            .await
+    }
+
+    /// Atomically updates `mls_group_info` inside `BEGIN IMMEDIATE`.
+    /// When `require_strict_plus_one == true` (e.g. Public External Commit joiners), atomically
+    /// verifies `epoch == current_epoch + 1` to eliminate TOCTOU races and `u64::MAX` epoch poisoning!
+    pub async fn put_mls_group_info_checked(
+        &self,
+        guild_id: &GuildId,
+        epoch: u64,
+        raw_group_info: &[u8],
+        require_strict_plus_one: bool,
+        now: i64,
+    ) -> Result<(), NodeError> {
         let epoch_i64 = u64_to_i64(epoch, "mls_group_info.epoch")?;
+        let mut tx = self.begin_immediate().await?;
+        let current: Option<(i64,)> = sqlx::query_as(
+            "SELECT epoch FROM mls_group_info WHERE guild_id = ?1",
+        )
+        .bind(guild_id.0.as_bytes().as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some((cur_i64,)) = current {
+            let cur_epoch = cur_i64.max(0) as u64;
+            if require_strict_plus_one {
+                if epoch != cur_epoch.saturating_add(1) {
+                    return Err(NodeError::Forbidden(
+                        "public External Commit GroupInfo must advance epoch by +1".into(),
+                    ));
+                }
+            } else if epoch < cur_epoch {
+                tx.commit().await?;
+                return Ok(());
+            }
+        }
+
         sqlx::query(
             r#"
             INSERT INTO mls_group_info (guild_id, epoch, raw_group_info, updated_at)
@@ -645,8 +742,9 @@ impl NodeStorage {
         .bind(epoch_i64)
         .bind(raw_group_info)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -748,189 +846,218 @@ impl NodeStorage {
             });
         }
 
-        // Verify BLAKE3 integrity BEFORE taking locks or mutating anything!
-        if Hash32::blake3(ciphertext) != blob_id.0 {
-            return Err(NodeError::BlobHashMismatch);
-        }
+        // Verify BLAKE3 integrity AND write blob to disk on a blocking thread BEFORE opening
+        // `BEGIN IMMEDIATE`, so slow disk I/O / `fsync` never stalls Tokio workers or causes SQLITE_BUSY!
+        let bid_copy = *blob_id;
+        let data_vec = ciphertext.to_vec();
+        let blobs_for_write = self.blobs.clone();
+        let existed_before = tokio::task::spawn_blocking(move || -> Result<bool, NodeError> {
+            if Hash32::blake3(&data_vec) != bid_copy.0 {
+                return Err(NodeError::BlobHashMismatch);
+            }
+            let existed = blobs_for_write.exists(&bid_copy);
+            blobs_for_write.put(&bid_copy, &data_vec)?;
+            Ok(existed)
+        })
+        .await
+        .map_err(|e| NodeError::Io(std::io::Error::other(e.to_string())))??;
 
         let _guard = self.blob_write_lock.lock().await;
         let mut unreferenced_to_delete: Vec<BlobId> = Vec::new();
 
-        let mut tx = self.begin_immediate().await?;
-        Self::ensure_not_tombstoned_tx(&mut tx, uploader).await?;
+        let tx_res: Result<(), NodeError> = (async {
+            let mut tx = self.begin_immediate().await?;
+            Self::ensure_not_tombstoned_tx(&mut tx, uploader).await?;
 
-        // 1. Evict expired unpinned blobs.
-        let expired: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-            r#"
-            SELECT blob_id, guild_id FROM blobs
-            WHERE is_pinned = 0 AND expires_at IS NOT NULL AND expires_at <= ?1
-            "#,
-        )
-        .bind(now)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (bid_b, gid_b) in expired {
-            let bid = BlobId(bytes_to_hash32(&bid_b)?);
-            let gid = GuildId(bytes_to_pk(&gid_b)?);
-            if delete_blob_row_tx(&mut tx, &gid, &bid).await? {
-                unreferenced_to_delete.push(bid);
+            // 1. Evict expired unpinned blobs.
+            let expired: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+                r#"
+                SELECT blob_id, guild_id FROM blobs
+                WHERE is_pinned = 0 AND expires_at IS NOT NULL AND expires_at <= ?1
+                "#,
+            )
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (bid_b, gid_b) in expired {
+                let bid = BlobId(bytes_to_hash32(&bid_b)?);
+                let gid = GuildId(bytes_to_pk(&gid_b)?);
+                if delete_blob_row_tx(&mut tx, &gid, &bid).await? {
+                    unreferenced_to_delete.push(bid);
+                }
             }
-        }
 
-        // 2. Enforce per-guild blob quota for non-owners (FIFO eviction within guild).
-        let already_in_guild: bool = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM blobs WHERE blob_id = ?1 AND guild_id = ?2",
-        )
-        .bind(blob_id.0.as_bytes().as_slice())
-        .bind(guild_id.0.as_bytes().as_slice())
-        .fetch_one(&mut *tx)
-        .await?
-            > 0;
-
-        let already_on_disk: bool =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM blobs WHERE blob_id = ?1")
-                .bind(blob_id.0.as_bytes().as_slice())
-                .fetch_one(&mut *tx)
-                .await?
+            // 2. Enforce per-guild blob quota for non-owners (FIFO eviction within guild).
+            let already_in_guild: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM blobs WHERE blob_id = ?1 AND guild_id = ?2",
+            )
+            .bind(blob_id.0.as_bytes().as_slice())
+            .bind(guild_id.0.as_bytes().as_slice())
+            .fetch_one(&mut *tx)
+            .await?
                 > 0;
 
-        let added_guild_bytes = if already_in_guild { 0 } else { size };
-        let added_disk_bytes = if already_on_disk { 0 } else { size };
+            let already_on_disk: bool =
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM blobs WHERE blob_id = ?1")
+                    .bind(blob_id.0.as_bytes().as_slice())
+                    .fetch_one(&mut *tx)
+                    .await?
+                    > 0;
 
-        if !is_owner && added_guild_bytes > 0 {
-            let max_guild_bytes = cfg.storage.max_guild_blobs_mb.saturating_mul(1024 * 1024);
-            if added_guild_bytes > max_guild_bytes {
-                return Err(NodeError::QuotaExceeded(format!(
-                    "blob size {size} exceeds guild blob quota {max_guild_bytes}"
-                )));
-            }
-            loop {
-                let used: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(SUM(size_bytes), 0) FROM blobs WHERE guild_id = ?1",
-                )
-                .bind(guild_id.0.as_bytes().as_slice())
-                .fetch_one(&mut *tx)
-                .await?;
-                if (used.max(0) as u64).saturating_add(added_guild_bytes) <= max_guild_bytes {
-                    break;
+            let added_guild_bytes = if already_in_guild { 0 } else { size };
+            let added_disk_bytes = if already_on_disk { 0 } else { size };
+
+            if !is_owner && added_guild_bytes > 0 {
+                let max_guild_bytes = cfg.storage.max_guild_blobs_mb.saturating_mul(1024 * 1024);
+                if added_guild_bytes > max_guild_bytes {
+                    return Err(NodeError::QuotaExceeded(format!(
+                        "blob size {size} exceeds guild blob quota {max_guild_bytes}"
+                    )));
                 }
-                let oldest: Option<(Vec<u8>,)> = sqlx::query_as(
-                    r#"
-                    SELECT blob_id FROM blobs
-                    WHERE guild_id = ?1 AND is_pinned = 0
-                    ORDER BY created_at ASC, rowid ASC
-                    LIMIT 1
-                    "#,
-                )
-                .bind(guild_id.0.as_bytes().as_slice())
-                .fetch_optional(&mut *tx)
-                .await?;
-                match oldest {
-                    Some((bid_b,)) => {
-                        let bid = BlobId(bytes_to_hash32(&bid_b)?);
-                        if delete_blob_row_tx(&mut tx, guild_id, &bid).await? {
-                            unreferenced_to_delete.push(bid);
+                loop {
+                    let used: i64 = sqlx::query_scalar(
+                        "SELECT COALESCE(SUM(size_bytes), 0) FROM blobs WHERE guild_id = ?1",
+                    )
+                    .bind(guild_id.0.as_bytes().as_slice())
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if (used.max(0) as u64).saturating_add(added_guild_bytes) <= max_guild_bytes {
+                        break;
+                    }
+                    let oldest: Option<(Vec<u8>,)> = sqlx::query_as(
+                        r#"
+                        SELECT blob_id FROM blobs
+                        WHERE guild_id = ?1 AND is_pinned = 0
+                        ORDER BY created_at ASC, rowid ASC
+                        LIMIT 1
+                        "#,
+                    )
+                    .bind(guild_id.0.as_bytes().as_slice())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match oldest {
+                        Some((bid_b,)) => {
+                            let bid = BlobId(bytes_to_hash32(&bid_b)?);
+                            if delete_blob_row_tx(&mut tx, guild_id, &bid).await? {
+                                unreferenced_to_delete.push(bid);
+                            }
+                        }
+                        None => {
+                            return Err(NodeError::QuotaExceeded(
+                                "guild blob quota exhausted by pinned blobs".into(),
+                            ));
                         }
                     }
-                    None => {
-                        return Err(NodeError::QuotaExceeded(
-                            "guild blob quota exhausted by pinned blobs".into(),
-                        ));
-                    }
                 }
             }
-        }
 
-        // 3. Enforce global disk cap (distinct blobs + vaults + envelopes + mailboxes) via FIFO eviction of unpinned blobs.
-        let max_disk = cfg.limits.max_disk_bytes.as_bytes();
-        if added_disk_bytes > 0 {
-            loop {
-                let used = total_tracked_disk_bytes_tx(&mut tx).await?;
-                if used.saturating_add(added_disk_bytes) <= max_disk {
-                    break;
-                }
-                let oldest: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-                    r#"
-                    SELECT blob_id, guild_id FROM blobs
-                    WHERE is_pinned = 0
-                    ORDER BY created_at ASC, rowid ASC
-                    LIMIT 1
-                    "#,
-                )
-                .fetch_optional(&mut *tx)
-                .await?;
-                match oldest {
-                    Some((bid_b, gid_b)) => {
-                        let bid = BlobId(bytes_to_hash32(&bid_b)?);
-                        let gid = GuildId(bytes_to_pk(&gid_b)?);
-                        if delete_blob_row_tx(&mut tx, &gid, &bid).await? {
-                            unreferenced_to_delete.push(bid);
+            // 3. Enforce global disk cap (distinct blobs + vaults + envelopes + mailboxes) via FIFO eviction of unpinned blobs.
+            let max_disk = cfg.limits.max_disk_bytes.as_bytes();
+            if added_disk_bytes > 0 {
+                loop {
+                    let used = total_tracked_disk_bytes_tx(&mut tx).await?;
+                    if used.saturating_add(added_disk_bytes) <= max_disk {
+                        break;
+                    }
+                    let oldest: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+                        r#"
+                        SELECT blob_id, guild_id FROM blobs
+                        WHERE is_pinned = 0
+                        ORDER BY created_at ASC, rowid ASC
+                        LIMIT 1
+                        "#,
+                    )
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match oldest {
+                        Some((bid_b, gid_b)) => {
+                            let bid = BlobId(bytes_to_hash32(&bid_b)?);
+                            let gid = GuildId(bytes_to_pk(&gid_b)?);
+                            if delete_blob_row_tx(&mut tx, &gid, &bid).await? {
+                                unreferenced_to_delete.push(bid);
+                            }
+                        }
+                        None => {
+                            return Err(NodeError::QuotaExceeded(
+                                "node global disk cap exhausted by pinned blobs/vaults".into(),
+                            ));
                         }
                     }
-                    None => {
-                        return Err(NodeError::QuotaExceeded(
-                            "node global disk cap exhausted by pinned blobs/vaults".into(),
-                        ));
-                    }
                 }
             }
-        }
 
-        // 4. Write encrypted file atomically BEFORE committing DB metadata.
-        let existed_before = self.blobs.exists(blob_id);
-        self.blobs.put(blob_id, ciphertext)?;
+            let expires_at = if is_owner || cfg.storage.blob_ttl_days == 0 {
+                None
+            } else {
+                Some(now.saturating_add(i64::from(cfg.storage.blob_ttl_days) * 86_400))
+            };
 
-        let expires_at = if is_owner || cfg.storage.blob_ttl_days == 0 {
-            None
-        } else {
-            Some(now.saturating_add(i64::from(cfg.storage.blob_ttl_days) * 86_400))
-        };
+            sqlx::query(
+                r#"
+                INSERT INTO blobs (blob_id, guild_id, uploader_pubkey, size_bytes, is_pinned, created_at, expires_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(blob_id, guild_id) DO UPDATE SET
+                    is_pinned = MAX(blobs.is_pinned, excluded.is_pinned),
+                    expires_at = CASE
+                        WHEN excluded.expires_at IS NULL THEN NULL
+                        WHEN blobs.expires_at IS NULL THEN NULL
+                        ELSE MAX(blobs.expires_at, excluded.expires_at)
+                    END
+                "#,
+            )
+            .bind(blob_id.0.as_bytes().as_slice())
+            .bind(guild_id.0.as_bytes().as_slice())
+            .bind(uploader.0.as_bytes().as_slice())
+            .bind(size_i64)
+            .bind(i64::from(is_owner))
+            .bind(now)
+            .bind(expires_at)
+            .execute(&mut *tx)
+            .await?;
 
-        let insert_res = sqlx::query(
-            r#"
-            INSERT INTO blobs (blob_id, guild_id, uploader_pubkey, size_bytes, is_pinned, created_at, expires_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-            ON CONFLICT(blob_id, guild_id) DO UPDATE SET
-                is_pinned = MAX(blobs.is_pinned, excluded.is_pinned),
-                expires_at = CASE
-                    WHEN excluded.expires_at IS NULL THEN NULL
-                    WHEN blobs.expires_at IS NULL THEN NULL
-                    ELSE MAX(blobs.expires_at, excluded.expires_at)
-                END
-            "#,
-        )
-        .bind(blob_id.0.as_bytes().as_slice())
-        .bind(guild_id.0.as_bytes().as_slice())
-        .bind(uploader.0.as_bytes().as_slice())
-        .bind(size_i64)
-        .bind(i64::from(is_owner))
-        .bind(now)
-        .bind(expires_at)
-        .execute(&mut *tx)
+            tx.commit().await?;
+            Ok(())
+        })
         .await;
 
-        if let Err(err) = insert_res {
+        if let Err(err) = tx_res {
             if !existed_before {
-                let _ = self.blobs.delete(blob_id);
+                let blobs = self.blobs.clone();
+                let bid = *blob_id;
+                let _ = tokio::task::spawn_blocking(move || blobs.delete(&bid)).await;
             }
-            return Err(err.into());
+            return Err(err);
         }
 
-        if let Err(err) = tx.commit().await {
-            if !existed_before {
-                let _ = self.blobs.delete(blob_id);
-            }
-            return Err(err.into());
-        }
-
-        // Delete unreferenced evicted blob files only AFTER commit succeeds (skip newly stored blob_id).
-        for evicted_id in unreferenced_to_delete {
-            if evicted_id != *blob_id {
-                let _ = self.blobs.delete(&evicted_id);
-            }
+        // Delete unreferenced evicted blob files on a blocking thread AFTER commit succeeds.
+        if !unreferenced_to_delete.is_empty() {
+            let blobs = self.blobs.clone();
+            let keep_bid = *blob_id;
+            let _ = tokio::task::spawn_blocking(move || {
+                for evicted_id in unreferenced_to_delete {
+                    if evicted_id != keep_bid {
+                        let _ = blobs.delete(&evicted_id);
+                    }
+                }
+            })
+            .await;
         }
 
         Ok(())
+    }
+
+    /// Returns all `GuildId`s currently referencing `blob_id` (used for guild membership/ban IDOR checks).
+    pub async fn list_blob_guilds(&self, blob_id: &BlobId) -> Result<Vec<GuildId>, NodeError> {
+        let rows: Vec<(Vec<u8>,)> =
+            sqlx::query_as("SELECT guild_id FROM blobs WHERE blob_id = ?1")
+                .bind(blob_id.0.as_bytes().as_slice())
+                .fetch_all(&self.pool)
+                .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (gid_b,) in rows {
+            out.push(GuildId(bytes_to_pk(&gid_b)?));
+        }
+        Ok(out)
     }
 
     pub async fn load_blob(&self, blob_id: &BlobId) -> Result<Vec<u8>, NodeError> {
@@ -974,7 +1101,11 @@ impl NodeStorage {
         tx.commit().await?;
 
         if remaining == 0 {
-            self.blobs.delete(blob_id)?;
+            let blobs = self.blobs.clone();
+            let bid = *blob_id;
+            tokio::task::spawn_blocking(move || blobs.delete(&bid))
+                .await
+                .map_err(|e| NodeError::Io(std::io::Error::other(e.to_string())))??;
         }
         Ok(res.rows_affected() > 0)
     }
@@ -1004,8 +1135,14 @@ impl NodeStorage {
         }
         tx.commit().await?;
 
-        for bid in files_to_delete {
-            let _ = self.blobs.delete(&bid);
+        if !files_to_delete.is_empty() {
+            let blobs = self.blobs.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for bid in files_to_delete {
+                    let _ = blobs.delete(&bid);
+                }
+            })
+            .await;
         }
         Ok(evicted_count)
     }
@@ -1026,14 +1163,28 @@ impl NodeStorage {
         Self::ensure_not_tombstoned_tx(&mut tx, recipient).await?;
         Self::ensure_not_tombstoned_tx(&mut tx, sender).await?;
 
-        let last_seq: Option<i64> = sqlx::query_scalar(
+        // Strictly monotonic sequence counter that NEVER resets to 1 after `purge_mailbox`!
+        let counter_seq: Option<i64> = sqlx::query_scalar(
+            "SELECT last_seq FROM mailbox_seq_counters WHERE recipient_pubkey = ?1",
+        )
+        .bind(recipient.0.as_bytes().as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let existing_max: Option<i64> = sqlx::query_scalar(
             "SELECT MAX(seq) FROM mailboxes WHERE recipient_pubkey = ?1",
         )
         .bind(recipient.0.as_bytes().as_slice())
         .fetch_one(&mut *tx)
         .await?;
 
-        let next_seq = last_seq.map(|s| (s as u64) + 1).unwrap_or(1);
+        let base_seq = counter_seq
+            .unwrap_or(0)
+            .max(existing_max.unwrap_or(0))
+            .max(0) as u64;
+        let next_seq = base_seq
+            .checked_add(1)
+            .ok_or_else(|| NodeError::Conflict("mailbox seq overflow".into()))?;
         let next_seq_i64 = u64_to_i64(next_seq, "mailbox.seq")?;
 
         sqlx::query(
@@ -1051,6 +1202,19 @@ impl NodeStorage {
         .execute(&mut *tx)
         .await
         .map_err(map_unique_conflict)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO mailbox_seq_counters (recipient_pubkey, last_seq)
+            VALUES (?1, ?2)
+            ON CONFLICT(recipient_pubkey) DO UPDATE SET
+                last_seq = MAX(mailbox_seq_counters.last_seq, excluded.last_seq)
+            "#,
+        )
+        .bind(recipient.0.as_bytes().as_slice())
+        .bind(next_seq_i64)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         Ok(next_seq)
@@ -1096,10 +1260,27 @@ impl NodeStorage {
     }
 
     pub async fn purge_mailbox(&self, recipient: &RuneId) -> Result<u64, NodeError> {
+        let mut tx = self.begin_immediate().await?;
+        // Atomically snapshot `MAX(seq)` into `mailbox_seq_counters` BEFORE deleting rows so
+        // upgraded DBs or concurrent purges NEVER reset `mailboxes.seq` back to 1!
+        sqlx::query(
+            r#"
+            INSERT INTO mailbox_seq_counters (recipient_pubkey, last_seq)
+            SELECT ?1, COALESCE(MAX(seq), 0)
+            FROM mailboxes
+            WHERE recipient_pubkey = ?1
+            ON CONFLICT(recipient_pubkey) DO UPDATE SET
+                last_seq = MAX(mailbox_seq_counters.last_seq, excluded.last_seq)
+            "#,
+        )
+        .bind(recipient.0.as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await?;
         let res = sqlx::query("DELETE FROM mailboxes WHERE recipient_pubkey = ?1")
             .bind(recipient.0.as_bytes().as_slice())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected())
     }
 

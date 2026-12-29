@@ -48,7 +48,6 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     { bit: GROUP_PERM.KICK, label: t('permKick') },
     { bit: GROUP_PERM.EDIT_META, label: t('permEditMeta') },
     { bit: GROUP_PERM.DELETE_ANY, label: t('permDeleteAny') },
-    { bit: GROUP_PERM.DOWNGRADE_PRIVACY, label: t('permDowngrade') },
   ];
 
   if (mode === 'group' && groupChat) {

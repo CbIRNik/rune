@@ -355,6 +355,24 @@ impl DaemonStorage {
             );
             "#,
             r#"
+            CREATE TABLE IF NOT EXISTS pending_secret_inbox (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id    BLOB NOT NULL REFERENCES profiles(profile_id) ON DELETE CASCADE,
+                wire_payload  BLOB NOT NULL,
+                received_at   INTEGER NOT NULL
+            );
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS dm_ratchets (
+                profile_id    BLOB NOT NULL REFERENCES profiles(profile_id) ON DELETE CASCADE,
+                scope_key     TEXT NOT NULL,
+                nonce         BLOB NOT NULL,
+                ciphertext    BLOB NOT NULL,
+                updated_at    INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, scope_key)
+            );
+            "#,
+            r#"
             CREATE INDEX IF NOT EXISTS idx_cached_envelopes_msg_id
                 ON cached_envelopes (profile_id, guild_id, msg_id);
             "#,
@@ -777,6 +795,35 @@ impl DaemonStorage {
     }
 
     /// Updates ciphertext and sets `edited_at` strictly for the original author (`sender_pubkey`)
+    /// in `secret_messages` while preserving original `created_at`.
+    pub async fn update_secret_message_edit(
+        &self,
+        profile_id: Uuid,
+        msg_id: &MessageId,
+        sender_pubkey: &RuneId,
+        nonce: &[u8; 24],
+        ciphertext: &[u8],
+        edited_at: i64,
+    ) -> Result<bool, DaemonError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE secret_messages
+            SET nonce = ?1, ciphertext = ?2, edited_at = ?3
+            WHERE profile_id = ?4 AND msg_id = ?5 AND sender_pubkey = ?6 AND is_deleted = 0
+            "#,
+        )
+        .bind(nonce.as_slice())
+        .bind(ciphertext)
+        .bind(edited_at)
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(msg_id.0.as_bytes().as_slice())
+        .bind(sender_pubkey.0.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Updates ciphertext and sets `edited_at` strictly for the original author (`sender_pubkey`)
     /// while preserving original `created_at`.
     pub async fn update_message_edit(
         &self,
@@ -871,8 +918,8 @@ impl DaemonStorage {
                            nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
                     FROM messages
                     WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
-                      AND is_deleted = 0 AND created_at < ?4
-                    ORDER BY created_at DESC
+                      AND is_deleted = 0 AND created_at <= ?4
+                    ORDER BY created_at DESC, rowid DESC
                     LIMIT ?5
                     "#,
                 )
@@ -892,7 +939,7 @@ impl DaemonStorage {
                     FROM messages
                     WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
                       AND is_deleted = 0
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC, rowid DESC
                     LIMIT ?4
                     "#,
                 )
@@ -910,8 +957,8 @@ impl DaemonStorage {
                            nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
                     FROM messages
                     WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
-                      AND created_at < ?4
-                    ORDER BY created_at ASC
+                      AND created_at <= ?4
+                    ORDER BY created_at ASC, rowid ASC
                     "#,
                 )
                 .bind(profile_id.as_bytes().as_slice())
@@ -928,7 +975,7 @@ impl DaemonStorage {
                            nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
                     FROM messages
                     WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
-                    ORDER BY created_at ASC
+                    ORDER BY created_at ASC, rowid ASC
                     "#,
                 )
                 .bind(profile_id.as_bytes().as_slice())
@@ -954,7 +1001,7 @@ impl DaemonStorage {
                    nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
             FROM messages
             WHERE profile_id = ?1 AND is_deleted = 0
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, rowid DESC
             "#,
         )
         .bind(profile_id.as_bytes().as_slice())
@@ -964,6 +1011,209 @@ impl DaemonStorage {
     }
 
     pub async fn list_secret_messages(
+        &self,
+        profile_id: Uuid,
+        scope_id: &str,
+        channel_id: &ChannelId,
+    ) -> Result<Vec<StoredEncryptedMessage>, DaemonError> {
+        self.list_secret_messages_page(profile_id, scope_id, channel_id, None, None)
+            .await
+    }
+
+    pub async fn list_secret_messages_page(
+        &self,
+        profile_id: Uuid,
+        scope_id: &str,
+        channel_id: &ChannelId,
+        limit: Option<u32>,
+        before_ts: Option<i64>,
+    ) -> Result<Vec<StoredEncryptedMessage>, DaemonError> {
+        let mut rows = match (limit, before_ts) {
+            (Some(lim), Some(bts)) => {
+                sqlx::query(
+                    r#"
+                    SELECT msg_id, scope_id, channel_id, sender_pubkey,
+                           nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+                    FROM secret_messages
+                    WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
+                      AND is_deleted = 0 AND created_at <= ?4
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?5
+                    "#,
+                )
+                .bind(profile_id.as_bytes().as_slice())
+                .bind(scope_id)
+                .bind(channel_id.0.as_bytes().as_slice())
+                .bind(bts)
+                .bind(i64::from(lim.min(1000)))
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (Some(lim), None) => {
+                sqlx::query(
+                    r#"
+                    SELECT msg_id, scope_id, channel_id, sender_pubkey,
+                           nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+                    FROM secret_messages
+                    WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
+                      AND is_deleted = 0
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?4
+                    "#,
+                )
+                .bind(profile_id.as_bytes().as_slice())
+                .bind(scope_id)
+                .bind(channel_id.0.as_bytes().as_slice())
+                .bind(i64::from(lim.min(1000)))
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, Some(bts)) => {
+                sqlx::query(
+                    r#"
+                    SELECT msg_id, scope_id, channel_id, sender_pubkey,
+                           nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+                    FROM secret_messages
+                    WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
+                      AND created_at <= ?4
+                    ORDER BY created_at ASC, rowid ASC
+                    "#,
+                )
+                .bind(profile_id.as_bytes().as_slice())
+                .bind(scope_id)
+                .bind(channel_id.0.as_bytes().as_slice())
+                .bind(bts)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (None, None) => {
+                sqlx::query(
+                    r#"
+                    SELECT msg_id, scope_id, channel_id, sender_pubkey,
+                           nonce, ciphertext, created_at, edited_at, is_deleted, expires_at
+                    FROM secret_messages
+                    WHERE profile_id = ?1 AND scope_id = ?2 AND channel_id = ?3
+                    ORDER BY created_at ASC, rowid ASC
+                    "#,
+                )
+                .bind(profile_id.as_bytes().as_slice())
+                .bind(scope_id)
+                .bind(channel_id.0.as_bytes().as_slice())
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        if limit.is_some() {
+            rows.reverse();
+        }
+        rows.into_iter().map(row_to_secret_message).collect()
+    }
+
+    /// Persists an already-E2EE-sealed incoming `Secret` packet while the local Secret layer is locked
+    /// so auto-lock or app restart never permanently loses incoming Secret messages!
+    pub async fn enqueue_pending_secret_inbox(
+        &self,
+        profile_id: Uuid,
+        wire_payload: &[u8],
+        received_at: i64,
+    ) -> Result<(), DaemonError> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pending_secret_inbox WHERE profile_id = ?1",
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .fetch_one(&self.pool)
+        .await?;
+        if count >= 512 {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO pending_secret_inbox (profile_id, wire_payload, received_at) VALUES (?1, ?2, ?3)",
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(wire_payload)
+        .bind(received_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Drains all persisted sealed incoming `Secret` packets atomically once the Secret layer unlocks.
+    pub async fn drain_pending_secret_inbox(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<Vec<Vec<u8>>, DaemonError> {
+        let mut tx = self.begin_immediate().await?;
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT wire_payload FROM pending_secret_inbox WHERE profile_id = ?1 ORDER BY id ASC",
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        if !rows.is_empty() {
+            sqlx::query("DELETE FROM pending_secret_inbox WHERE profile_id = ?1")
+                .bind(profile_id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(rows.into_iter().map(|(b,)| b).collect())
+    }
+
+    /// Persists an encrypted Double Ratchet DM session state under the profile DEK or SecretLayerKey.
+    pub async fn save_dm_ratchet(
+        &self,
+        profile_id: Uuid,
+        scope_key: &str,
+        nonce: &[u8; 24],
+        ciphertext: &[u8],
+        updated_at: i64,
+    ) -> Result<(), DaemonError> {
+        sqlx::query(
+            r#"
+            INSERT INTO dm_ratchets (profile_id, scope_key, nonce, ciphertext, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(profile_id, scope_key) DO UPDATE SET
+                nonce = excluded.nonce,
+                ciphertext = excluded.ciphertext,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(scope_key)
+        .bind(nonce.as_slice())
+        .bind(ciphertext)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_dm_ratchet(
+        &self,
+        profile_id: Uuid,
+        scope_key: &str,
+    ) -> Result<Option<([u8; 24], Vec<u8>)>, DaemonError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT nonce, ciphertext FROM dm_ratchets WHERE profile_id = ?1 AND scope_key = ?2",
+        )
+        .bind(profile_id.as_bytes().as_slice())
+        .bind(scope_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((n, c)) => {
+                let nonce: [u8; 24] = n
+                    .try_into()
+                    .map_err(|_| DaemonError::InvalidState("invalid dm_ratchet nonce".into()))?;
+                Ok(Some((nonce, c)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists legacy `secret_messages` (deprecated helper retained for internal callers).
+    #[allow(dead_code)]
+    async fn _list_secret_messages_legacy(
         &self,
         profile_id: Uuid,
         scope_id: &str,
@@ -1623,7 +1873,15 @@ impl DaemonStorage {
                 .bind(pid)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM pending_secret_inbox WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query("DELETE FROM outbox WHERE profile_id = ?1 AND privacy_level = 2")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM dm_ratchets WHERE profile_id = ?1 AND scope_key LIKE 'secret:%'")
                 .bind(pid)
                 .execute(&mut *tx)
                 .await?;
@@ -1642,6 +1900,27 @@ impl DaemonStorage {
                 .bind(pid)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM dm_ratchets WHERE profile_id = ?1 AND scope_key LIKE 'shadow:%'")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // When wiping BOTH secret and shadow (default Duress policy), also clear receipts,
+        // group_configs, and mls_state so sensitive secret/shadow chat/group metadata never leaks!
+        if target.secret_local && target.shadow_local {
+            sqlx::query("DELETE FROM receipts WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM group_configs WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM mls_state WHERE profile_id = ?1")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
         }
 
         if target.common_local {
@@ -1650,6 +1929,10 @@ impl DaemonStorage {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM outbox WHERE profile_id = ?1 AND privacy_level = 0")
+                .bind(pid)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM dm_ratchets WHERE profile_id = ?1")
                 .bind(pid)
                 .execute(&mut *tx)
                 .await?;
@@ -1699,8 +1982,21 @@ impl DaemonStorage {
                 .await?;
         }
 
+        // Scrub biometric flag on wipe so OS keychain cannot auto-unlock a wiped profile.
+        sqlx::query("UPDATE profiles SET biometric_enabled = 0 WHERE profile_id = ?1")
+            .bind(pid)
+            .execute(&mut *tx)
+            .await?;
+
         tx.commit().await?;
         self.reclaim_deleted_pages().await?;
+        // Overwrite & remove pre-update SQLite backups (`daemon.db.pre-*.bak`) so wiped data
+        // cannot be recovered from older update snapshots on disk!
+        let db_path = self.db_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            rune_updater::apply::purge_database_backups(&db_path)
+        })
+        .await;
         Ok(())
     }
 
@@ -1716,6 +2012,11 @@ impl DaemonStorage {
 
         if res.rows_affected() > 0 {
             self.reclaim_deleted_pages().await?;
+            let db_path = self.db_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                rune_updater::apply::purge_database_backups(&db_path)
+            })
+            .await;
             Ok(true)
         } else {
             Ok(false)
@@ -1727,9 +2028,18 @@ impl DaemonStorage {
             .execute(&self.pool)
             .await?;
         sqlx::query("VACUUM;").execute(&self.pool).await?;
-        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
-            .execute(&self.pool)
-            .await?;
+        // Retry TRUNCATE checkpoint briefly until `busy == 0` so WAL frames are truly truncated!
+        for attempt in 0..5 {
+            let row: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE);")
+                .fetch_one(&self.pool)
+                .await?;
+            if row.0 == 0 {
+                break;
+            }
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         Ok(())
     }
 

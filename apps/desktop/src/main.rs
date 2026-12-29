@@ -352,7 +352,7 @@ async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> R
             headers.insert(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(
-                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: data: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
                 ),
             );
             resp
@@ -466,7 +466,14 @@ async fn start_services(
     let (apply_tx, mut apply_rx) = tokio::sync::mpsc::channel::<String>(2);
     let mut raw_engine = DaemonEngine::new(storage, KdfParams::production(), p2p_bind);
     raw_engine.updater_mut().set_apply_shutdown_tx(apply_tx);
+    let biometric_wipe_rx = raw_engine.subscribe_events();
     let engine = Arc::new(Mutex::new(raw_engine));
+
+    // Automatically purge OS Keychain biometric entries on `LocalProfileDeleted` & `AccountWiped`
+    // (seeds existing profiles & biometric enrollments synchronously before IPC starts).
+    tasks.push(
+        biometric::spawn_biometric_wipe_cleanup(Arc::clone(&engine), biometric_wipe_rx).await,
+    );
 
     // When `ApplyUpdate` spawns the detached `rune apply-update` helper, give the IPC response
     // a brief window to flush to the WebView, then cleanly trigger desktop exit for bundle swap.
@@ -790,8 +797,13 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoopBuilder::<DesktopUserEvent>::with_user_event().build();
     let backend = spawn_embedded_backend(data_root, web_root, event_loop.create_proxy())?;
 
+    let allowed_ui_origin = backend.ui_url.trim_end_matches('/').to_string();
     let bootstrap_json = serde_json::to_string(&backend.bootstrap)?;
-    let init_script = format!("window.__RUNE_DESKTOP_IPC__ = {bootstrap_json};");
+    let origin_json = serde_json::to_string(&allowed_ui_origin)?;
+    // Strictly guard master IPC token injection so `about:blank`, `blob:`, or subframes NEVER receive it!
+    let init_script = format!(
+        "(function(){{if(window.top===window&&window.location&&window.location.origin==={origin_json}){{Object.defineProperty(window,'__RUNE_DESKTOP_IPC__',{{value:Object.freeze({bootstrap_json}),configurable:false,writable:false}});}}}})();"
+    );
 
     #[cfg(target_os = "macos")]
     let _menu = init_macos_menu();
@@ -805,7 +817,6 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)?;
 
-    let allowed_ui_origin = backend.ui_url.trim_end_matches('/').to_string();
     let allowed_ui_prefix = format!("{allowed_ui_origin}/");
     let allowed_ui_query = format!("{allowed_ui_origin}?");
     let webview_builder = WebViewBuilder::new()
@@ -815,13 +826,11 @@ fn run_desktop_gui() -> Result<(), Box<dyn std::error::Error>> {
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(&init_script)
         .with_navigation_handler(move |url| {
-            // Strictly prevent dropped files (`file://`), `data:`, or untrusted origins from
+            // Strictly prevent dropped files (`file://`), `data:`, `blob:`, or untrusted origins from
             // navigating the desktop WebView away from the embedded Rune SPA.
             url == allowed_ui_origin
                 || url.starts_with(&allowed_ui_prefix)
                 || url.starts_with(&allowed_ui_query)
-                || url == "about:blank"
-                || url.starts_with("blob:")
         })
         .with_new_window_req_handler(|url| {
             open_safe_external_url(&url);

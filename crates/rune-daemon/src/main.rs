@@ -78,11 +78,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )));
 
     let mut handles = Vec::new();
+    let mut shared_state: Option<IpcState> = None;
 
     if !cli.no_tcp {
         let (listener, bound_addr) = bind_loopback_tcp(cli.ipc_port).await?;
         let ipc_cfg = IpcConfig::default_for_port(bound_addr.port(), cli.allow_origins.clone());
         let state = IpcState::new(Arc::clone(&engine), token.clone(), ipc_cfg);
+        shared_state = Some(state.clone());
         let router = build_ipc_router(state);
 
         tracing::info!(
@@ -102,7 +104,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (uds_listener, bound_uds) = rune_daemon::ipc::bind_uds_0600(&uds_path)?;
         let mut uds_cfg = IpcConfig::default_for_port(cli.ipc_port, cli.allow_origins.clone());
         uds_cfg.allow_uds_without_host = true;
-        let state = IpcState::new(Arc::clone(&engine), token.clone(), uds_cfg);
+        // Share the single `IpcState` (and single background driver!) when both TCP and UDS are active.
+        let state = match shared_state.as_ref() {
+            Some(base) => base.with_config(uds_cfg),
+            None => IpcState::new(Arc::clone(&engine), token.clone(), uds_cfg),
+        };
         let router = build_ipc_router(state);
 
         tracing::info!(

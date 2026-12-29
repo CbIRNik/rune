@@ -222,6 +222,11 @@ impl GuildKeyPair {
         let sk = SigningKey::from_bytes(&self.secret);
         GuildId(PublicKeyBytes(sk.verifying_key().to_bytes()))
     }
+
+    pub fn sign(&self, message: &[u8]) -> SignatureBytes {
+        let sk = SigningKey::from_bytes(&self.secret);
+        SignatureBytes(sk.sign(message).to_bytes())
+    }
 }
 
 /// Strict Ed25519 signature verification (prevents malleable signatures).

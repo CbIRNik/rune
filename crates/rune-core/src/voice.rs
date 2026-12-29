@@ -88,6 +88,11 @@ impl VoiceRoomTracker {
             if state.session_seq <= prev.session_seq {
                 return Ok(VoiceStateOutcome::StaleIgnored);
             }
+            // Leaving (`active = false`) from a device that no longer owns the active call
+            // MUST NOT evict the newly transferred device (fixes multi-device leave race!).
+            if prev.active && !state.active && prev.device_id != state.device_id {
+                return Ok(VoiceStateOutcome::StaleIgnored);
+            }
             let transferred = prev.active && state.active && prev.device_id != state.device_id;
             self.latest_by_user.insert(state.rune_id, state);
             return Ok(if transferred {
@@ -110,5 +115,32 @@ impl VoiceRoomTracker {
 
     pub fn latest_for_user(&self, user: &RuneId) -> Option<&VoiceState> {
         self.latest_by_user.get(user)
+    }
+
+    /// Marks `(user, device_id)` inactive in `room_id` upon an authoritative relay disconnect or
+    /// room-switch notification from `rune-node`, returning a local `active = false` state snapshot
+    /// for UI notification ONLY if that exact device was actively tracked in `room_id`.
+    /// Never evicts a newer transferred device (`prev.device_id != device_id`) or another room!
+    pub fn mark_disconnected(
+        &mut self,
+        room_id: &str,
+        user: &RuneId,
+        device_id: &rune_proto::DeviceId,
+        timestamp: i64,
+    ) -> Option<VoiceState> {
+        let matches = self.latest_by_user.get(user).is_some_and(|prev| {
+            prev.active && prev.room_id == room_id && &prev.device_id == device_id
+        });
+        if !matches {
+            return None;
+        }
+        let mut st = self.latest_by_user.get(user)?.clone();
+        st.active = false;
+        st.screen_sharing = false;
+        st.timestamp = timestamp;
+        // Keep `prev.session_seq` intact in tracker (do not inflate above real client seqs) so
+        // if the user reconnects quickly they are not rejected as stale.
+        self.latest_by_user.insert(*user, st.clone());
+        Some(st)
     }
 }

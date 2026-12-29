@@ -380,6 +380,7 @@ export interface HydratedMessageWire {
   is_deleted: boolean;
   expires_at?: number | null;
   receipt_status?: WireReceiptStatus | null;
+  read_by?: Array<{ by: string; status: WireReceiptStatus; at: number }>;
 }
 
 export interface WorkspaceSnapshotWire {
@@ -509,7 +510,10 @@ export type ClientCommand =
       target_chat_id: string | null;
       target_guild_id: string | null;
       target_channel_id: string | null;
+      target_group_id?: string | null;
       hide_original_sender: boolean;
+      forwarded_sender_name?: string | null;
+      forwarded_original_time?: string | null;
     }
   | { type: 'join_voice'; room_id: string; muted: boolean; deafened: boolean }
   | {
@@ -791,6 +795,14 @@ export type DaemonEvent =
     }
   | { type: 'file_blob_uploaded'; blob_ref_json: string; size_bytes: number }
   | {
+      type: 'message_forwarded';
+      msg_id: string;
+      forwarded_from: {
+        original_sender: string | null;
+        original_created_at: number;
+      };
+    }
+  | {
       type: 'file_blob_downloaded';
       filename: string | null;
       mime_type: string;
@@ -928,6 +940,7 @@ export class RuneDaemonClient {
   private intentionalDisconnect = false;
   private reconnectTimer: number | null = null;
   private reconnectAttempt = 0;
+  private connectEpoch = 0;
   private eventListeners = new Set<(event: DaemonEvent) => void>();
   private statusListeners = new Set<(status: DaemonConnectionStatus, detail?: string) => void>();
   private status: DaemonConnectionStatus = 'preview';
@@ -998,6 +1011,7 @@ export class RuneDaemonClient {
 
   async connect(config: DaemonConnectionConfig): Promise<IpcHealthResponse> {
     this.disconnect(false);
+    const myEpoch = ++this.connectEpoch;
     this.config = {
       baseUrl: normalizeBaseUrl(config.baseUrl) || DEFAULT_DAEMON_URL,
       token: config.token.trim(),
@@ -1006,6 +1020,9 @@ export class RuneDaemonClient {
 
     try {
       const health = await this.checkHealth(this.config);
+      if (myEpoch !== this.connectEpoch) {
+        return health;
+      }
       if (health.ipc_version !== IPC_PROTOCOL_VERSION) {
         throw new Error(
           `Несовместимая версия протокола: демон v${health.ipc_version}, клиент v${IPC_PROTOCOL_VERSION}`,
@@ -1015,17 +1032,20 @@ export class RuneDaemonClient {
       this.intentionalDisconnect = false;
       this.hasOpenedWsOnce = false;
       this.reconnectAttempt = 0;
-      this.openWebSocket();
+      this.openWebSocket(myEpoch);
       this.setStatus('connected', `v${health.daemon_version}`);
       return health;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Не удалось подключиться к демону';
-      this.setStatus('error', msg);
+      if (myEpoch === this.connectEpoch) {
+        const msg = err instanceof Error ? err.message : 'Не удалось подключиться к демону';
+        this.setStatus('error', msg);
+      }
       throw err;
     }
   }
 
   disconnect(resetToPreview = true): void {
+    this.connectEpoch += 1;
     this.intentionalDisconnect = true;
     this.wsOpen = false;
     if (this.reconnectTimer !== null) {
@@ -1033,37 +1053,62 @@ export class RuneDaemonClient {
       this.reconnectTimer = null;
     }
     if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
       try {
-        this.ws.close(1000, 'client disconnect');
+        old.close(1000, 'client disconnect');
       } catch {
         // Ignore close race.
       }
-      this.ws = null;
     }
     if (resetToPreview) {
       this.setStatus('preview');
     }
   }
 
-  private scheduleWsReconnect(): void {
-    if (this.intentionalDisconnect || this.reconnectTimer !== null || !this.config.token) return;
+  private scheduleWsReconnect(expectedEpoch: number): void {
+    if (
+      this.intentionalDisconnect ||
+      this.reconnectTimer !== null ||
+      !this.config.token ||
+      expectedEpoch !== this.connectEpoch
+    ) {
+      return;
+    }
     const delayMs = Math.min(5000, 500 * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
     this.reconnectAttempt += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.intentionalDisconnect && !this.ws) {
-        this.openWebSocket();
+      if (!this.intentionalDisconnect && !this.ws && expectedEpoch === this.connectEpoch) {
+        this.openWebSocket(expectedEpoch);
       }
     }, delayMs);
   }
 
-  private openWebSocket(): void {
+  private openWebSocket(expectedEpoch = this.connectEpoch): void {
+    if (expectedEpoch !== this.connectEpoch) return;
+    if (this.ws) {
+      const stale = this.ws;
+      this.ws = null;
+      try {
+        stale.close(1000, 'superseded');
+      } catch {
+        // Ignore close race.
+      }
+    }
     const wsUrl = toWsUrl(this.config.baseUrl);
     const socket = new WebSocket(wsUrl, ['rune-ipc.v1', `rune-bearer.${this.config.token}`]);
     this.ws = socket;
 
     socket.onopen = () => {
-      if (this.ws !== socket) return;
+      if (this.ws !== socket || expectedEpoch !== this.connectEpoch) {
+        try {
+          socket.close(1000, 'stale socket');
+        } catch {
+          // Ignore.
+        }
+        return;
+      }
       this.wsOpen = true;
       this.reconnectAttempt = 0;
       const handshake: ClientCommand = {
@@ -1082,6 +1127,7 @@ export class RuneDaemonClient {
     };
 
     socket.onmessage = (evt) => {
+      if (this.ws !== socket || expectedEpoch !== this.connectEpoch) return;
       try {
         const parsed = JSON.parse(String(evt.data)) as DaemonEvent;
         this.emitEvent(parsed);
@@ -1098,11 +1144,33 @@ export class RuneDaemonClient {
       if (this.ws === socket) {
         this.ws = null;
         this.wsOpen = false;
-        if (!this.intentionalDisconnect) {
-          this.scheduleWsReconnect();
+        if (!this.intentionalDisconnect && expectedEpoch === this.connectEpoch) {
+          this.scheduleWsReconnect(expectedEpoch);
         }
       }
     };
+  }
+
+  /** Fetches the MLS-derived 32-byte base64 SFrame media key for a guild/group voice room (if available). */
+  async getVoiceSframeKey(roomId: string): Promise<string | null> {
+    if (!this.isConnected() || !this.config.token) return null;
+    try {
+      const base = normalizeBaseUrl(this.config.baseUrl);
+      const resp = await fetch(
+        `${base}/v1/voice/sframe-key?room_id=${encodeURIComponent(roomId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${this.config.token}` },
+        },
+      );
+      if (!resp.ok) return null;
+      const body = (await resp.json()) as { ok?: boolean; key_b64?: string | null };
+      return body.ok && typeof body.key_b64 === 'string' && body.key_b64.length > 0
+        ? body.key_b64
+        : null;
+    } catch {
+      return null;
+    }
   }
 
   async sendCommand(

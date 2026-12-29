@@ -5,6 +5,7 @@ import {
   VoiceNote,
   WhisperRecipientRef,
 } from '../types/rune';
+import { sanitizeAttachment } from './safeDownload';
 
 /**
  * Invisible sentinel prefix embedded inside the E2EE encrypted message body.
@@ -109,7 +110,7 @@ export function decodeRichMessage(rawBody: string): DecodedRichMessage {
       result.voiceNote = parsed.v;
     }
     if (parsed.a && typeof parsed.a.filename === 'string') {
-      result.attachment = parsed.a;
+      result.attachment = sanitizeAttachment(parsed.a);
     }
     if (Array.isArray(parsed.w)) {
       const valid = parsed.w

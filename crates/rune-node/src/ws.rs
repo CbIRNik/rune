@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rune_proto::{
-    AccountTombstone, CallSignalPacket, Envelope, GuildId, MessageId, RuneId, VoiceState,
+    AccountTombstone, CallSignalPacket, DeviceId, Envelope, GuildId, MessageId, RuneId, VoiceState,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast};
@@ -58,6 +58,14 @@ pub enum NodePushEvent {
     /// Live RAM-only voice room state update pushed to room and guild subscribers.
     VoiceStateUpdated {
         state: VoiceState,
+    },
+    /// Authoritative relay notification that `(rune_id, device_id)` left `room_id` via WS drop,
+    /// room switch, or account tombstone (avoids mutating signed `VoiceState` packets!).
+    VoicePeerDisconnected {
+        room_id: String,
+        rune_id: RuneId,
+        device_id: DeviceId,
+        timestamp: i64,
     },
     /// Live RAM-only online/offline transition for subscribed peers (zero historical `last_seen`).
     PresenceChanged {

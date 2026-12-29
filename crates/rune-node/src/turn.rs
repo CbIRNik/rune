@@ -1,30 +1,30 @@
 //! Embedded pure-Rust RFC 5389 / 5766 / 8489 STUN + TURN media relay server for `rune-node`.
 //!
-//! Eliminates external `coturn` deployment: any `rune-node` with a reachable public/Tailscale IP
-//! automatically serves:
-//! - STUN `Binding` requests on `turn.listen_udp` (default `0.0.0.0:3478`)
-//! - Ephemeral HMAC-authenticated TURN UDP media relay allocations (`turn:<host>:<port>?transport=udp`)
-//! - Strict anti-SSRF destination peer IP filtering (loopback, link-local, multicast, and—on public
-//!   nodes—RFC1918 / CGNAT / ULA ranges are blocked at the relay socket layer)
-//! - Bounded concurrent allocation quota (`turn.max_allocations`) preventing port exhaustion.
+//! Hardened against:
+//! - Unauthenticated UDP reflection/amplification & `nonces` HashMap DoS via per-IP UDP token-bucket rate limiting
+//! - Per-user quota exhaustion via `RuneId`-bound ephemeral TURN usernames + bounded per-user auth/allocation quotas
+//! - SSRF against loopback, link-local, NAT64 (`64:ff9b::/96`), node's own `public_ip`, and (on public nodes)
+//!   RFC1918 / CGNAT / ULA ranges on BOTH outbound (`send_to`/`connect`) AND inbound (`recv_from`) relay paths!
 
 use std::{
     any::Any,
+    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use rand::RngCore;
-use rune_proto::IceServerCredential;
+use rune_proto::{IceServerCredential, RuneId};
 use tokio::net::UdpSocket;
 use turn::{
-    auth::{LongTermAuthHandler, generate_long_term_credentials},
+    auth::{AuthHandler, generate_auth_key_algorithm},
     relay::{RelayAddressGenerator, relay_range::RelayAddressGeneratorRanges},
     server::{Server, config::{ConnConfig, ServerConfig}},
 };
@@ -35,28 +35,73 @@ use crate::{
     error::NodeError,
 };
 
+/// Maximum TURN credential lifetime minted by `/v1/voice/ice` (1 hour).
+const MAX_TURN_CREDENTIAL_TTL_SECS: u64 = 3600;
+/// Maximum tracked source IPs in the UDP token-bucket table (bounded RAM).
+const UDP_RATE_LIMIT_MAX_IPS: usize = 8192;
+/// Steady UDP packets per second allowed per source IP on the TURN listener.
+const UDP_RATE_LIMIT_REFILL_PER_SEC: f64 = 90.0;
+/// Burst capacity per source IP (accommodates WebRTC ICE candidate bursts + audio/video setup).
+const UDP_RATE_LIMIT_BURST: f64 = 240.0;
+/// Strict global rate limit on unauthenticated STUN challenge requests (defends against spoofed-IP
+/// 5.5x 401 amplification and `turn` crate `nonces` HashMap OOM).
+const UNAUTH_STUN_GLOBAL_BURST: f64 = 150.0;
+const UNAUTH_STUN_GLOBAL_REFILL_PER_SEC: f64 = 60.0;
+/// Strict per-IP rate limit on unauthenticated STUN challenge requests.
+const UNAUTH_STUN_PER_IP_BURST: f64 = 12.0;
+const UNAUTH_STUN_PER_IP_REFILL_PER_SEC: f64 = 4.0;
+/// Maximum TURN credential auth transactions allowed per `(src_ip, user_tag)` in a 60s window
+/// (accommodates Allocate + N×CreatePermission + N×ChannelBind in multi-peer voice rooms while
+/// preventing single-source quota exhaustion and cross-IP lockout DoS).
+const MAX_TURN_AUTH_PER_IP_USER_WINDOW: usize = 120;
+
 /// Runtime metadata kept inside `NodeService` to mint short-lived HMAC TURN credentials
-/// for authenticated `/v1/voice/ice` callers.
+/// bound to each authenticated caller's `RuneId`.
 #[derive(Clone, Debug)]
 pub struct TurnRuntimeInfo {
-    shared_secret: String,
+    secret_key: [u8; 32],
     pub public_host: String,
     pub public_port: u16,
     pub realm: String,
     pub credential_ttl_secs: u64,
 }
 
+fn derive_turn_password(secret_key: &[u8; 32], username: &str) -> String {
+    let tag = blake3::keyed_hash(secret_key, username.as_bytes());
+    BASE64_STANDARD.encode(&tag.as_bytes()[..24])
+}
+
 impl TurnRuntimeInfo {
-    /// Generates fresh time-limited RFC 5389/5766/8489 STUN + TURN `IceServerCredential` entries.
+    /// Generates fresh time-limited RFC 5389/5766/8489 STUN + TURN `IceServerCredential` entries
+    /// bound to an optional caller `RuneId` (for per-user quota tracking).
     pub fn issue_ice_servers(
         &self,
         node_id_hex: String,
     ) -> Result<Vec<IceServerCredential>, NodeError> {
-        let ttl = Duration::from_secs(self.credential_ttl_secs.max(60));
-        let (username, credential) = generate_long_term_credentials(&self.shared_secret, ttl)
-            .map_err(|e| {
-                NodeError::ServiceUnavailable(format!("failed to mint TURN credentials: {e}"))
-            })?;
+        self.issue_ice_servers_for_user(node_id_hex, None)
+    }
+
+    pub fn issue_ice_servers_for_user(
+        &self,
+        node_id_hex: String,
+        requester: Option<&RuneId>,
+    ) -> Result<Vec<IceServerCredential>, NodeError> {
+        let ttl_secs = self
+            .credential_ttl_secs
+            .clamp(60, MAX_TURN_CREDENTIAL_TTL_SECS);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let expiry = now_secs.saturating_add(ttl_secs);
+        let user_tag = requester
+            .map(|r| {
+                let h = r.0.to_hex();
+                h[..h.len().min(16)].to_string()
+            })
+            .unwrap_or_else(|| "node".to_string());
+        let username = format!("{expiry}:{user_tag}");
+        let credential = derive_turn_password(&self.secret_key, &username);
 
         let host_fmt = if self.public_host.contains(':') {
             format!("[{}]", self.public_host)
@@ -79,27 +124,133 @@ impl TurnRuntimeInfo {
                 )],
                 username: Some(username),
                 credential: Some(credential),
-                ttl_secs: self.credential_ttl_secs.max(60),
+                ttl_secs,
                 node_id: Some(node_id_hex),
             },
         ])
     }
 }
 
-/// Checks whether a TURN relay socket is permitted to forward UDP packets to `ip`.
+/// Custom RFC 8489 AuthHandler enforcing time-windowed `expiry:user_tag` usernames
+/// derived via keyed BLAKE3 + per-`(src_ip, user_tag)` rate-limiting against quota exhaustion
+/// without permitting unauthenticated cross-IP user lockout DoS.
+struct RuneTurnAuthHandler {
+    secret_key: [u8; 32],
+    per_ip_user_window: Mutex<HashMap<(IpAddr, String), (Instant, usize)>>,
+}
+
+impl RuneTurnAuthHandler {
+    fn new(secret_key: [u8; 32]) -> Self {
+        Self {
+            secret_key,
+            per_ip_user_window: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn verify_and_derive_password(
+        &self,
+        username: &str,
+        src_ip: IpAddr,
+    ) -> Result<String, turn::Error> {
+        let (expiry_str, user_tag) = username
+            .split_once(':')
+            .ok_or_else(|| turn::Error::Other("malformed TURN username".into()))?;
+        if user_tag.is_empty() || user_tag.len() > 64 {
+            return Err(turn::Error::Other("invalid TURN user tag".into()));
+        }
+        let expiry_secs: u64 = expiry_str
+            .parse()
+            .map_err(|_| turn::Error::Other("invalid TURN username expiry".into()))?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if expiry_secs < now_secs || expiry_secs > now_secs.saturating_add(MAX_TURN_CREDENTIAL_TTL_SECS + 120) {
+            return Err(turn::Error::Other(format!(
+                "expired or out-of-window TURN credentials ({username})"
+            )));
+        }
+
+        // Per-(src_ip, user_tag) auth burst guard: bounds allocation storms without letting an
+        // unauthenticated attacker from another IP lock out a legitimate victim's `user_tag`!
+        let key = (src_ip.to_canonical(), user_tag.to_string());
+        if let Ok(mut map) = self.per_ip_user_window.lock() {
+            let now_inst = Instant::now();
+            if map.len() > 4096 {
+                map.retain(|_, (ts, _)| now_inst.duration_since(*ts) < Duration::from_secs(60));
+            }
+            let entry = map.entry(key).or_insert((now_inst, 0));
+            if now_inst.duration_since(entry.0) >= Duration::from_secs(60) {
+                *entry = (now_inst, 0);
+            }
+            if entry.1 >= MAX_TURN_AUTH_PER_IP_USER_WINDOW {
+                return Err(turn::Error::Other(
+                    "per-user TURN auth rate limit exceeded".into(),
+                ));
+            }
+            entry.1 += 1;
+        }
+
+        Ok(derive_turn_password(&self.secret_key, username))
+    }
+}
+
+impl AuthHandler for RuneTurnAuthHandler {
+    fn password_algorithms(&self) -> Vec<u16> {
+        vec![2, 1]
+    }
+
+    fn auth_handle_algorithm(
+        &self,
+        username: &str,
+        realm: &str,
+        src_addr: SocketAddr,
+        algorithm: u16,
+    ) -> Result<Vec<u8>, turn::Error> {
+        let password = self.verify_and_derive_password(username, src_addr.ip())?;
+        generate_auth_key_algorithm(username, realm, &password, algorithm)
+    }
+
+    fn auth_handle(
+        &self,
+        username: &str,
+        realm: &str,
+        src_addr: SocketAddr,
+    ) -> Result<Vec<u8>, turn::Error> {
+        self.auth_handle_algorithm(username, realm, src_addr, 1)
+    }
+}
+
+/// Checks whether a TURN relay socket is permitted to forward UDP packets to/from `ip`.
 ///
 /// Anti-SSRF invariant:
 /// - Always blocks unspecified, loopback (except explicit unit/integration test harness),
-///   link-local (`169.254.0.0/16`, `fe80::/10`), multicast, broadcast, documentation, and reserved ranges.
+///   link-local (`169.254.0.0/16`, `fe80::/10`), NAT64 (`64:ff9b::/96`), multicast, broadcast,
+///   documentation, reserved ranges, and the node's own `blocked_self_ip`.
 /// - When `allow_private_peers == false` (public nodes), also blocks RFC1918 (`10/8`, `172.16/12`,
-///   `192.168/16`), CGNAT/Tailscale (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`) so nobody can pivot
-///   into the VPS's internal or Tailscale services through TURN.
+///   `192.168/16`), CGNAT/Tailscale (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`).
 pub fn is_turn_peer_ip_allowed(
     ip: IpAddr,
     allow_private_peers: bool,
     allow_loopback: bool,
 ) -> bool {
-    match ip.to_canonical() {
+    is_turn_peer_ip_allowed_full(ip, allow_private_peers, allow_loopback, None)
+}
+
+pub fn is_turn_peer_ip_allowed_full(
+    ip: IpAddr,
+    allow_private_peers: bool,
+    allow_loopback: bool,
+    blocked_self_ip: Option<IpAddr>,
+) -> bool {
+    let canonical = ip.to_canonical();
+    if let Some(self_ip) = blocked_self_ip
+        && !allow_loopback
+        && canonical == self_ip.to_canonical()
+    {
+        return false;
+    }
+    match canonical {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
             if v4.is_unspecified()
@@ -122,12 +273,21 @@ pub fn is_turn_peer_ip_allowed(
             true
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            let seg1 = v6.segments()[1];
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let seg1 = segs[1];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             let is_documentation = seg0 == 0x2001 && seg1 == 0x0db8;
-            if v6.is_unspecified() || v6.is_multicast() || is_link_local || is_documentation {
+            // Block RFC 6052 / RFC 8215 NAT64 well-known prefixes (`64:ff9b::/96`, `64:ff9b:1::/48`)
+            // which can tunnel into IPv4 private/loopback/metadata destinations!
+            let is_nat64 = seg0 == 0x0064 && seg1 == 0xff9b;
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local
+                || is_documentation
+                || is_nat64
+            {
                 return false;
             }
             if v6.is_loopback() {
@@ -138,6 +298,151 @@ pub fn is_turn_peer_ip_allowed(
             }
             true
         }
+    }
+}
+
+/// Returns `true` if `pkt` looks like an unauthenticated STUN request (RFC 5389/8489 header with
+/// magic cookie `0x2112A442` and NO `MESSAGE-INTEGRITY` / `MESSAGE-INTEGRITY-SHA256` attribute).
+/// ChannelData (`0x4000..=0x7FFF`) and authenticated TURN frames return `false`.
+pub(crate) fn is_unauthenticated_stun_request(pkt: &[u8]) -> bool {
+    // ChannelData frames (RFC 5766) have a 4-byte header and start with top two bits `01`
+    // (`0x40..=0x7F`) — small Opus DTX / RTCP media packets can be < 20 bytes!
+    if pkt.len() >= 4 && (pkt[0] & 0b1100_0000) == 0b0100_0000 {
+        return false;
+    }
+    if pkt.len() < 20 {
+        return true; // Malformed tiny non-ChannelData UDP packet -> treat as unauth
+    }
+    // Check RFC 5389 STUN header: top two bits `00` + magic cookie `0x2112A442`
+    if (pkt[0] & 0b1100_0000) != 0 || pkt[4..8] != [0x21, 0x12, 0xA4, 0x42] {
+        return true;
+    }
+    let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let end = (20 + msg_len).min(pkt.len());
+    let mut off = 20usize;
+    while off + 4 <= end {
+        let attr_type = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let attr_len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
+        // 0x0008 = MESSAGE-INTEGRITY, 0x001C = MESSAGE-INTEGRITY-SHA256
+        if attr_type == 0x0008 || attr_type == 0x001C {
+            return false;
+        }
+        let padded = (attr_len + 3) & !3;
+        off = off.saturating_add(4).saturating_add(padded);
+    }
+    true
+}
+
+/// Per-source-IP AND global unauthenticated-STUN token-bucket wrapper around the TURN UDP socket.
+/// Drops unauthenticated & spoofed-IP floods BEFORE `turn::server::Server` allocates nonces or emits 5.5x 401 replies.
+struct RateLimitedUdpConn {
+    inner: UdpSocket,
+    buckets: Mutex<HashMap<IpAddr, (f64, f64, Instant)>>,
+    global_unauth: Mutex<(f64, Instant)>,
+}
+
+impl RateLimitedUdpConn {
+    fn new(inner: UdpSocket) -> Self {
+        Self {
+            inner,
+            buckets: Mutex::new(HashMap::new()),
+            global_unauth: Mutex::new((UNAUTH_STUN_GLOBAL_BURST, Instant::now())),
+        }
+    }
+
+    fn allow_packet(&self, ip: IpAddr, unauth_stun: bool) -> bool {
+        let now = Instant::now();
+        if unauth_stun
+            && let Ok(mut g) = self.global_unauth.lock()
+        {
+            let elapsed = now.duration_since(g.1).as_secs_f64();
+            g.0 = (g.0 + elapsed * UNAUTH_STUN_GLOBAL_REFILL_PER_SEC).min(UNAUTH_STUN_GLOBAL_BURST);
+            g.1 = now;
+            if g.0 < 1.0 {
+                return false;
+            }
+            g.0 -= 1.0;
+        }
+        let Ok(mut map) = self.buckets.lock() else {
+            return true;
+        };
+        if !map.contains_key(&ip) && map.len() >= UDP_RATE_LIMIT_MAX_IPS {
+            map.retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(60));
+            if map.len() >= UDP_RATE_LIMIT_MAX_IPS
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, _, ts))| *ts)
+                    .map(|(k, _)| *k)
+            {
+                map.remove(&oldest);
+            }
+        }
+        let (tokens, unauth_tokens, last) = map
+            .entry(ip)
+            .or_insert((UDP_RATE_LIMIT_BURST, UNAUTH_STUN_PER_IP_BURST, now));
+        let elapsed = now.duration_since(*last).as_secs_f64();
+        *tokens = (*tokens + elapsed * UDP_RATE_LIMIT_REFILL_PER_SEC).min(UDP_RATE_LIMIT_BURST);
+        *unauth_tokens = (*unauth_tokens + elapsed * UNAUTH_STUN_PER_IP_REFILL_PER_SEC)
+            .min(UNAUTH_STUN_PER_IP_BURST);
+        *last = now;
+        if unauth_stun {
+            if *unauth_tokens < 1.0 {
+                return false;
+            }
+            *unauth_tokens -= 1.0;
+        }
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[allow(clippy::double_must_use)]
+#[async_trait]
+impl Conn for RateLimitedUdpConn {
+    async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
+        self.inner.connect(addr).await.map_err(Into::into)
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        self.inner.recv(buf).await.map_err(Into::into)
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+        loop {
+            let (n, src) = self.inner.recv_from(buf).await?;
+            let unauth = is_unauthenticated_stun_request(&buf[..n]);
+            if self.allow_packet(src.ip().to_canonical(), unauth) {
+                return Ok((n, src));
+            }
+        }
+    }
+
+    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        self.inner.send(buf).await.map_err(Into::into)
+    }
+
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
+        self.inner.send_to(buf, target).await.map_err(Into::into)
+    }
+
+    fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+        self.inner.local_addr().map_err(Into::into)
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.inner.peer_addr().ok()
+    }
+
+    async fn close(&self) -> webrtc_util::Result<()> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
     }
 }
 
@@ -155,12 +460,18 @@ struct FilteredRelayConn {
     inner: Arc<dyn Conn + Send + Sync>,
     allow_private_peers: bool,
     allow_loopback: bool,
+    blocked_self_ip: Option<IpAddr>,
     _guard: AllocationGuard,
 }
 
 impl FilteredRelayConn {
     fn check_target(&self, target: SocketAddr) -> webrtc_util::Result<()> {
-        if is_turn_peer_ip_allowed(target.ip(), self.allow_private_peers, self.allow_loopback) {
+        if is_turn_peer_ip_allowed_full(
+            target.ip(),
+            self.allow_private_peers,
+            self.allow_loopback,
+            self.blocked_self_ip,
+        ) {
             Ok(())
         } else {
             Err(io::Error::new(
@@ -185,7 +496,12 @@ impl Conn for FilteredRelayConn {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
-        self.inner.recv_from(buf).await
+        loop {
+            let (n, src) = self.inner.recv_from(buf).await?;
+            if self.check_target(src).is_ok() {
+                return Ok((n, src));
+            }
+        }
     }
 
     async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
@@ -220,6 +536,7 @@ struct SafeRelayAddressGenerator {
     max_allocations: usize,
     allow_private_peers: bool,
     allow_loopback: bool,
+    blocked_self_ip: Option<IpAddr>,
 }
 
 #[async_trait]
@@ -264,6 +581,7 @@ impl RelayAddressGenerator for SafeRelayAddressGenerator {
             inner: conn,
             allow_private_peers: self.allow_private_peers,
             allow_loopback: self.allow_loopback,
+            blocked_self_ip: self.blocked_self_ip,
             _guard: guard,
         });
         Ok((wrapped, relay_addr))
@@ -363,18 +681,18 @@ impl EmbeddedTurnServer {
         let public_port = public_port_override.unwrap_or(bound_addr.port());
 
         // Ephemeral 256-bit shared secret regenerated per process boot (never reuses Ed25519 node key).
-        let mut secret_bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
-        let shared_secret = hex::encode(secret_bytes);
+        let mut secret_key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut secret_key);
 
         let relay_bind_ip = match bound_addr.ip() {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => v6.to_string(),
         };
         let active_allocations = Arc::new(AtomicUsize::new(0));
+        let canonical_pub_ip = public_ip.to_canonical();
         let relay_gen = SafeRelayAddressGenerator {
             inner: RelayAddressGeneratorRanges {
-                relay_address: public_ip.to_canonical(),
+                relay_address: canonical_pub_ip,
                 min_port,
                 max_port,
                 max_retries: 20,
@@ -385,16 +703,21 @@ impl EmbeddedTurnServer {
             max_allocations: max_allocations.max(1),
             allow_private_peers,
             allow_loopback,
+            blocked_self_ip: if allow_loopback {
+                None
+            } else {
+                Some(canonical_pub_ip)
+            },
         };
 
-        let conn: Arc<dyn Conn + Send + Sync> = Arc::new(udp);
+        let conn: Arc<dyn Conn + Send + Sync> = Arc::new(RateLimitedUdpConn::new(udp));
         let server = Server::new(ServerConfig {
             conn_configs: vec![ConnConfig {
                 conn,
                 relay_addr_generator: Box::new(relay_gen),
             }],
             realm: realm.clone(),
-            auth_handler: Arc::new(LongTermAuthHandler::new(shared_secret.clone())),
+            auth_handler: Arc::new(RuneTurnAuthHandler::new(secret_key)),
             channel_bind_timeout: Duration::from_secs(600),
             alloc_close_notify: None,
         })
@@ -404,11 +727,11 @@ impl EmbeddedTurnServer {
         })?;
 
         let runtime = TurnRuntimeInfo {
-            shared_secret,
+            secret_key,
             public_host,
             public_port,
             realm,
-            credential_ttl_secs,
+            credential_ttl_secs: credential_ttl_secs.clamp(60, MAX_TURN_CREDENTIAL_TTL_SECS),
         };
 
         Ok(Self {
@@ -517,6 +840,7 @@ mod tests {
         let rfc1918 = IpAddr::from_str("192.168.1.5").unwrap();
         let tailscale = IpAddr::from_str("100.115.1.93").unwrap();
         let link_local = IpAddr::from_str("169.254.169.254").unwrap();
+        let nat64 = IpAddr::from_str("64:ff9b::169.254.169.254").unwrap();
 
         // Public node (`allow_private_peers = false`)
         assert!(is_turn_peer_ip_allowed(public_ip, false, false));
@@ -526,13 +850,78 @@ mod tests {
         assert!(!is_turn_peer_ip_allowed(rfc1918, false, false));
         assert!(!is_turn_peer_ip_allowed(tailscale, false, false));
         assert!(!is_turn_peer_ip_allowed(link_local, false, false));
+        assert!(!is_turn_peer_ip_allowed(nat64, false, false));
 
-        // Private node (`allow_private_peers = true`): LAN/Tailscale allowed, loopback & cloud metadata STILL blocked!
+        // Self-relay to node's own public_ip MUST be blocked!
+        assert!(!is_turn_peer_ip_allowed_full(
+            public_ip,
+            false,
+            false,
+            Some(public_ip),
+        ));
+
+        // Private node (`allow_private_peers = true`): LAN/Tailscale allowed, loopback, NAT64 & cloud metadata STILL blocked!
         assert!(is_turn_peer_ip_allowed(public_ip, true, false));
         assert!(is_turn_peer_ip_allowed(rfc1918, true, false));
         assert!(is_turn_peer_ip_allowed(tailscale, true, false));
         assert!(!is_turn_peer_ip_allowed(loopback_v4, true, false));
         assert!(!is_turn_peer_ip_allowed(mapped_loopback, true, false));
         assert!(!is_turn_peer_ip_allowed(link_local, true, false));
+        assert!(!is_turn_peer_ip_allowed(nat64, true, false));
+    }
+
+    #[test]
+    fn turn_unauth_stun_detection_and_cross_ip_lockout_isolation() {
+        // 1. Bare 20-byte STUN Allocate without MESSAGE-INTEGRITY is flagged as unauthenticated!
+        let mut unauth_allocate = vec![0x00, 0x03, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42];
+        unauth_allocate.extend_from_slice(&[0u8; 12]);
+        assert!(is_unauthenticated_stun_request(&unauth_allocate));
+
+        // 2. STUN Allocate WITH MESSAGE-INTEGRITY (0x0008, 20 bytes) is authenticated!
+        let mut auth_allocate = vec![0x00, 0x03, 0x00, 0x18, 0x21, 0x12, 0xA4, 0x42];
+        auth_allocate.extend_from_slice(&[0u8; 12]);
+        auth_allocate.extend_from_slice(&[0x00, 0x08, 0x00, 0x14]);
+        auth_allocate.extend_from_slice(&[0xAB; 20]);
+        assert!(!is_unauthenticated_stun_request(&auth_allocate));
+
+        // 3. TURN ChannelData (`0x4000`) is active media (NOT throttled as unauth STUN)!
+        let channel_data = vec![0x40, 0x00, 0x00, 0x20, 0x01, 0x02, 0x03, 0x04];
+        assert!(!is_unauthenticated_stun_request(&channel_data));
+
+        // 4. Far-future expiry is rejected AND attacker IP flooding a victim's `user_tag`
+        //    CANNOT lock out the legitimate victim from a different IP!
+        let handler = RuneTurnAuthHandler::new([0x55; 32]);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let attacker_ip = IpAddr::from_str("203.0.113.10").unwrap();
+        let victim_ip = IpAddr::from_str("198.51.100.20").unwrap();
+        let far_future_user = format!("{}:victimtag", now_secs + 999_999);
+        assert!(
+            handler
+                .verify_and_derive_password(&far_future_user, attacker_ip)
+                .is_err()
+        );
+        let valid_user = format!("{}:victimtag", now_secs + 600);
+        for _ in 0..MAX_TURN_AUTH_PER_IP_USER_WINDOW {
+            assert!(
+                handler
+                    .verify_and_derive_password(&valid_user, attacker_ip)
+                    .is_ok()
+            );
+        }
+        // Attacker IP is now rate-limited...
+        assert!(
+            handler
+                .verify_and_derive_password(&valid_user, attacker_ip)
+                .is_err()
+        );
+        // ...while Victim from their own IP is STILL completely unaffected!
+        assert!(
+            handler
+                .verify_and_derive_password(&valid_user, victim_ip)
+                .is_ok()
+        );
     }
 }

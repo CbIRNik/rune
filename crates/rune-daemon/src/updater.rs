@@ -769,6 +769,14 @@ pub async fn execute_download_update(
         });
     }
 
+    // Single-flight guard preventing concurrent `DownloadUpdate` commands from corrupting the shared `.part` file.
+    static DOWNLOAD_SINGLE_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    let _dl_guard = DOWNLOAD_SINGLE_FLIGHT
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
     let part_path = ctx.cache.root().join("staged").join(format!(
         "dl-{}.part",
         &artifact.blake3[..16.min(artifact.blake3.len())]

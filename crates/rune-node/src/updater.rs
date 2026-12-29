@@ -390,20 +390,21 @@ pub async fn run_node_update(opts: NodeUpdateOptions) -> Result<NodeUpdateOutcom
     }
 
     // Download & cryptographically verify (per-chunk BLAKE3 + full BLAKE3 + SHA-256)
-    let stage_dir = std::env::temp_dir().join(format!("rune-node-update-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage_dir);
-    fs::create_dir_all(&stage_dir)?;
+    // Use private mode-0700 randomized temp directory (prevents `/tmp` symlink TOCTOU).
+    let stage_tmp = tempfile::Builder::new()
+        .prefix("rune-node-update-")
+        .rand_bytes(12)
+        .tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(stage_tmp.path(), fs::Permissions::from_mode(0o700));
+    }
+    let stage_dir = stage_tmp.path().to_path_buf();
     let part_path = stage_dir.join(artifact.filename());
 
-    let dl_result =
-        download_artifact_hybrid(&http, artifact, &opts.peer_mirror_urls, &part_path).await;
-    let dl_channel = match dl_result {
-        Ok(ch) => ch,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(e);
-        }
-    };
+    let dl_channel =
+        download_artifact_hybrid(&http, artifact, &opts.peer_mirror_urls, &part_path).await?;
 
     // Automatic online SQLite snapshot before binary swap (`VACUUM INTO`)
     let db_backup_path = if let Some(ref cfg) = cfg_opt
