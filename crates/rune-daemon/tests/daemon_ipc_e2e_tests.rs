@@ -1407,8 +1407,33 @@ async fn hybrid_auto_update_node_mirror_fallback_and_direct_p2p_peer_seeding() {
     })
     .await;
 
-    // 5. Alice connects to the `mirror_releases = true` rune-node and uses `hybrid_github_first`
-    //    with an unreachable custom GitHub URL -> must discover & download via `node_mirror_p2p` fallback!
+    // 5. Alice connects to the `mirror_releases = true` rune-node and uses `hybrid_github_first`.
+    //    Even when HTTPS returns `200 OK` with an OLDER signed release (`9.8.0`), Alice MUST
+    //    compare SemVer in parallel and discover + download the newer signed `9.9.0` from `node_mirror_p2p`!
+    let mut older_manifest = manifest.clone();
+    older_manifest.version = "9.8.0".into();
+    older_manifest
+        .sign(&sk, Some(trusted_key.key_id.clone()))
+        .unwrap();
+    let older_json = serde_json::to_string(&older_manifest).unwrap();
+    let mock_gh_app = axum::Router::new().route(
+        "/latest.json",
+        axum::routing::get(move || {
+            let body = older_json.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        }),
+    );
+    let mock_gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_gh_addr = mock_gh_listener.local_addr().unwrap();
+    let mock_gh_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_gh_listener, mock_gh_app).await;
+    });
+
     send_cmd(
         &mut alice_ws,
         &ClientCommand::AddKnownNode {
@@ -1427,7 +1452,7 @@ async fn hybrid_auto_update_node_mirror_fallback_and_direct_p2p_peer_seeding() {
             mode: "hybrid_github_first".into(),
             auto_check: true,
             seed_updates_p2p: true,
-            custom_manifest_url: Some("http://127.0.0.1:1/unreachable/latest.json".into()),
+            custom_manifest_url: Some(format!("http://{mock_gh_addr}/latest.json")),
         },
     )
     .await;
@@ -1450,6 +1475,7 @@ async fn hybrid_auto_update_node_mirror_fallback_and_direct_p2p_peer_seeding() {
     assert_eq!(a_ver.as_deref(), Some("9.9.0"));
     assert!(a_avail);
     assert_eq!(a_ch.as_deref(), Some("node_mirror_p2p"));
+    mock_gh_task.abort();
 
     send_cmd(&mut alice_ws, &ClientCommand::DownloadUpdate).await;
     let (a_dl, a_dl_ch, a_staged) = recv_until(&mut alice_ws, |ev| match ev {

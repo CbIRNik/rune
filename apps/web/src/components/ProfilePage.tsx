@@ -249,7 +249,7 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     updateSettings.customManifestUrl ?? '',
   );
   const currentAppVersion =
-    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.27';
+    updateStatus?.currentVersion ?? getDesktopBootstrap()?.appVersion ?? '0.1.28';
   const [nodeLinkInput, setNodeLinkInput] = useState('');
   const [secretPin, setSecretPin] = useState('');
   const [oldPass, setOldPass] = useState('');

@@ -39,7 +39,7 @@ object NativeDaemon {
                         uiUrl = json.getString("uiUrl"),
                         baseUrl = json.getString("baseUrl"),
                         token = json.getString("token"),
-                        appVersion = json.optString("appVersion", "0.1.27"),
+                        appVersion = json.optString("appVersion", "0.1.28"),
                     ),
                 )
             }

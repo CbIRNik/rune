@@ -480,37 +480,36 @@ async fn execute_check_for_updates_inner(ctx: UpdateExecutionContext) -> CheckUp
         }
     };
 
-    let mut https_succeeded = false;
-    if check_https && ctx.settings.mode != UpdateSourceMode::P2pFirst {
-        let url = ctx.settings.effective_manifest_url().to_string();
-        checked_sources.push(if url == DEFAULT_MANIFEST_URL {
-            "github_https".into()
-        } else {
-            "custom_https".into()
-        });
-        match fetch_https(
-            ctx.manifest_http.clone(),
-            url,
-            ctx.trusted_keys.clone(),
-        )
-        .await
-        {
-            Ok(c) => {
-                https_succeeded = true;
-                candidates.push(c);
-            }
-            Err(e) => errors.push(e),
+    let https_fut = async {
+        if !check_https {
+            return None;
         }
-    }
+        let url = ctx.settings.effective_manifest_url().to_string();
+        let label = if url == DEFAULT_MANIFEST_URL {
+            "github_https".to_string()
+        } else {
+            "custom_https".to_string()
+        };
+        let res = fetch_https(ctx.manifest_http.clone(), url, ctx.trusted_keys.clone()).await;
+        Some((label, res))
+    };
 
-    // Query P2P mirrors & friends ONLY if:
-    // - mode prefers/requires P2P (`P2pFirst` / `P2pOnly`), OR
-    // - `HybridGithubFirst` could not reach GitHub HTTPS!
-    let should_query_p2p = check_p2p
-        && (ctx.settings.mode != UpdateSourceMode::HybridGithubFirst || !https_succeeded);
-
-    if should_query_p2p {
-        let node_futs = ctx.nodes.iter().cloned().map(|node| {
+    let p2p_fut = async {
+        if !check_p2p {
+            return Vec::new();
+        }
+        let active_nodes: Vec<_> = ctx
+            .nodes
+            .iter()
+            .filter(|n| !ctx.node_client.is_in_backoff(n))
+            .cloned()
+            .collect();
+        let query_nodes = if active_nodes.is_empty() {
+            ctx.nodes.clone()
+        } else {
+            active_nodes
+        };
+        let node_futs = query_nodes.into_iter().map(|node| {
             let client = ctx.node_client.clone();
             let keys = ctx.trusted_keys.clone();
             async move {
@@ -571,38 +570,47 @@ async fn execute_check_for_updates_inner(ctx: UpdateExecutionContext) -> CheckUp
         });
 
         let (node_results, peer_results) = tokio::join!(join_all(node_futs), join_all(peer_futs));
-        for (label, res) in node_results.into_iter().chain(peer_results) {
-            checked_sources.push(label);
-            match res {
-                Ok(cand) => candidates.push(cand),
-                Err(e) => errors.push(e),
-            }
+        node_results.into_iter().chain(peer_results).collect()
+    };
+
+    // Query HTTPS and P2P mirrors/friends IN PARALLEL across HybridGithubFirst & P2pFirst so
+    // a newer Ed25519-signed release mirrored on a `rune-node` or P2P peer is ALWAYS discovered
+    // even while GitHub Releases still serves an older `200 OK` manifest!
+    let (https_res, p2p_results) = tokio::join!(https_fut, p2p_fut);
+    if let Some((label, res)) = https_res {
+        checked_sources.push(label);
+        match res {
+            Ok(cand) => candidates.push(cand),
+            Err(e) => errors.push(e),
         }
     }
-
-    if check_https
-        && ctx.settings.mode == UpdateSourceMode::P2pFirst
-        && candidates.iter().all(|(_, ch, _)| *ch == UpdateDeliveryChannel::LocalCache)
-    {
-        let url = ctx.settings.effective_manifest_url().to_string();
-        checked_sources.push(if url == DEFAULT_MANIFEST_URL {
-            "github_https".into()
-        } else {
-            "custom_https".into()
-        });
-        match fetch_https(
-            ctx.manifest_http.clone(),
-            url,
-            ctx.trusted_keys.clone(),
-        )
-        .await
-        {
-            Ok(c) => candidates.push(c),
+    for (label, res) in p2p_results {
+        checked_sources.push(label);
+        match res {
+            Ok(cand) => candidates.push(cand),
             Err(e) => errors.push(e),
         }
     }
 
-    // Select the highest valid SemVer manifest across all sources.
+    // Channel priority when two sources advertise the EXACT SAME SemVer.
+    let channel_rank = |ch: &UpdateDeliveryChannel| -> u8 {
+        match ctx.settings.mode {
+            UpdateSourceMode::P2pFirst | UpdateSourceMode::P2pOnly => match ch {
+                UpdateDeliveryChannel::PeerP2p => 4,
+                UpdateDeliveryChannel::NodeMirrorP2p => 3,
+                UpdateDeliveryChannel::GithubHttps | UpdateDeliveryChannel::CustomHttps => 2,
+                UpdateDeliveryChannel::LocalCache => 1,
+            },
+            _ => match ch {
+                UpdateDeliveryChannel::GithubHttps | UpdateDeliveryChannel::CustomHttps => 4,
+                UpdateDeliveryChannel::NodeMirrorP2p => 3,
+                UpdateDeliveryChannel::PeerP2p => 2,
+                UpdateDeliveryChannel::LocalCache => 1,
+            },
+        }
+    };
+
+    // Select the highest valid SemVer manifest across all sources (tie-breaking by mode preference).
     // Stable channel (`custom_manifest_url == None`) strictly ignores pre-release / Canary manifests
     // even if received from local cache, P2P peers, or node mirrors.
     let allow_prerelease = ctx.settings.custom_manifest_url.is_some();
@@ -616,7 +624,9 @@ async fn execute_check_for_updates_inner(ctx: UpdateExecutionContext) -> CheckUp
         }
         let is_better = match &best {
             None => true,
-            Some((best_ver, _, _, _)) => ver > *best_ver,
+            Some((best_ver, _, best_ch, _)) => {
+                ver > *best_ver || (ver == *best_ver && channel_rank(&ch) > channel_rank(best_ch))
+            }
         };
         if is_better {
             best = Some((ver, manifest, ch, kid));
@@ -730,7 +740,7 @@ pub async fn execute_download_update(
         let checked = execute_check_for_updates(ctx.clone()).await;
         ctx.latest_manifest = checked.latest_manifest;
     }
-    let Some((manifest, _, key_id)) = ctx.latest_manifest.clone() else {
+    let Some((manifest, manifest_channel, key_id)) = ctx.latest_manifest.clone() else {
         return Err(DaemonError::InvalidState(
             "no verified update manifest available".into(),
         ));
@@ -808,7 +818,48 @@ pub async fn execute_download_update(
     let peers_list: Vec<EndpointAddr> = ctx.peer_addrs.values().cloned().collect();
     let is_custom = ctx.settings.custom_manifest_url.is_some();
 
+    let prefer_p2p_in_hybrid = matches!(
+        manifest_channel,
+        UpdateDeliveryChannel::NodeMirrorP2p | UpdateDeliveryChannel::PeerP2p
+    );
+
     let delivered_channel = match ctx.settings.mode {
+        UpdateSourceMode::HybridGithubFirst if prefer_p2p_in_hybrid => {
+            // The winning newer manifest came from a P2P peer or `rune-node` mirror (not GitHub),
+            // so fetch from P2P first and fall back to HTTPS if needed.
+            match download_via_p2p_sources(
+                &artifact,
+                &part_path,
+                &ctx.nodes,
+                &peers_list,
+                ctx.p2p.as_deref(),
+                &ctx.node_client,
+                &ctx.events_tx,
+            )
+            .await
+            {
+                Ok(ch) => ch,
+                Err(p2p_err) => {
+                    tracing::warn!(
+                        error = %p2p_err,
+                        "P2P download for node/peer-discovered release failed; falling back to HTTPS"
+                    );
+                    try_https(
+                        ctx.download_http.clone(),
+                        artifact.clone(),
+                        part_path.clone(),
+                        ctx.events_tx.clone(),
+                        is_custom,
+                    )
+                    .await
+                    .map_err(|https_err| {
+                        DaemonError::Network(format!(
+                            "P2P failed ({p2p_err}) and HTTPS fallback failed ({https_err})"
+                        ))
+                    })?
+                }
+            }
+        }
         UpdateSourceMode::HybridGithubFirst => {
             match try_https(
                 ctx.download_http.clone(),
