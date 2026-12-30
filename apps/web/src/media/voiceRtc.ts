@@ -126,6 +126,7 @@ export class VoiceRtcManager {
   private onMusicStateFn?: (senderId: string, state: MusicRoomState | null) => void;
   private onMusicVolumeFn?: (senderId: string, volume: number) => void;
   private onMusicCommandFn?: (senderId: string, cmd: MusicControlCommand) => void;
+  private onNeedIceRefreshFn?: () => void;
   private nodeIceServers: RTCIceServer[] = [];
 
   constructor(opts: {
@@ -140,6 +141,7 @@ export class VoiceRtcManager {
     onMusicState?: (senderId: string, state: MusicRoomState | null) => void;
     onMusicVolume?: (senderId: string, volume: number) => void;
     onMusicCommand?: (senderId: string, cmd: MusicControlCommand) => void;
+    onNeedIceRefresh?: () => void;
   }) {
     this.sendSignalFn = opts.sendSignal;
     this.onUpdateFn = opts.onUpdate;
@@ -152,6 +154,7 @@ export class VoiceRtcManager {
     this.onMusicStateFn = opts.onMusicState;
     this.onMusicVolumeFn = opts.onMusicVolume;
     this.onMusicCommandFn = opts.onMusicCommand;
+    this.onNeedIceRefreshFn = opts.onNeedIceRefresh;
   }
 
   public getActiveRoomId(): string | null {
@@ -209,7 +212,49 @@ export class VoiceRtcManager {
   }
 
   public setNodeIceServers(servers: RTCIceServer[]): void {
+    const prevSig = JSON.stringify(this.nodeIceServers);
+    const nextSig = JSON.stringify(servers);
     this.nodeIceServers = servers;
+    if (prevSig !== nextSig && this.roomId && this.peers.size > 0) {
+      this.applyUpdatedIceConfigToActivePeers();
+    }
+  }
+
+  private applyUpdatedIceConfigToActivePeers(): void {
+    if (!this.roomId || this.peers.size === 0) return;
+    const fullCfg = this.buildRtcConfig();
+    for (const slot of this.peers.values()) {
+      try {
+        if (typeof slot.pc.setConfiguration === 'function') {
+          const baseCfg =
+            typeof slot.pc.getConfiguration === 'function'
+              ? slot.pc.getConfiguration()
+              : {
+                  bundlePolicy: fullCfg.bundlePolicy,
+                  rtcpMuxPolicy: fullCfg.rtcpMuxPolicy,
+                  iceCandidatePoolSize: fullCfg.iceCandidatePoolSize,
+                };
+          slot.pc.setConfiguration({
+            ...baseCfg,
+            iceServers: fullCfg.iceServers,
+            iceTransportPolicy: fullCfg.iceTransportPolicy,
+          });
+        }
+      } catch {
+        // Some engines restrict setConfiguration fields; ICE restart still proceeds.
+      }
+      if (effectiveConnectionState(slot.pc) !== 'connected') {
+        if (!slot.polite) {
+          this.requestNegotiation(slot, true);
+        } else {
+          this.sendSignalFn(
+            this.roomId,
+            slot.peerId,
+            JSON.stringify({ kind: 'request_offer', iceRestart: true } satisfies SignalEnvelope),
+          );
+        }
+      }
+    }
   }
 
   public setMediaSettings(next: MediaDeviceSettings): void {
@@ -222,6 +267,15 @@ export class VoiceRtcManager {
         applySinkId(slot.screenAudioEl, next.audioOutputId);
         applySinkId(slot.musicAudioEl, next.audioOutputId);
       }
+    }
+
+    const iceChanged =
+      Boolean(prev.forceTurnRelay) !== Boolean(next.forceTurnRelay) ||
+      (prev.turnServerUrl ?? '') !== (next.turnServerUrl ?? '') ||
+      (prev.turnUsername ?? '') !== (next.turnUsername ?? '') ||
+      (prev.turnCredential ?? '') !== (next.turnCredential ?? '');
+    if (iceChanged && this.roomId && this.peers.size > 0) {
+      this.applyUpdatedIceConfigToActivePeers();
     }
 
     const micChanged =
@@ -1881,19 +1935,24 @@ export class VoiceRtcManager {
         }
       } else if (
         slot.pc.remoteDescription &&
-        watchdogTicks >= 3 &&
-        watchdogTicks % 3 === 0 &&
+        watchdogTicks >= 2 &&
         (slot.pc.iceConnectionState === 'new' || slot.pc.iceConnectionState === 'checking')
       ) {
-        // ICE stuck on checking/new for >7.5s -> force a fresh ICE restart!
-        if (!slot.polite) {
-          this.requestNegotiation(slot, true);
-        } else {
-          this.sendSignalFn(
-            this.roomId,
-            peerId,
-            JSON.stringify({ kind: 'request_offer', iceRestart: true } satisfies SignalEnvelope),
-          );
+        // Refresh TURN credentials on stalled ICE (e.g. if initial fetch missed or node restarted)
+        if (watchdogTicks === 2 || watchdogTicks === 5) {
+          this.onNeedIceRefreshFn?.();
+        }
+        // ICE stuck on checking/new -> force a fresh ICE restart!
+        if (watchdogTicks >= 3 && watchdogTicks % 3 === 0) {
+          if (!slot.polite) {
+            this.requestNegotiation(slot, true);
+          } else {
+            this.sendSignalFn(
+              this.roomId,
+              peerId,
+              JSON.stringify({ kind: 'request_offer', iceRestart: true } satisfies SignalEnvelope),
+            );
+          }
         }
       }
     }, 2200);

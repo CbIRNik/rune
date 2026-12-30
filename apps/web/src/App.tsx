@@ -1796,6 +1796,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     emitDmCallLogRef.current = emitDmCallLog;
   }, [emitDmCallLog]);
+  const ensureVoiceIceServersRef = useRef<(roomId?: string, forceRefresh?: boolean) => Promise<void>>(
+    async () => {},
+  );
 
   useEffect(() => {
     const rtc = new VoiceRtcManager({
@@ -2121,6 +2124,11 @@ export const App: React.FC = () => {
       onMusicCommand: (senderId, cmd) => {
         onMusicCommandHandlerRef.current(senderId, cmd);
       },
+      onNeedIceRefresh: () => {
+        const activeJoined = joinedVoiceChannelIdRef.current;
+        const activeWire = activeJoined ? toWireVoiceRoomId(activeJoined) : undefined;
+        void ensureVoiceIceServersRef.current(activeWire, true);
+      },
     });
     voiceRtcRef.current = rtc;
     rtc.setMediaSettings(mediaSettingsRef.current);
@@ -2154,9 +2162,9 @@ export const App: React.FC = () => {
         const evs = await Promise.race([
           daemonClient.sendCommand(
             { type: 'get_voice_ice_servers', room_id: roomKey, node: null },
-            { silent: true },
+            { silent: true, timeoutMs: 3200 },
           ),
-          new Promise<never[]>((resolve) => window.setTimeout(() => resolve([]), 1500)),
+          new Promise<never[]>((resolve) => window.setTimeout(() => resolve([]), 3500)),
         ]);
         const iceEv = evs.find((e) => e.type === 'voice_ice_servers');
         if (iceEv && iceEv.type === 'voice_ice_servers') {
@@ -2186,6 +2194,10 @@ export const App: React.FC = () => {
     },
     [],
   );
+
+  useEffect(() => {
+    ensureVoiceIceServersRef.current = ensureVoiceIceServers;
+  }, [ensureVoiceIceServers]);
 
   // Prefetch ephemeral embedded TURN credentials from connected nodes right after unlock
   // or whenever the node list updates, so clicking Call adds 0 ms waiting latency.

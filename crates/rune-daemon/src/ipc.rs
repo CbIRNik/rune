@@ -1547,46 +1547,7 @@ async fn dispatch_command_inner(
                 let eng = engine.lock().await;
                 eng.prepare_poll_call_signals(room_id, node)?
             };
-            let active_nodes: Vec<_> = prep
-                .nodes
-                .iter()
-                .filter(|n| !prep.node_client.is_in_backoff(n))
-                .cloned()
-                .collect();
-            let target_nodes = if active_nodes.is_empty() {
-                prep.nodes.clone()
-            } else {
-                active_nodes
-            };
-            let futs = target_nodes.into_iter().map(|n| {
-                let c = prep.node_client.clone();
-                let rid = prep.room_id.clone();
-                let id_copy =
-                    rune_core::keys::IdentityKeyPair::from_secret_bytes(prep.identity_secret);
-                async move {
-                    let res = tokio::time::timeout(
-                        Duration::from_millis(1800),
-                        c.get_voice_ice_servers(&n, &id_copy, rid.as_deref(), None),
-                    )
-                    .await;
-                    if res.is_err() {
-                        c.note_timeout_for_node(&n);
-                    }
-                    res
-                }
-            });
-            let mut servers = Vec::new();
-            let mut seen = HashSet::new();
-            for res in futures_util::future::join_all(futs).await {
-                if let Ok(Ok(list)) = res {
-                    for entry in list {
-                        let key = entry.urls.join(",");
-                        if !key.is_empty() && seen.insert(key) {
-                            servers.push(entry);
-                        }
-                    }
-                }
-            }
+            let servers = DaemonEngine::fetch_voice_ice_servers_fast(prep).await;
             Ok(vec![DaemonEvent::VoiceIceServers { servers }])
         }
         ClientCommand::SyncRoomVoiceStates { room_id, node } => {

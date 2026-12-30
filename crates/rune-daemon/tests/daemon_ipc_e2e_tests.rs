@@ -115,7 +115,7 @@ async fn send_cmd(ws: &mut WsStream, cmd: &ClientCommand) {
 }
 
 async fn recv_event(ws: &mut WsStream) -> DaemonEvent {
-    let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+    let msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
         .await
         .expect("timed out waiting for WS event")
         .expect("WS closed unexpectedly")

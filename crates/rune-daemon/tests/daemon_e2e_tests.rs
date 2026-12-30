@@ -2097,10 +2097,12 @@ async fn daemon_fetches_embedded_turn_ice_credentials_from_node() {
         servers.iter().any(|s| {
             s.urls
                 .contains(&format!("turn:127.0.0.1:{turn_port}?transport=udp"))
+                && s.urls
+                    .contains(&format!("turn:127.0.0.1:{turn_port}?transport=tcp"))
                 && s.username.is_some()
                 && s.credential.is_some()
         }),
-        "expected authenticated TURN server from embedded TURN node, got {servers:?}"
+        "expected authenticated UDP+TCP TURN server from embedded TURN node, got {servers:?}"
     );
 
     alice.lock_profile().await;

@@ -303,12 +303,14 @@ pub async fn run_cli(cli: Cli) -> Result<(), NodeError> {
                         bind = %turn_srv.bound_addr(),
                         public_host = %rt.public_host,
                         public_port = rt.public_port,
+                        tcp_enabled = rt.tcp_enabled,
                         realm = %rt.realm,
                         allow_private_peers = cfg_for_updater.effective_turn_allow_private_peers(),
                         "embedded STUN/TURN media relay started"
                     );
                     println!(
-                        "rune-node STUN/TURN: udp://{} (public {}:{})",
+                        "rune-node STUN/TURN: udp{}://{} (public {}:{})",
+                        if rt.tcp_enabled { "+tcp" } else { "" },
                         turn_srv.bound_addr(),
                         rt.public_host,
                         rt.public_port

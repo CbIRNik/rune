@@ -93,7 +93,7 @@ export function buildRtcConfiguration(opts: {
   const config: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
     iceServers: filteredServers,
     iceTransportPolicy: forceRelay ? 'relay' : 'all',
-    iceCandidatePoolSize: forceRelay && filteredServers.length === 0 ? 0 : 4,
+    iceCandidatePoolSize: forceRelay && filteredServers.length === 0 ? 0 : 2,
   };
   if (opts.hasSframeKey && isInsertableStreamsSupported()) {
     config.encodedInsertableStreams = true;

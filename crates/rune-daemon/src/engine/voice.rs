@@ -512,15 +512,54 @@ impl DaemonEngine {
         Err(last_err.unwrap_or_else(|| DaemonError::Network("failed to deliver call signal".into())))
     }
 
-    /// Polls ephemeral WebRTC SDP/ICE & incoming call-invite packets in parallel across all
-    /// connected nodes, guild nodes, friends' routing hints, and automatic public fallback node.
-    /// Fetches ephemeral STUN/TURN ICE server credentials from all reachable `rune-node`s in parallel.
-    pub async fn get_voice_ice_servers(
-        &self,
-        room_id: Option<&str>,
-        preferred_node: Option<NodeEndpoint>,
-    ) -> Result<Vec<IceServerCredential>, DaemonError> {
-        let prep = self.prepare_poll_call_signals(room_id.map(str::to_string), preferred_node)?;
+    /// Fetches ephemeral STUN/TURN ICE server credentials from reachable `rune-node`s using a
+    /// fast `FuturesUnordered` race (so one dead/unreachable node NEVER stalls calls), falls back
+    /// to the community public node if no non-loopback TURN was found, and sorts publicly routable
+    /// TURN servers ahead of RFC1918 / Tailscale (`100.64.0.0/10`) relays.
+    pub async fn fetch_voice_ice_servers_fast(
+        prep: PreparedCallSignalPoll,
+    ) -> Vec<IceServerCredential> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        fn is_turn_cred(entry: &IceServerCredential) -> bool {
+            entry.urls.iter().any(|u| {
+                let lower = u.to_ascii_lowercase();
+                lower.starts_with("turn:") || lower.starts_with("turns:")
+            })
+        }
+
+        fn is_private_ice_entry(entry: &IceServerCredential) -> bool {
+            let Some(first) = entry.urls.first() else {
+                return false;
+            };
+            let after_scheme = first
+                .split_once(':')
+                .map(|(_, rest)| rest)
+                .unwrap_or(first.as_str());
+            let host_port = after_scheme.split('?').next().unwrap_or(after_scheme);
+            let host = if let Some(rest) = host_port.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(rest)
+            } else {
+                host_port.split(':').next().unwrap_or(host_port)
+            };
+            let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+                return false;
+            };
+            match ip.to_canonical() {
+                std::net::IpAddr::V4(v4) => {
+                    let [a, b, _, _] = v4.octets();
+                    let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
+                    v4.is_private() || v4.is_loopback() || v4.is_link_local() || is_cgnat
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                    v6.is_loopback() || is_ula
+                }
+            }
+        }
+
+        let has_loopback_test_node = prep.nodes.iter().any(is_loopback_node);
         let active_nodes: Vec<_> = prep
             .nodes
             .iter()
@@ -532,35 +571,104 @@ impl DaemonEngine {
         } else {
             active_nodes
         };
-        let futs = target_nodes.into_iter().map(|n| {
-            let c = prep.node_client.clone();
-            let rid = prep.room_id.clone();
-            let id_copy = IdentityKeyPair::from_secret_bytes(prep.identity_secret);
-            async move {
-                let res = tokio::time::timeout(
-                    Duration::from_millis(1800),
-                    c.get_voice_ice_servers(&n, &id_copy, rid.as_deref(), None),
-                )
-                .await;
-                if res.is_err() {
-                    c.note_timeout_for_node(&n);
+        let queried_ids: BTreeSet<_> = target_nodes.iter().map(|n| n.node_id).collect();
+
+        let mut in_flight: FuturesUnordered<_> = target_nodes
+            .into_iter()
+            .map(|n| {
+                let c = prep.node_client.clone();
+                let rid = prep.room_id.clone();
+                let id_copy = IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                async move {
+                    let res = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        c.get_voice_ice_servers(&n, &id_copy, rid.as_deref(), None),
+                    )
+                    .await;
+                    if res.is_err() {
+                        c.note_timeout_for_node(&n);
+                    }
+                    res
                 }
-                res
-            }
-        });
+            })
+            .collect();
+
         let mut servers = Vec::new();
         let mut seen = BTreeSet::new();
-        for res in join_all(futs).await {
-            if let Ok(Ok(list)) = res {
+        let mut first_turn_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            let next_res = if let Some(deadline) = first_turn_deadline {
+                match tokio::time::timeout_at(deadline, in_flight.next()).await {
+                    Ok(Some(res)) => res,
+                    Ok(None) | Err(_) => break,
+                }
+            } else {
+                match in_flight.next().await {
+                    Some(res) => res,
+                    None => break,
+                }
+            };
+            if let Ok(Ok(list)) = next_res {
                 for entry in list {
                     let key = entry.urls.join(",");
                     if !key.is_empty() && seen.insert(key) {
+                        if first_turn_deadline.is_none() && is_turn_cred(&entry) {
+                            // Once a working TURN server responded, wait at most 350ms for faster
+                            // peers so one unreachable/dead node NEVER stalls call setup!
+                            first_turn_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(350));
+                        }
                         servers.push(entry);
                     }
                 }
             }
         }
-        Ok(servers)
+        // Drain any remaining slow futures in the background so backoff notes still apply cleanly.
+        if !in_flight.is_empty() {
+            tokio::spawn(async move {
+                while in_flight.next().await.is_some() {}
+            });
+        }
+
+        // If no TURN relay was returned by configured nodes (e.g. private LAN/Tailscale node has
+        // TURN disabled or unreachable over Wi-Fi), fall back to the public community TURN node.
+        let has_any_turn = servers.iter().any(is_turn_cred);
+        if !has_any_turn && !has_loopback_test_node {
+            let comm = default_community_public_node();
+            if !queried_ids.contains(&comm.node_id) {
+                let id_copy = IdentityKeyPair::from_secret_bytes(prep.identity_secret);
+                if let Ok(Ok(list)) = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    prep.node_client
+                        .get_voice_ice_servers(&comm, &id_copy, prep.room_id.as_deref(), None),
+                )
+                .await
+                {
+                    for entry in list {
+                        let key = entry.urls.join(",");
+                        if !key.is_empty() && seen.insert(key) {
+                            servers.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prioritize publicly routable STUN/TURN servers ahead of RFC1918/Tailscale addresses
+        // so internet Wi-Fi NAT calls always allocate on a mutually reachable public TURN first.
+        servers.sort_by_key(|entry| (is_private_ice_entry(entry), !is_turn_cred(entry)));
+        servers
+    }
+
+    /// Fetches ephemeral STUN/TURN ICE server credentials from all reachable `rune-node`s in parallel.
+    pub async fn get_voice_ice_servers(
+        &self,
+        room_id: Option<&str>,
+        preferred_node: Option<NodeEndpoint>,
+    ) -> Result<Vec<IceServerCredential>, DaemonError> {
+        let prep = self.prepare_poll_call_signals(room_id.map(str::to_string), preferred_node)?;
+        Ok(Self::fetch_voice_ice_servers_fast(prep).await)
     }
 
     pub async fn poll_call_signals(

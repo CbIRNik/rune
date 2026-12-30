@@ -1397,7 +1397,10 @@ async fn embedded_turn_stun_auth_relay_and_anti_ssrf_e2e() {
     let turn_entry = &servers[1];
     assert_eq!(
         turn_entry.urls,
-        vec![format!("turn:127.0.0.1:{turn_port}?transport=udp")]
+        vec![
+            format!("turn:127.0.0.1:{turn_port}?transport=udp"),
+            format!("turn:127.0.0.1:{turn_port}?transport=tcp"),
+        ]
     );
     let username = turn_entry.username.clone().unwrap();
     let password = turn_entry.credential.clone().unwrap();
@@ -1508,6 +1511,146 @@ async fn embedded_turn_stun_auth_relay_and_anti_ssrf_e2e() {
     strict_turn.close().await.unwrap();
     cfg.turn.enabled = false;
     handle.abort();
+}
+
+#[tokio::test]
+async fn embedded_turn_relay_hairpin_tcp_udp_and_send_indication_burst_e2e() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use tokio::net::{TcpStream, UdpSocket};
+    use turn::client::{Client as TurnClient, ClientConfig as TurnClientConfig};
+    use turn::stream::stream_conn;
+    use webrtc_util::Conn;
+
+    let turn_srv = rune_node::turn::EmbeddedTurnServer::start_custom(
+        "127.0.0.1:0",
+        "127.0.0.1".into(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "rune".into(),
+        51401,
+        51600,
+        16,
+        3600,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let runtime = turn_srv.runtime_info();
+    assert!(runtime.tcp_enabled, "embedded TURN MUST expose TCP fallback");
+    let turn_port = turn_srv.bound_addr().port();
+    let turn_addr = format!("127.0.0.1:{turn_port}");
+    let creds = runtime.issue_ice_servers("node".into()).unwrap();
+    assert_eq!(
+        creds[1].urls,
+        vec![
+            format!("turn:127.0.0.1:{turn_port}?transport=udp"),
+            format!("turn:127.0.0.1:{turn_port}?transport=tcp"),
+        ]
+    );
+    let username = creds[1].username.clone().unwrap();
+    let password = creds[1].credential.clone().unwrap();
+
+    // Client A connects via TURN-over-TCP (RFC 8656 §12.5 stream framing)
+    let tcp_stream = TcpStream::connect(&turn_addr).await.unwrap();
+    tcp_stream.set_nodelay(true).unwrap();
+    let tcp_local = tcp_stream.local_addr().unwrap();
+    let tcp_peer = tcp_stream.peer_addr().unwrap();
+    let client_a = TurnClient::new(TurnClientConfig {
+        stun_serv_addr: turn_addr.clone(),
+        turn_serv_addr: turn_addr.clone(),
+        username: username.clone(),
+        password: password.clone(),
+        realm: "rune".into(),
+        software: "rune-tcp-test".into(),
+        rto_in_ms: 0,
+        conn: stream_conn(tcp_stream, tcp_local, tcp_peer),
+        vnet: None,
+    })
+    .await
+    .unwrap();
+    client_a.listen().await.unwrap();
+    let relay_a = client_a.allocate().await.unwrap();
+    let relay_a_addr = relay_a.local_addr().unwrap();
+
+    // Client B connects via TURN-over-UDP to the exact same server
+    let udp_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let client_b = TurnClient::new(TurnClientConfig {
+        stun_serv_addr: turn_addr.clone(),
+        turn_serv_addr: turn_addr,
+        username,
+        password,
+        realm: "rune".into(),
+        software: "rune-udp-test".into(),
+        rto_in_ms: 0,
+        conn: udp_sock,
+        vnet: None,
+    })
+    .await
+    .unwrap();
+    client_b.listen().await.unwrap();
+    let relay_b = client_b.allocate().await.unwrap();
+    let relay_b_addr = relay_b.local_addr().unwrap();
+
+    assert_ne!(relay_a_addr.port(), relay_b_addr.port());
+    assert_eq!(turn_srv.active_allocations(), 2);
+
+    // Establish permissions on both sides by exchanging initial hairpin packets (`SendIndication` -> `DataIndication`)
+    // and then verify a 25-packet burst crosses TCP <-> UDP relay hairpinning with ZERO rate-limit drops!
+    relay_b
+        .send_to(b"bootstrap-b-to-a", relay_a_addr)
+        .await
+        .unwrap();
+    relay_a
+        .send_to(b"bootstrap-a-to-b", relay_b_addr)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let (n, from_a) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        relay_b.recv_from(&mut buf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&buf[..n], b"bootstrap-a-to-b");
+    assert_eq!(from_a.port(), relay_a_addr.port());
+
+    for i in 0u32..25 {
+        let payload = format!("hairpin-pkt-{i}");
+        relay_a
+            .send_to(payload.as_bytes(), relay_b_addr)
+            .await
+            .unwrap();
+        let (n, src) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            relay_b.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..n], payload.as_bytes());
+        assert_eq!(src.port(), relay_a_addr.port());
+
+        let reply = format!("reply-pkt-{i}");
+        relay_b
+            .send_to(reply.as_bytes(), relay_a_addr)
+            .await
+            .unwrap();
+        let (rn, rsrc) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            relay_a.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..rn], reply.as_bytes());
+        assert_eq!(rsrc.port(), relay_b_addr.port());
+    }
+
+    client_a.close().await.unwrap();
+    client_b.close().await.unwrap();
+    turn_srv.close().await.unwrap();
 }
 
 #[tokio::test]
