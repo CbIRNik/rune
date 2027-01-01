@@ -14,16 +14,24 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -50,6 +58,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class MainActivity : AppCompatActivity() {
 
     private lateinit var rootContainer: FrameLayout
+    private var splashView: View? = null
     private var webView: WebView? = null
     private var daemonBootstrap: DaemonBootstrap? = null
     private var allowedUiOrigin: String = ""
@@ -62,6 +71,10 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeAudioMode: String = "idle"
     private val audioModeGuardRunnable = Runnable { applyAndroidHiFiAudioRouting() }
+    private var notificationPermPrompted = false
+    private var renderRecoveryAttempts = 0
+    private var mainFrameLoadRetries = 0
+    private var firstPageLoaded = false
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -159,16 +172,27 @@ class MainActivity : AppCompatActivity() {
             },
         )
 
-        requestNotificationPermissionIfNeeded()
+        showBootSplash("Запуск Rune…")
+        startBootSequence(forceRetry = false, resetRetries = true)
+    }
+
+    private fun startBootSequence(forceRetry: Boolean, resetRetries: Boolean = true) {
+        if (isFinishing || isDestroyed) return
+        if (resetRetries) {
+            mainFrameLoadRetries = 0
+        }
+        firstPageLoaded = false
+        showBootSplash(if (forceRetry) "Повторный запуск Rune…" else "Запуск Rune…")
         RuneDaemonService.ensureStarted(this)
 
         bootExecutor.execute {
-            val res = RuneDaemonService.awaitBootstrap(20)
+            val res = RuneDaemonService.awaitBootstrap(applicationContext, timeoutSec = 25, forceRetry = forceRetry)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 res.onSuccess { bootstrap ->
                     initWebView(bootstrap)
                 }.onFailure { err ->
-                    showBootError(err.message ?: "Failed to start local rune-daemon")
+                    showBootError(err.message ?: "Не удалось запустить локальный демон Rune")
                 }
             }
         }
@@ -176,6 +200,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // If Android 12+ deferred ForegroundService start before onResume, ensure it is active now.
+        if (daemonBootstrap == null) {
+            RuneDaemonService.ensureStarted(this)
+        }
         // Immediately notify WebView to kick WebRTC ICE reconnect & WS/presence reconcile on resume.
         webView?.evaluateJavascript(
             "window.dispatchEvent(new Event('online'));",
@@ -197,19 +225,32 @@ class MainActivity : AppCompatActivity() {
                 // Ignore.
             }
         }
-        RuneDaemonService.setMediaCallActive(this, false)
+        if (activeAudioMode != "idle") {
+            RuneDaemonService.setMediaCallActive(this, false)
+        }
         pluginExecutor.shutdownNow()
         bioExecutor.shutdownNow()
         bootExecutor.shutdownNow()
-        mainHandler.removeCallbacks(audioModeGuardRunnable)
+        mainHandler.removeCallbacksAndMessages(null)
         activeAudioMode = "idle"
         applyAndroidHiFiAudioRouting()
+        destroyWebViewSafely()
+        super.onDestroy()
+    }
+
+    private fun destroyWebViewSafely() {
         webView?.let { wv ->
-            rootContainer.removeView(wv)
-            wv.destroy()
+            try {
+                wv.stopLoading()
+                wv.webChromeClient = null
+                wv.webViewClient = WebViewClient()
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            } catch (_: Throwable) {
+                // Ignore teardown errors on crashed WebView instances.
+            }
         }
         webView = null
-        super.onDestroy()
     }
 
     private fun hasPermission(permission: String): Boolean {
@@ -313,24 +354,131 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showBootError(message: String) {
-        val tv = TextView(this).apply {
-            text = "Rune failed to start:\n$message"
-            setTextColor(Color.parseColor("#E47D7D"))
-            textSize = 14f
-            setPadding(48, 96, 48, 48)
+    private fun showBootSplash(statusText: String) {
+        if (isFinishing || isDestroyed) return
+        val existing = splashView
+        if (existing != null && existing.parent === rootContainer) {
+            (existing.findViewWithTag<TextView>("splash_status"))?.text = statusText
+            existing.visibility = View.VISIBLE
+            existing.bringToFront()
+            return
         }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setPadding(48, 48, 48, 48)
+        }
+        val title = TextView(this).apply {
+            text = "RUNE"
+            setTextColor(Color.parseColor("#DEDAD2"))
+            textSize = 22f
+            letterSpacing = 0.25f
+            gravity = Gravity.CENTER
+        }
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = 32
+                bottomMargin = 20
+            }
+        }
+        val status = TextView(this).apply {
+            tag = "splash_status"
+            text = statusText
+            setTextColor(Color.parseColor("#9A968E"))
+            textSize = 13f
+            gravity = Gravity.CENTER
+        }
+        box.addView(title)
+        box.addView(spinner)
+        box.addView(status)
+        splashView = box
+        rootContainer.addView(box)
+        box.bringToFront()
+    }
+
+    private fun hideBootSplash() {
+        splashView?.let { sv ->
+            (sv.parent as? ViewGroup)?.removeView(sv)
+        }
+        splashView = null
+    }
+
+    private fun showBootError(message: String) {
+        if (isFinishing || isDestroyed) return
+        hideBootSplash()
+        destroyWebViewSafely()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setPadding(64, 96, 64, 64)
+        }
+        val title = TextView(this).apply {
+            text = "Не удалось загрузить Rune"
+            setTextColor(Color.parseColor("#DEDAD2"))
+            textSize = 17f
+            gravity = Gravity.CENTER
+        }
+        val tv = TextView(this).apply {
+            text = message
+            setTextColor(Color.parseColor("#E47D7D"))
+            textSize = 13f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = 16
+                bottomMargin = 32
+            }
+        }
+        val retryBtn = Button(this).apply {
+            text = "Повторить"
+            setTextColor(Color.BLACK)
+            setBackgroundColor(Color.parseColor("#A08447"))
+            setPadding(48, 24, 48, 24)
+            setOnClickListener { btn ->
+                btn.isEnabled = false
+                renderRecoveryAttempts = 0
+                startBootSequence(forceRetry = true, resetRetries = true)
+            }
+        }
+        box.addView(title)
+        box.addView(tv)
+        box.addView(retryBtn)
         rootContainer.removeAllViews()
-        rootContainer.addView(tv)
+        rootContainer.addView(box)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun initWebView(bootstrap: DaemonBootstrap) {
+        if (isFinishing || isDestroyed) return
+        destroyWebViewSafely()
         daemonBootstrap = bootstrap
         allowedUiOrigin = bootstrap.uiUrl
+        firstPageLoaded = false
         val initScript = "window.__RUNE_DESKTOP_IPC__ = ${bootstrap.toWebBootstrapJson()};"
 
-        val wv = WebView(this).apply {
+        val wv = try {
+            WebView(this)
+        } catch (t: Throwable) {
+            showBootError("Android WebView недоступен или обновляется: ${t.message ?: t.javaClass.simpleName}")
+            return
+        }
+        wv.apply {
             setBackgroundColor(Color.BLACK)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -358,7 +506,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(wv, initScript, setOf(bootstrap.uiUrl))
+            try {
+                WebViewCompat.addDocumentStartJavaScript(wv, initScript, setOf(bootstrap.uiUrl))
+            } catch (_: Throwable) {
+                // Synchronous `/__rune_bootstrap.js` in `<head>` already guarantees IPC bootstrap.
+            }
         }
 
         val allowedUri = Uri.parse(allowedUiOrigin)
@@ -394,6 +546,83 @@ class MainActivity : AppCompatActivity() {
                 if (isExactAllowedUiOrigin(url)) {
                     view?.evaluateJavascript(initScript, null)
                 }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (isExactAllowedUiOrigin(url)) {
+                    firstPageLoaded = true
+                    mainFrameLoadRetries = 0
+                    renderRecoveryAttempts = 0
+                    hideBootSplash()
+                    if (!notificationPermPrompted) {
+                        notificationPermPrompted = true
+                        mainHandler.postDelayed({
+                            if (!isFinishing && !isDestroyed) {
+                                requestNotificationPermissionIfNeeded()
+                            }
+                        }, 600)
+                    }
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame != true) return
+                val desc = error?.description?.toString() ?: "Ошибка загрузки интерфейса"
+                val code = error?.errorCode ?: -1
+                Log.w("MainActivity", "Main frame WebView load error ($code): $desc")
+                if (mainFrameLoadRetries < 3 && !isFinishing && !isDestroyed) {
+                    val attempt = ++mainFrameLoadRetries
+                    val delayMs = attempt * 500L
+                    showBootSplash("Подключение к локальному узлу ($attempt/3)…")
+                    mainHandler.postDelayed({
+                        if (isFinishing || isDestroyed) return@postDelayed
+                        if (attempt >= 2) {
+                            startBootSequence(forceRetry = true, resetRetries = false)
+                        } else {
+                            webView?.loadUrl(bootstrap.uiUrl)
+                        }
+                    }, delayMs)
+                } else {
+                    showBootError("Ошибка загрузки UI ($code): $desc")
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                val crashed = detail?.didCrash() ?: true
+                Log.e("MainActivity", "WebView render process gone (didCrash=$crashed, attempt=$renderRecoveryAttempts)")
+                destroyWebViewSafely()
+                if (isFinishing || isDestroyed) return true
+                if (renderRecoveryAttempts < 2) {
+                    renderRecoveryAttempts += 1
+                    showBootSplash("Восстановление интерфейса…")
+                    val currentBoot = daemonBootstrap
+                    mainHandler.postDelayed({
+                        if (isFinishing || isDestroyed) return@postDelayed
+                        if (currentBoot != null) {
+                            initWebView(currentBoot)
+                        } else {
+                            startBootSequence(forceRetry = true)
+                        }
+                    }, 350)
+                } else {
+                    showBootError(
+                        if (crashed) {
+                            "Процесс рендеринга WebView завершился с ошибкой. Нажмите «Повторить»."
+                        } else {
+                            "Система освободила память WebView. Нажмите «Повторить»."
+                        },
+                    )
+                }
+                return true
             }
         }
 
@@ -463,9 +692,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         rootContainer.removeAllViews()
+        splashView = null
         rootContainer.addView(wv)
         webView = wv
+        showBootSplash("Загрузка интерфейса…")
         wv.loadUrl(bootstrap.uiUrl)
+        // Safety guard: never leave native splash obscuring WebView if onPageFinished is delayed.
+        mainHandler.postDelayed({
+            if (!isFinishing && !isDestroyed && !firstPageLoaded && webView === wv) {
+                hideBootSplash()
+            }
+        }, 8000)
     }
 
     private fun openExternalBrowser(url: String) {

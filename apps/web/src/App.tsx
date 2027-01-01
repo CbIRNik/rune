@@ -142,6 +142,7 @@ import {
 } from './components/ChatHall';
 import type { SearchDestination } from './components/GroupAndSearchModals';
 import { GuildRail } from './components/GuildRail';
+import { LockScreen } from './components/LockScreen';
 import type { ProfileSection } from './components/ProfilePage';
 import type { PromptModalState } from './components/AppInlineModals';
 import type {
@@ -167,9 +168,6 @@ import {
   previewFromRichBody,
 } from './utils/richMessage';
 
-const LazyLockScreen = lazy(() =>
-  import('./components/LockScreen').then((m) => ({ default: m.LockScreen })),
-);
 const LazyProfilePage = lazy(() =>
   import('./components/ProfilePage').then((m) => ({ default: m.ProfilePage })),
 );
@@ -7887,25 +7885,23 @@ export const App: React.FC = () => {
 
   if (locked) {
     return (
-      <Suspense fallback={<div className="rune-shell" />}>
-        <LazyLockScreen
-          profiles={profiles}
-          profilesLoaded={profilesLoaded}
-          activeProfileId={activeProfileId}
-          daemonStatus={daemonStatus}
-          daemonConfig={daemonConfig}
-          daemonDetail={daemonDetail}
-          biometricSupported={biometricStatus.supported}
-          biometricLabel={biometricStatus.label}
-          onUnlock={handleUnlock}
-          onBiometricUnlock={handleBiometricUnlock}
-          onCreateAccount={handleCreateAccount}
-          onRecoverAccount={handleRecoverAccount}
-          onDeleteLocalProfile={handleDeleteLocalProfile}
-          onConnectDaemon={(cfg) => handleConnectDaemon(cfg, false)}
-          onDisconnectDaemon={handleDisconnectDaemon}
-        />
-      </Suspense>
+      <LockScreen
+        profiles={profiles}
+        profilesLoaded={profilesLoaded}
+        activeProfileId={activeProfileId}
+        daemonStatus={daemonStatus}
+        daemonConfig={daemonConfig}
+        daemonDetail={daemonDetail}
+        biometricSupported={biometricStatus.supported}
+        biometricLabel={biometricStatus.label}
+        onUnlock={handleUnlock}
+        onBiometricUnlock={handleBiometricUnlock}
+        onCreateAccount={handleCreateAccount}
+        onRecoverAccount={handleRecoverAccount}
+        onDeleteLocalProfile={handleDeleteLocalProfile}
+        onConnectDaemon={(cfg) => handleConnectDaemon(cfg, false)}
+        onDisconnectDaemon={handleDisconnectDaemon}
+      />
     );
   }
 

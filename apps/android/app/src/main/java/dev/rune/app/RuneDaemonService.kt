@@ -14,22 +14,30 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.io.File
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 
 class RuneDaemonService : Service() {
 
     companion object {
+        private const val TAG = "RuneDaemonService"
         const val FG_CHANNEL_ID = "rune_daemon_fg"
         const val MSG_CHANNEL_ID = "rune_messages"
         private const val FG_NOTIFICATION_ID = 1001
 
-        private val executor = Executors.newSingleThreadExecutor()
+        private val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "rune-daemon-coord").apply { isDaemon = true }
+        }
+        private val bootLock = Any()
+        private val assetExtractLock = Any()
 
         @Volatile
         var bootstrap: DaemonBootstrap? = null
@@ -39,66 +47,247 @@ class RuneDaemonService : Service() {
         var startupError: String? = null
             private set
 
+        private var bootFuture: CompletableFuture<DaemonBootstrap>? = null
+
         const val ACTION_UPDATE_MEDIA_STATE = "dev.rune.app.ACTION_UPDATE_MEDIA_STATE"
         const val EXTRA_MEDIA_ACTIVE = "media_active"
 
-        @Volatile
-        private var readyLatch = CountDownLatch(1)
-
         private val serviceGen = AtomicLong(0L)
 
+        /**
+         * Starts the foreground service safely (never throwing `ForegroundServiceStartNotAllowedException`
+         * on Android 12–15) AND immediately initiates daemon boot without waiting for asynchronous
+         * Android Service Binder scheduling.
+         */
         fun ensureStarted(context: Context) {
-            val intent = Intent(context, RuneDaemonService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            val appCtx = context.applicationContext
+            // Advance generation BEFORE booting so a queued `Service.onDestroy()` from a previous
+            // instance can never race and stop the daemon needed by the newly opened Activity.
+            serviceGen.incrementAndGet()
+            ensureBootStarted(appCtx)
+            val intent = Intent(appCtx, RuneDaemonService::class.java)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appCtx.startForegroundService(intent)
+                } else {
+                    appCtx.startService(intent)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "startForegroundService deferred/denied, falling back to background service/in-process daemon: ${t.message}")
+                try {
+                    appCtx.startService(intent)
+                } catch (_: Throwable) {
+                    // Embedded Rust daemon still runs cleanly inside this process even if Android 12+
+                    // temporarily blocks FGS launch before Activity reaches RESUMED.
+                }
             }
         }
 
         fun setMediaCallActive(context: Context, active: Boolean) {
+            // Never launch a foreground service just to report "idle" (avoids Android 12+ FGS exceptions in onDestroy).
+            if (!active && bootstrap == null) return
+            val appCtx = context.applicationContext
             try {
-                val intent = Intent(context, RuneDaemonService::class.java).apply {
+                val intent = Intent(appCtx, RuneDaemonService::class.java).apply {
                     action = ACTION_UPDATE_MEDIA_STATE
                     putExtra(EXTRA_MEDIA_ACTIVE, active)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
+                if (active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appCtx.startForegroundService(intent)
                 } else {
-                    context.startService(intent)
+                    appCtx.startService(intent)
                 }
             } catch (_: Throwable) {
                 // Ignore if service cannot be updated in background.
             }
         }
 
-        fun awaitBootstrap(timeoutSec: Long = 15): Result<DaemonBootstrap> {
+        /**
+         * Idempotently starts (or returns the in-flight) single-flight boot future for `librune_android.so`.
+         * Completely eliminates the old `readyLatch` replacement race where `MainActivity` could block
+         * forever on an orphaned `CountDownLatch` while `Service.onCreate()` replaced it.
+         */
+        private fun ensureBootStarted(appContext: Context, forceRetry: Boolean = false): CompletableFuture<DaemonBootstrap> {
+            synchronized(bootLock) {
+                bootstrap?.let { ready ->
+                    return CompletableFuture.completedFuture(ready)
+                }
+                val existing = bootFuture
+                if (!forceRetry && existing != null && !existing.isCompletedExceptionally && !existing.isCancelled) {
+                    return existing
+                }
+                val future = CompletableFuture<DaemonBootstrap>()
+                bootFuture = future
+                startupError = null
+                executor.execute {
+                    try {
+                        bootstrap?.let { already ->
+                            future.complete(already)
+                            return@execute
+                        }
+                        val webDir = extractWebAssetsIfNeeded(appContext)
+                        val res = NativeDaemon.start(appContext.filesDir.absolutePath, webDir.absolutePath)
+                        res.onSuccess { boot ->
+                            synchronized(bootLock) {
+                                bootstrap = boot
+                                startupError = null
+                            }
+                            future.complete(boot)
+                        }.onFailure { err ->
+                            val msg = err.message ?: err.toString()
+                            Log.e(TAG, "NativeDaemon.start failed: $msg", err)
+                            synchronized(bootLock) {
+                                startupError = msg
+                                if (bootFuture === future) {
+                                    bootFuture = null
+                                }
+                            }
+                            future.completeExceptionally(err)
+                        }
+                    } catch (t: Throwable) {
+                        val msg = t.message ?: t.toString()
+                        Log.e(TAG, "Unexpected Android daemon boot error: $msg", t)
+                        synchronized(bootLock) {
+                            startupError = msg
+                            if (bootFuture === future) {
+                                bootFuture = null
+                            }
+                        }
+                        future.completeExceptionally(t)
+                    }
+                }
+                return future
+            }
+        }
+
+        fun awaitBootstrap(context: Context, timeoutSec: Long = 20, forceRetry: Boolean = false): Result<DaemonBootstrap> {
             bootstrap?.let { return Result.success(it) }
-            readyLatch.await(timeoutSec, TimeUnit.SECONDS)
-            bootstrap?.let { return Result.success(it) }
-            return Result.failure(
-                IllegalStateException(startupError ?: "Timed out waiting for rune-daemon"),
-            )
+            val future = ensureBootStarted(context.applicationContext, forceRetry = forceRetry)
+            return try {
+                val boot = future.get(timeoutSec, TimeUnit.SECONDS)
+                Result.success(boot)
+            } catch (e: TimeoutException) {
+                Result.failure(
+                    IllegalStateException(startupError ?: "Timed out waiting for rune-daemon (${timeoutSec}s)"),
+                )
+            } catch (e: ExecutionException) {
+                val cause = e.cause ?: e
+                Result.failure(
+                    IllegalStateException(cause.message ?: startupError ?: "Failed to start rune-daemon", cause),
+                )
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                Result.failure(IllegalStateException("Interrupted while starting rune-daemon"))
+            } catch (t: Throwable) {
+                Result.failure(IllegalStateException(t.message ?: "Failed to start rune-daemon", t))
+            }
+        }
+
+        /**
+         * Atomically extracts `assets/web` into `filesDir/web-dist` using a staging directory so
+         * interrupted installs/updates or concurrent startups can NEVER leave partial/broken JS chunks.
+         */
+        private fun extractWebAssetsIfNeeded(context: Context): File {
+            synchronized(assetExtractLock) {
+                val filesDir = context.filesDir
+                val targetDir = File(filesDir, "web-dist")
+                val stampFile = File(targetDir, ".version-stamp")
+                val assetsSubdir = File(targetDir, "assets")
+                val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+                val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    pkgInfo.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION")
+                    pkgInfo.versionCode.toLong()
+                }
+                val expectedStamp = "${pkgInfo.versionName}-$versionCode"
+
+                if (
+                    targetDir.isDirectory &&
+                    File(targetDir, "index.html").isFile &&
+                    assetsSubdir.isDirectory &&
+                    (assetsSubdir.list()?.isNotEmpty() == true) &&
+                    stampFile.isFile &&
+                    runCatching { stampFile.readText().trim() == expectedStamp }.getOrDefault(false)
+                ) {
+                    return targetDir
+                }
+
+                // Clean up any stale temporary extraction directories from prior interrupted launches.
+                filesDir.listFiles()?.forEach { child ->
+                    if (child.name.startsWith("web-dist.tmp.") || child.name.startsWith("web-dist.old.")) {
+                        runCatching { child.deleteRecursively() }
+                    }
+                }
+
+                val stagingDir = File(filesDir, "web-dist.tmp.${System.currentTimeMillis()}")
+                if (stagingDir.exists()) {
+                    stagingDir.deleteRecursively()
+                }
+                if (!stagingDir.mkdirs()) {
+                    throw IllegalStateException("Failed to create web-dist staging directory")
+                }
+
+                try {
+                    copyAssetTree(context, "web", stagingDir)
+                    val stagedIndex = File(stagingDir, "index.html")
+                    if (!stagedIndex.isFile || stagedIndex.length() == 0L) {
+                        throw IllegalStateException("Extracted web assets missing index.html")
+                    }
+                    File(stagingDir, ".version-stamp").writeText(expectedStamp)
+
+                    val backupDir = File(filesDir, "web-dist.old.${System.currentTimeMillis()}")
+                    if (targetDir.exists()) {
+                        if (!targetDir.renameTo(backupDir)) {
+                            targetDir.deleteRecursively()
+                        }
+                    }
+                    if (!stagingDir.renameTo(targetDir)) {
+                        // Fallback if rename across mount/dir state fails: copy cleanly into targetDir.
+                        if (targetDir.exists()) targetDir.deleteRecursively()
+                        stagingDir.copyRecursively(targetDir, overwrite = true)
+                        stagingDir.deleteRecursively()
+                    }
+                    if (backupDir.exists()) {
+                        runCatching { backupDir.deleteRecursively() }
+                    }
+                    return targetDir
+                } catch (t: Throwable) {
+                    runCatching { stagingDir.deleteRecursively() }
+                    throw t
+                }
+            }
+        }
+
+        private fun copyAssetTree(context: Context, assetPath: String, destDir: File) {
+            val children = context.assets.list(assetPath) ?: return
+            if (children.isEmpty()) {
+                destDir.parentFile?.mkdirs()
+                context.assets.open(assetPath).use { input ->
+                    destDir.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            } else {
+                destDir.mkdirs()
+                for (child in children) {
+                    copyAssetTree(context, "$assetPath/$child", File(destDir, child))
+                }
+            }
         }
     }
 
     private var cpuWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var mediaCallActive = false
-    @Volatile
-    private var serviceDestroyed = false
     private var instanceGen = 0L
 
     override fun onCreate() {
         super.onCreate()
-        serviceDestroyed = false
         instanceGen = serviceGen.incrementAndGet()
-        if (bootstrap == null) {
-            readyLatch = CountDownLatch(1)
-        }
         createNotificationChannels()
         startForegroundSafe(false)
-        bootDaemonAsync()
+        ensureBootStarted(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -110,9 +299,7 @@ class RuneDaemonService : Service() {
         } else {
             startForegroundSafe(mediaCallActive)
         }
-        if (bootstrap == null) {
-            bootDaemonAsync()
-        }
+        ensureBootStarted(applicationContext)
         return START_STICKY
     }
 
@@ -167,23 +354,24 @@ class RuneDaemonService : Service() {
     }
 
     override fun onDestroy() {
-        serviceDestroyed = true
         val destroyedGen = instanceGen
         updatePowerLocks(false)
         // Dispatch NativeDaemon.stop() on the single-threaded daemon executor so it NEVER blocks
         // the Android main UI thread (zero ANR!) and cleanly serializes with start() without
-        // clobbering a recreated Service instance's latch.
+        // clobbering a recreated Service instance.
         executor.execute {
+            if (serviceGen.get() != destroyedGen) {
+                return@execute
+            }
             try {
-                if (serviceGen.get() == destroyedGen) {
-                    NativeDaemon.stop()
-                }
+                NativeDaemon.stop()
             } finally {
-                if (serviceGen.get() == destroyedGen) {
-                    bootstrap = null
-                    startupError = null
-                    readyLatch.countDown()
-                    readyLatch = CountDownLatch(1)
+                synchronized(bootLock) {
+                    if (serviceGen.get() == destroyedGen) {
+                        bootstrap = null
+                        startupError = null
+                        bootFuture = null
+                    }
                 }
             }
         }
@@ -211,10 +399,10 @@ class RuneDaemonService : Service() {
 
     private fun startForegroundSafe(mediaActive: Boolean) {
         val notif = buildForegroundNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var fgTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            if (mediaActive) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                var fgTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                if (mediaActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     fgTypes = fgTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                     val hasMic = ContextCompat.checkSelfPermission(
                         this,
@@ -224,15 +412,18 @@ class RuneDaemonService : Service() {
                         fgTypes = fgTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     }
                 }
+                try {
+                    startForeground(FG_NOTIFICATION_ID, notif, fgTypes)
+                } catch (_: Throwable) {
+                    // Fallback safely if OS denies microphone/media FGS in background on Android 14+.
+                    startForeground(FG_NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                }
+            } else {
+                startForeground(FG_NOTIFICATION_ID, notif)
             }
-            try {
-                startForeground(FG_NOTIFICATION_ID, notif, fgTypes)
-            } catch (_: SecurityException) {
-                // Fallback safely if OS denies microphone FGS in background.
-                startForeground(FG_NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            }
-        } else {
-            startForeground(FG_NOTIFICATION_ID, notif)
+        } catch (t: Throwable) {
+            // Never crash the app process on Android 12–15 `ForegroundServiceStartNotAllowedException`.
+            Log.w(TAG, "startForeground denied by OS: ${t.message}")
         }
     }
 
@@ -277,83 +468,5 @@ class RuneDaemonService : Service() {
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setContentIntent(pending)
             .build()
-    }
-
-    private fun bootDaemonAsync() {
-        executor.execute {
-            if (serviceDestroyed) {
-                readyLatch.countDown()
-                return@execute
-            }
-            if (bootstrap != null) {
-                readyLatch.countDown()
-                return@execute
-            }
-            try {
-                val webDir = extractWebAssetsIfNeeded()
-                val res = NativeDaemon.start(filesDir.absolutePath, webDir.absolutePath)
-                if (serviceDestroyed) {
-                    NativeDaemon.stop()
-                    return@execute
-                }
-                res.onSuccess { boot ->
-                    bootstrap = boot
-                    startupError = null
-                }.onFailure { err ->
-                    startupError = err.message ?: err.toString()
-                }
-            } catch (t: Throwable) {
-                startupError = t.message ?: t.toString()
-            } finally {
-                readyLatch.countDown()
-            }
-        }
-    }
-
-    private fun extractWebAssetsIfNeeded(): File {
-        val targetDir = File(filesDir, "web-dist")
-        val stampFile = File(targetDir, ".version-stamp")
-        val pkgInfo = packageManager.getPackageInfo(packageName, 0)
-        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pkgInfo.longVersionCode
-        } else {
-            @Suppress("DEPRECATION")
-            pkgInfo.versionCode.toLong()
-        }
-        val expectedStamp = "${pkgInfo.versionName}-$versionCode"
-
-        if (
-            targetDir.isDirectory &&
-            File(targetDir, "index.html").isFile &&
-            stampFile.isFile &&
-            stampFile.readText().trim() == expectedStamp
-        ) {
-            return targetDir
-        }
-
-        if (targetDir.exists()) {
-            targetDir.deleteRecursively()
-        }
-        targetDir.mkdirs()
-        copyAssetTree("web", targetDir)
-        stampFile.writeText(expectedStamp)
-        return targetDir
-    }
-
-    private fun copyAssetTree(assetPath: String, destDir: File) {
-        val children = assets.list(assetPath) ?: return
-        if (children.isEmpty()) {
-            destDir.parentFile?.mkdirs()
-            assets.open(assetPath).use { input ->
-                destDir.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            }
-        } else {
-            destDir.mkdirs()
-            for (child in children) {
-                copyAssetTree("$assetPath/$child", File(destDir, child))
-            }
-        }
     }
 }

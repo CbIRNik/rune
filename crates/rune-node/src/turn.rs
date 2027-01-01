@@ -876,12 +876,43 @@ impl EmbeddedTurnServer {
         allow_loopback: bool,
         secret_override: Option<[u8; 32]>,
     ) -> Result<Self, NodeError> {
-        let udp = UdpSocket::bind(listen_udp).await.map_err(|e| {
-            NodeError::ServiceUnavailable(format!(
-                "failed to bind TURN UDP socket '{listen_udp}': {e}"
-            ))
+        let ephemeral_port = listen_udp.trim().ends_with(":0");
+        let mut chosen_pair: Option<(UdpSocket, SocketAddr, Option<TcpListener>)> = None;
+        let attempts = if ephemeral_port { 8 } else { 1 };
+        for attempt in 0..attempts {
+            let udp = UdpSocket::bind(listen_udp).await.map_err(|e| {
+                NodeError::ServiceUnavailable(format!(
+                    "failed to bind TURN UDP socket '{listen_udp}': {e}"
+                ))
+            })?;
+            let bound_addr = udp.local_addr().map_err(NodeError::Io)?;
+            match TcpListener::bind(bound_addr).await {
+                Ok(tcp_listener) => {
+                    chosen_pair = Some((udp, bound_addr, Some(tcp_listener)));
+                    break;
+                }
+                Err(err) if ephemeral_port && attempt + 1 < attempts => {
+                    tracing::debug!(
+                        addr = %bound_addr,
+                        error = %err,
+                        "ephemeral TURN UDP port collided with existing TCP socket; retrying"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        addr = %bound_addr,
+                        error = %err,
+                        "failed to bind optional TURN-over-TCP listener; continuing with UDP TURN only"
+                    );
+                    chosen_pair = Some((udp, bound_addr, None));
+                    break;
+                }
+            }
+        }
+        let (udp, bound_addr, tcp_listener_opt) = chosen_pair.ok_or_else(|| {
+            NodeError::ServiceUnavailable(format!("failed to bind TURN socket '{listen_udp}'"))
         })?;
-        let bound_addr = udp.local_addr().map_err(NodeError::Io)?;
         let public_port = public_port_override.unwrap_or(bound_addr.port());
 
         let secret_key = secret_override.unwrap_or_else(|| {
@@ -939,11 +970,10 @@ impl EmbeddedTurnServer {
             NodeError::ServiceUnavailable(format!("failed to start embedded TURN server: {e}"))
         })?;
 
-        // Bind TURN-over-TCP (RFC 8656 §12.5) on the same port so clients behind strict
+        // Start TURN-over-TCP (RFC 8656 §12.5) on the same port so clients behind strict
         // Wi-Fi / CGNAT / corporate firewalls that block UDP 3478 connect seamlessly over TCP!
         let (tcp_shutdown_tx, mut tcp_shutdown_rx) = watch::channel(false);
-        let tcp_enabled = match TcpListener::bind(bound_addr).await {
-            Ok(tcp_listener) => {
+        let tcp_enabled = if let Some(tcp_listener) = tcp_listener_opt {
                 let tcp_sem = Arc::new(Semaphore::new(max_alloc));
                 let tcp_realm = realm.clone();
                 let tcp_auth = Arc::clone(&auth_handler);
@@ -1014,15 +1044,8 @@ impl EmbeddedTurnServer {
                     }
                 });
                 true
-            }
-            Err(err) => {
-                tracing::warn!(
-                    addr = %bound_addr,
-                    error = %err,
-                    "failed to bind optional TURN-over-TCP listener; continuing with UDP TURN only"
-                );
-                false
-            }
+        } else {
+            false
         };
 
         let runtime = TurnRuntimeInfo {

@@ -722,10 +722,14 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
 
+    const isAndroidWebView =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { __RUNE_ANDROID__?: unknown }).__RUNE_ANDROID__);
+
     const gl = canvas.getContext('webgl2', {
-      antialias: true,
+      antialias: !isAndroidWebView,
       alpha: false,
-      powerPreference: 'high-performance',
+      powerPreference: isAndroidWebView ? 'default' : 'high-performance',
     });
     if (!gl) {
       setWebglFailed(true);
@@ -733,7 +737,9 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     }
     setWebglFailed(false);
 
-    const useFloat = Boolean(gl.getExtension('EXT_color_buffer_float'));
+    // Avoid RGBA16F + 4x MSAA multi-FBO VRAM spikes on Android WebView GPUs (Adreno/Mali/ANGLE),
+    // which otherwise trigger WebView renderer OOM / process kills on unlock.
+    const useFloat = !isAndroidWebView && Boolean(gl.getExtension('EXT_color_buffer_float'));
 
     const shaders: WebGLShader[] = [];
     const programs: WebGLProgram[] = [];
@@ -971,7 +977,9 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     const uCompScene = gl.getUniformLocation(pComp, 'uScene');
     const uCompBloom = gl.getUniformLocation(pComp, 'uBloom');
     const uCompTexel = gl.getUniformLocation(pComp, 'uTexel');
-    const msaaSamples = Math.min(4, Number(gl.getParameter(gl.MAX_SAMPLES)) || 0);
+    const msaaSamples = isAndroidWebView
+      ? 0
+      : Math.min(4, Number(gl.getParameter(gl.MAX_SAMPLES)) || 0);
 
     let innerFbo: FboTarget | null = null;
     let sceneFbo: FboTarget | null = null;
@@ -1075,22 +1083,29 @@ export const RuneCrystal3D: React.FC<RuneCrystal3DProps> = ({
     };
 
     const resize = () => {
-      const rect = canvas.getBoundingClientRect();
-      // Full native Retina DPR (up to 2.0x) + 4x WebGL2 MSAA for crystal-clear facets & runes
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
-      const w = Math.max(2, Math.floor((rect.width || 300) * dpr));
-      const h = Math.max(2, Math.floor((rect.height || 300) * dpr));
-      if (canvas.width === w && canvas.height === h && sceneFbo) return;
-      canvas.width = w;
-      canvas.height = h;
-      deleteFbo(innerFbo);
-      deleteFbo(sceneFbo);
-      deleteFbo(bloomA);
-      deleteFbo(bloomB);
-      innerFbo = makeFbo(w, h, true, true);
-      sceneFbo = makeFbo(w, h, true, true);
-      bloomA = makeFbo(Math.max(2, w >> 1), Math.max(2, h >> 1), false, false);
-      bloomB = makeFbo(Math.max(2, w >> 1), Math.max(2, h >> 1), false, false);
+      try {
+        const rect = canvas.getBoundingClientRect();
+        // Full native Retina DPR (up to 2.0x) + 4x WebGL2 MSAA on desktop;
+        // bounded DPR (1.25x) & RGBA8 without MSAA FBOs on Android WebView to prevent GPU OOM.
+        const maxDpr = isAndroidWebView ? 1.25 : 2.0;
+        const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+        const w = Math.max(2, Math.floor((rect.width || 300) * dpr));
+        const h = Math.max(2, Math.floor((rect.height || 300) * dpr));
+        if (canvas.width === w && canvas.height === h && sceneFbo) return;
+        canvas.width = w;
+        canvas.height = h;
+        deleteFbo(innerFbo);
+        deleteFbo(sceneFbo);
+        deleteFbo(bloomA);
+        deleteFbo(bloomB);
+        innerFbo = makeFbo(w, h, true, !isAndroidWebView);
+        sceneFbo = makeFbo(w, h, true, !isAndroidWebView);
+        bloomA = makeFbo(Math.max(2, w >> 1), Math.max(2, h >> 1), false, false);
+        bloomB = makeFbo(Math.max(2, w >> 1), Math.max(2, h >> 1), false, false);
+      } catch (err) {
+        console.error('RuneCrystal3D FBO resize failed:', err);
+        setWebglFailed(true);
+      }
     };
 
     resize();

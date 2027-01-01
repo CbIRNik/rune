@@ -89,7 +89,85 @@ fn mime_type_for_path(path: &Path) -> &'static str {
     }
 }
 
-async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> Response {
+#[derive(Clone)]
+struct StaticUiState {
+    web_root: Arc<PathBuf>,
+    bootstrap_js: Arc<String>,
+}
+
+/// Injects synchronous `/__rune_bootstrap.js` directly into `<head>` (strictly CSP `script-src 'self'`
+/// compliant, zero `unsafe-inline`) and strips external Google Fonts `<link>` tags that are blocked
+/// by CSP on Android and add pointless network stalls on cold start.
+fn prepare_android_index_html(raw_html: &str) -> String {
+    let mut cleaned_lines: Vec<&str> = Vec::with_capacity(32);
+    let mut skipping_font_link = false;
+    for line in raw_html.lines() {
+        let trimmed = line.trim();
+        if skipping_font_link {
+            if trimmed.contains("/>") || trimmed.contains('>') {
+                skipping_font_link = false;
+            }
+            continue;
+        }
+        if trimmed.contains("fonts.googleapis.com") || trimmed.contains("fonts.gstatic.com") {
+            if !(trimmed.contains("/>") || trimmed.contains('>')) {
+                skipping_font_link = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("<link") && !trimmed.contains('>') {
+            // Multi-line `<link` (e.g. Google Fonts stylesheet split across lines): buffer check
+            // handled cleanly below via simple regex-free fallback if needed; keep non-font links.
+        }
+        cleaned_lines.push(line);
+    }
+    let mut out = cleaned_lines.join("\n");
+    // Also strip any multi-line `<link ... fonts.googleapis.com ... />` block safely.
+    while let Some(font_pos) = out.find("fonts.googleapis.com") {
+        let Some(link_start) = out[..font_pos].rfind("<link") else {
+            break;
+        };
+        let Some(rel_end) = out[font_pos..].find('>') else {
+            break;
+        };
+        let link_end = font_pos + rel_end + 1;
+        out.replace_range(link_start..link_end, "");
+    }
+
+    const BOOT_TAG: &str = r#"<script src="/__rune_bootstrap.js"></script>"#;
+    if !out.contains(BOOT_TAG) {
+        if let Some(pos) = out.find("<head>") {
+            let insert_at = pos + "<head>".len();
+            out.insert_str(insert_at, &format!("\n    {BOOT_TAG}"));
+        } else if let Some(pos) = out.find("</head>") {
+            out.insert_str(pos, &format!("    {BOOT_TAG}\n  "));
+        } else {
+            out.insert_str(0, &format!("{BOOT_TAG}\n"));
+        }
+    }
+    out
+}
+
+async fn serve_bootstrap_js(State(state): State<StaticUiState>) -> Response {
+    let mut resp = Response::new(axum::body::Body::from(state.bootstrap_js.as_bytes().to_vec()));
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn serve_static_asset(State(state): State<StaticUiState>, uri: Uri) -> Response {
+    let web_root = &state.web_root;
     let raw_path = uri.path().trim_start_matches('/');
     let rel_path = if raw_path.is_empty() {
         "index.html"
@@ -112,9 +190,19 @@ async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> R
         }
     };
 
+    let is_index_html = target.file_name().and_then(|n| n.to_str()) == Some("index.html");
+
     match tokio::fs::read(&target).await {
         Ok(bytes) => {
-            let mut resp = Response::new(axum::body::Body::from(bytes));
+            let body_bytes = if is_index_html {
+                match String::from_utf8(bytes) {
+                    Ok(html) => prepare_android_index_html(&html).into_bytes(),
+                    Err(e) => e.into_bytes(),
+                }
+            } else {
+                bytes
+            };
+            let mut resp = Response::new(axum::body::Body::from(body_bytes));
             let headers = resp.headers_mut();
             headers.insert(
                 header::CONTENT_TYPE,
@@ -122,7 +210,11 @@ async fn serve_static_asset(State(web_root): State<Arc<PathBuf>>, uri: Uri) -> R
             );
             headers.insert(
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
+                HeaderValue::from_static(if is_index_html {
+                    "no-store, no-cache"
+                } else {
+                    "no-cache"
+                }),
             );
             headers.insert(
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -374,10 +466,24 @@ pub fn start_embedded_android_daemon(
                 let ipc_router = build_ipc_router(ipc_state.clone())
                     .merge(build_android_biometric_router(ipc_state.clone()));
 
+                let bootstrap_json = serde_json::json!({
+                    "baseUrl": ipc_base,
+                    "token": token.to_string(),
+                    "appVersion": env!("CARGO_PKG_VERSION"),
+                })
+                .to_string();
+                let static_state = StaticUiState {
+                    web_root: Arc::new(canon_web),
+                    bootstrap_js: Arc::new(format!(
+                        "window.__RUNE_DESKTOP_IPC__ = {bootstrap_json};\n"
+                    )),
+                };
+
                 let ui_router = build_audio_proxy_router(ipc_state).merge(
                     Router::new()
+                        .route("/__rune_bootstrap.js", get(serve_bootstrap_js))
                         .fallback(get(serve_static_asset))
-                        .with_state(Arc::new(canon_web)),
+                        .with_state(static_state),
                 );
 
                 let ipc_task = tokio::spawn(async move {
@@ -501,5 +607,33 @@ mod tests {
         assert_eq!(mime_type_for_path(Path::new("index.html")), "text/html; charset=utf-8");
         assert_eq!(mime_type_for_path(Path::new("app.js")), "application/javascript; charset=utf-8");
         assert_eq!(mime_type_for_path(Path::new("style.css")), "text/css; charset=utf-8");
+    }
+
+    #[test]
+    fn prepare_android_index_html_injects_bootstrap_and_strips_google_fonts() {
+        let html = r#"<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/assets/index.js"></script>
+  </body>
+</html>"#;
+        let out = prepare_android_index_html(html);
+        assert!(out.contains(r#"<script src="/__rune_bootstrap.js"></script>"#));
+        assert!(!out.contains("fonts.googleapis.com"));
+        assert!(!out.contains("fonts.gstatic.com"));
+        assert!(
+            out.find("/__rune_bootstrap.js").unwrap() < out.find("/assets/index.js").unwrap(),
+            "bootstrap script must execute before main ES module bundle"
+        );
     }
 }

@@ -6,14 +6,14 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val runeVersionName = System.getenv("RUNE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.28"
+val runeVersionName = System.getenv("RUNE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.29"
 val runeVersionCode = System.getenv("RUNE_VERSION_CODE")?.toIntOrNull() ?: run {
     val core = runeVersionName.substringBefore("-")
     val pre = runeVersionName.substringAfter("-", "")
     val parts = core.split(".")
     val major = parts.getOrNull(0)?.toIntOrNull() ?: 0
     val minor = parts.getOrNull(1)?.toIntOrNull() ?: 1
-    val patch = parts.getOrNull(2)?.toIntOrNull() ?: 28
+    val patch = parts.getOrNull(2)?.toIntOrNull() ?: 29
     val preOffset = if (pre.isEmpty()) {
         99
     } else {
