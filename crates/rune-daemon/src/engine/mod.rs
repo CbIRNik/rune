@@ -459,6 +459,8 @@ pub struct DaemonEngine {
     peer_addrs: HashMap<RuneId, EndpointAddr>,
     /// Rate-limits periodic `UserProfileCard` background fetches per `RuneId` (seconds).
     profile_fetch_ts: HashMap<RuneId, i64>,
+    /// Rate-limits multi-device `GroupDeviceJoinRequest` broadcasts per `GroupId` (seconds).
+    group_device_join_req_ts: HashMap<GroupId, i64>,
     /// In-RAM cache of verified non-revoked peer X25519 device keys (from `UserProfileCard`s & `VoiceState`s)
     /// so E2EE call signaling works seamlessly across multi-device friends AND non-friend guild voice peers!
     peer_x25519_cache: HashMap<RuneId, Vec<rune_proto::X25519PublicKeyBytes>>,
@@ -519,6 +521,7 @@ impl DaemonEngine {
             active_voice_room: None,
             peer_addrs: HashMap::new(),
             profile_fetch_ts: HashMap::new(),
+            group_device_join_req_ts: HashMap::new(),
             peer_x25519_cache: HashMap::new(),
             peer_revoked_devices: HashMap::new(),
             super_secret_ratchets: HashMap::new(),
@@ -1525,6 +1528,7 @@ impl DaemonEngine {
         self.voice_session_seq = 0;
         self.peer_addrs.clear();
         self.profile_fetch_ts.clear();
+        self.group_device_join_req_ts.clear();
         self.peer_x25519_cache.clear();
         self.peer_revoked_devices.clear();
         for (_, mut entry) in self.super_secret_ratchets.drain() {

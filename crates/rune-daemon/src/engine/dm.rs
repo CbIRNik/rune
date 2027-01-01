@@ -833,17 +833,23 @@ impl DaemonEngine {
                     new_body,
                     edited_at,
                 };
-                for member in cfg.members.keys() {
-                    if *member != my_id {
-                        self.send_peer_control_or_mailbox_via(
-                            member,
-                            ctrl.clone(),
-                            allow_mb,
-                            cfg.primary_node.as_ref(),
-                        )
-                        .await;
-                    }
+                let mut deliveries: Vec<(RuneId, PeerChatControlKind)> = cfg
+                    .members
+                    .keys()
+                    .copied()
+                    .filter(|m| *m != my_id)
+                    .map(|m| (m, ctrl.clone()))
+                    .collect();
+                let mut other_own = self.resolve_other_own_x25519_keys().await;
+                if other_own.is_empty() {
+                    let siblings = self.sync_own_profile_card_from_nodes().await;
+                    other_own = siblings.into_iter().map(|(_, x)| x).collect();
                 }
+                if !other_own.is_empty() {
+                    deliveries.push((my_id, ctrl));
+                }
+                self.send_peer_controls_parallel(deliveries, allow_mb, cfg.primary_node.as_ref())
+                    .await;
             }
         }
         Ok(edited_at)
@@ -953,17 +959,23 @@ impl DaemonEngine {
                     target_msg_id,
                     deleted_at,
                 };
-                for member in cfg.members.keys() {
-                    if *member != my_id {
-                        self.send_peer_control_or_mailbox_via(
-                            member,
-                            ctrl.clone(),
-                            allow_mb,
-                            cfg.primary_node.as_ref(),
-                        )
-                        .await;
-                    }
+                let mut deliveries: Vec<(RuneId, PeerChatControlKind)> = cfg
+                    .members
+                    .keys()
+                    .copied()
+                    .filter(|m| *m != my_id)
+                    .map(|m| (m, ctrl.clone()))
+                    .collect();
+                let mut other_own = self.resolve_other_own_x25519_keys().await;
+                if other_own.is_empty() {
+                    let siblings = self.sync_own_profile_card_from_nodes().await;
+                    other_own = siblings.into_iter().map(|(_, x)| x).collect();
                 }
+                if !other_own.is_empty() {
+                    deliveries.push((my_id, ctrl));
+                }
+                self.send_peer_controls_parallel(deliveries, allow_mb, cfg.primary_node.as_ref())
+                    .await;
             }
         }
         Ok(())
@@ -1572,6 +1584,22 @@ impl DaemonEngine {
                 welcome_bytes,
                 commit_bytes,
             } => {
+                fn verify_standalone_group_config(cfg: &GroupConfig) -> bool {
+                    if cfg.version == 0 || !cfg.is_member(&cfg.owner_pubkey) {
+                        return false;
+                    }
+                    if cfg.version == 1 {
+                        return verify_genesis_group_config(cfg).is_ok();
+                    }
+                    if cfg.prev_hash == Hash32::ZERO {
+                        return false;
+                    }
+                    let Ok(sb) = cfg.canonical_signing_bytes() else {
+                        return false;
+                    };
+                    rune_core::keys::verify_ed25519(&cfg.signed_by.0, &sb, &cfg.signature).is_ok()
+                }
+
                 let group_id = config.group_id;
                 let prev_opt = self
                     .profiles
@@ -1579,18 +1607,86 @@ impl DaemonEngine {
                     .load_latest_group_config(pid, &group_id)
                     .await?;
                 if let Some(prev) = prev_opt {
-                    if config.version <= prev.version {
+                    if config.version < prev.version {
                         return Ok(None);
                     }
-                    if verify_group_config_transition(&prev, &config).is_err() {
+                    // Same config version carrying a multi-device MLS Welcome or MLS Commit
+                    // (e.g. sibling device onboarding or owner MLS leaf cleanup after a peer left).
+                    if config.version == prev.version {
+                        if config.config_hash().ok() != prev.config_hash().ok()
+                            || !prev.is_member(&my_id)
+                        {
+                            return Ok(None);
+                        }
+                        if self.mls_group_dms.contains_key(&group_id) {
+                            if let Some(commit) = commit_bytes
+                                && let (Some(mls), Some(grp)) =
+                                    (self.mls.as_ref(), self.mls_group_dms.get_mut(&group_id))
+                                && mls
+                                    .process_incoming_with_policy(grp, &commit, true, |summary| {
+                                        authorize_group_staged_commit(
+                                            &prev,
+                                            summary,
+                                            &sender_rune_id,
+                                        )
+                                    })
+                                    .is_ok()
+                            {
+                                self.persist_mls_state().await?;
+                            }
+                        } else if let Some(welcome) = welcome_bytes
+                            && let Some(mls) = self.mls.as_ref()
+                            && let Ok(g) = mls.join_from_welcome(&welcome)
+                            && g.group_id().as_slice() == group_id.0.as_bytes()
+                            && mls.has_member_rune_id(&g, &prev.owner_pubkey)
+                        {
+                            self.mls_group_dms.insert(group_id, g);
+                            self.group_device_join_req_ts.remove(&group_id);
+                            self.persist_mls_state().await?;
+                            let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
+                                group_id,
+                                version: prev.version,
+                                chat_level: prev.chat_level,
+                            });
+                        }
                         return Ok(None);
                     }
+
+                    // Strict sequential verification first; if an intermediate version was missed
+                    // while offline (`version > prev.version + 1`), accept only cryptographically
+                    // signed configs that preserve the downgrade-only & owner-protection invariants.
+                    let transition_ok = if verify_group_config_transition(&prev, &config).is_ok() {
+                        true
+                    } else if config.version > prev.version + 1
+                        && verify_standalone_group_config(&config)
+                        && config.chat_level <= prev.chat_level
+                    {
+                        if sender_rune_id == my_id {
+                            true
+                        } else {
+                            let signer_was_member = prev.is_member(&config.signed_by);
+                            let owner_protected = config.is_member(&prev.owner_pubkey)
+                                || config.signed_by == prev.owner_pubkey;
+                            signer_was_member && owner_protected
+                        }
+                    } else {
+                        false
+                    };
+                    if !transition_ok {
+                        return Ok(None);
+                    }
+
                     self.profiles
                         .storage()
                         .save_group_config(pid, &config)
                         .await?;
                     if !config.is_member(&my_id) {
-                        self.mls_group_dms.remove(&group_id);
+                        if let Some(mut grp) = self.mls_group_dms.remove(&group_id)
+                            && let Some(mls) = self.mls.as_ref()
+                        {
+                            let _ = mls.delete_group(&mut grp);
+                        }
+                        self.group_device_join_req_ts.remove(&group_id);
                         let now = unix_now();
                         if let Some(s) = self.profiles.active_session_mut() {
                             let prev_joined = s
@@ -1607,22 +1703,108 @@ impl DaemonEngine {
                                 .or_insert(del_ts);
                         }
                         self.profiles.save_active_social_graph(now).await?;
+                        self.persist_mls_state().await?;
                     } else {
-                        if let Some(commit) = commit_bytes
-                            && let (Some(mls), Some(grp)) =
-                                (self.mls.as_ref(), self.mls_group_dms.get_mut(&group_id))
+                        let had_commit = commit_bytes.is_some();
+                        if self.mls_group_dms.contains_key(&group_id) {
+                            if let Some(commit) = commit_bytes
+                                && let (Some(mls), Some(grp)) =
+                                    (self.mls.as_ref(), self.mls_group_dms.get_mut(&group_id))
+                            {
+                                let _ =
+                                    mls.process_incoming_with_policy(grp, &commit, true, |summary| {
+                                        authorize_group_staged_commit(
+                                            &config,
+                                            summary,
+                                            &sender_rune_id,
+                                        )
+                                    });
+                                self.persist_mls_state().await?;
+                            } else if !had_commit && config.owner_pubkey == my_id {
+                                // Deterministic single committer (`config.owner_pubkey`'s primary
+                                // device leaf) prunes MLS leaves of voluntarily departed members
+                                // (including a former owner who handed ownership over to us!) so
+                                // multi-device owners never race with concurrent cleanup commits.
+                                let my_dev_id = self
+                                    .profiles
+                                    .active_session()
+                                    .map(|s| s.device.device_id());
+                                let departed: Vec<RuneId> = prev
+                                    .members
+                                    .keys()
+                                    .copied()
+                                    .filter(|m| !config.is_member(m))
+                                    .collect();
+                                let mut cleanup_commits = Vec::new();
+                                if let (Some(mls), Some(grp), Some(dev_id)) = (
+                                    self.mls.as_ref(),
+                                    self.mls_group_dms.get_mut(&group_id),
+                                    my_dev_id,
+                                ) && mls.is_primary_device_in_group(grp, &my_id, &dev_id)
+                                {
+                                    for gone in departed {
+                                        if mls.has_member_rune_id(grp, &gone)
+                                            && let Ok(c) = mls.remove_member_by_rune_id(grp, &gone)
+                                        {
+                                            cleanup_commits.push(c);
+                                        }
+                                    }
+                                }
+                                if !cleanup_commits.is_empty() {
+                                    self.persist_mls_state().await?;
+                                    for c in cleanup_commits {
+                                        self.broadcast_group_config_update(&config, Some(c), &[])
+                                            .await;
+                                    }
+                                }
+                            }
+                        } else if let Some(welcome) = welcome_bytes
+                            && let Some(mls) = self.mls.as_ref()
+                            && let Ok(g) = mls.join_from_welcome(&welcome)
+                            && g.group_id().as_slice() == group_id.0.as_bytes()
+                            && mls.has_member_rune_id(&g, &config.owner_pubkey)
                         {
-                            let _ = mls.process_incoming_with_policy(grp, &commit, true, |summary| {
-                                authorize_group_staged_commit(&config, summary, &sender_rune_id)
-                            });
+                            self.mls_group_dms.insert(group_id, g);
+                            self.group_device_join_req_ts.remove(&group_id);
                             self.persist_mls_state().await?;
+                        } else {
+                            self.request_group_device_join(
+                                &group_id,
+                                config.primary_node.as_ref(),
+                                false,
+                            )
+                            .await;
                         }
-                        if let Some(s) = self.profiles.active_session_mut()
-                            && let Some(rec) = s.social_graph.groups.get_mut(&group_id)
-                        {
-                            rec.chat_level = config.chat_level;
+
+                        let now = unix_now();
+                        if let Some(s) = self.profiles.active_session_mut() {
+                            if let Some(rec) = s.social_graph.groups.get_mut(&group_id) {
+                                rec.chat_level = config.chat_level;
+                                if config.primary_node.is_some() {
+                                    rec.primary_node = config.primary_node.clone();
+                                }
+                            } else {
+                                let join_ts = s
+                                    .social_graph
+                                    .deleted_groups
+                                    .get(&group_id)
+                                    .map(|&dt| now.max(dt.saturating_add(1)))
+                                    .unwrap_or(now);
+                                s.social_graph.groups.insert(
+                                    group_id,
+                                    GroupMembershipRecord {
+                                        group_id,
+                                        primary_node: config.primary_node.clone(),
+                                        chat_level: config.chat_level,
+                                        local_alias: None,
+                                        pinned: false,
+                                        sort_order: 0,
+                                        joined_at: join_ts,
+                                    },
+                                );
+                            }
                         }
-                        self.profiles.save_active_social_graph(unix_now()).await?;
+                        self.profiles.save_active_social_graph(now).await?;
                     }
                     let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
                         group_id,
@@ -1630,62 +1812,79 @@ impl DaemonEngine {
                         chat_level: config.chat_level,
                     });
                 } else {
-                    // Brand-new group invitation: verify signature & join via MLS Welcome!
+                    // Brand-new group on this device: verify signature!
                     if !config.is_member(&my_id) {
+                        // Sibling device notified us that we left a group we hadn't synced yet.
+                        if sender_rune_id == my_id && verify_standalone_group_config(&config) {
+                            let now = unix_now();
+                            if let Some(s) = self.profiles.active_session_mut() {
+                                let prev_joined = s
+                                    .social_graph
+                                    .groups
+                                    .remove(&group_id)
+                                    .map(|g| g.joined_at)
+                                    .unwrap_or(0);
+                                let del_ts = now.max(prev_joined);
+                                s.social_graph
+                                    .deleted_groups
+                                    .entry(group_id)
+                                    .and_modify(|t| *t = (*t).max(del_ts))
+                                    .or_insert(del_ts);
+                            }
+                            self.profiles.save_active_social_graph(now).await?;
+                        }
                         return Ok(None);
                     }
-                    if config.version == 1 {
-                        if verify_genesis_group_config(&config).is_err() {
-                            return Ok(None);
+
+                    let valid_sig = if sender_rune_id == my_id {
+                        verify_standalone_group_config(&config)
+                    } else if config.version == 1 {
+                        verify_genesis_group_config(&config).is_ok()
+                    } else {
+                        let signer_authorized = config.version > 1
+                            && config.prev_hash != Hash32::ZERO
+                            && config.signed_by == sender_rune_id
+                            && (config.signed_by == config.owner_pubkey
+                                || config
+                                    .members
+                                    .get(&config.signed_by)
+                                    .is_some_and(|p| p.contains(GroupPermissions::INVITE)));
+                        signer_authorized && verify_standalone_group_config(&config)
+                    };
+                    if !valid_sig {
+                        return Ok(None);
+                    }
+
+                    let joined_mls = if let Some(welcome) = welcome_bytes.as_deref() {
+                        let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
+                        match mls.join_from_welcome(welcome) {
+                            Ok(g)
+                                if g.group_id().as_slice() == group_id.0.as_bytes()
+                                    && mls.has_member_rune_id(&g, &config.owner_pubkey) =>
+                            {
+                                Some(g)
+                            }
+                            _ => None,
                         }
                     } else {
-                        if config.version == 0
-                            || config.prev_hash == Hash32::ZERO
-                            || config.signed_by != sender_rune_id
-                        {
-                            return Ok(None);
-                        }
-                        let signer_authorized = config.signed_by == config.owner_pubkey
-                            || config
-                                .members
-                                .get(&config.signed_by)
-                                .is_some_and(|p| p.contains(GroupPermissions::INVITE));
-                        if !signer_authorized {
-                            return Ok(None);
-                        }
-                        let Ok(sb) = config.canonical_signing_bytes() else {
-                            return Ok(None);
-                        };
-                        if rune_core::keys::verify_ed25519(
-                            &config.signed_by.0,
-                            &sb,
-                            &config.signature,
-                        )
-                        .is_err()
-                        {
-                            return Ok(None);
-                        }
-                    }
-                    let Some(welcome) = welcome_bytes else {
+                        None
+                    };
+
+                    // If `Welcome` belonged to a sibling device (or wasn't attached on self-sync),
+                    // STILL persist `GroupConfig` + membership and ask our sibling device to add
+                    // this device's KeyPackage into the MLS tree!
+                    let has_sibling_devices = sender_rune_id == my_id
+                        || !self.resolve_other_own_x25519_keys().await.is_empty()
+                        || !self.sync_own_profile_card_from_nodes().await.is_empty();
+                    if joined_mls.is_none() && !has_sibling_devices {
                         return Ok(None);
-                    };
-                    let grp = {
-                        let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
-                        match mls.join_from_welcome(&welcome) {
-                            Ok(g) => {
-                                // Verify MLS GroupContext `group_id` binds to `config.group_id` and
-                                // `config.owner_pubkey` is an actual certified member in the MLS tree!
-                                if g.group_id().as_slice() != group_id.0.as_bytes()
-                                    || !mls.has_member_rune_id(&g, &config.owner_pubkey)
-                                {
-                                    return Ok(None);
-                                }
-                                g
-                            }
-                            Err(_) => return Ok(None),
-                        }
-                    };
-                    self.mls_group_dms.insert(group_id, grp);
+                    }
+
+                    let needs_sibling_join = joined_mls.is_none();
+                    if let Some(grp) = joined_mls {
+                        self.mls_group_dms.insert(group_id, grp);
+                        self.group_device_join_req_ts.remove(&group_id);
+                    }
                     self.profiles
                         .storage()
                         .save_group_config(pid, &config)
@@ -1713,6 +1912,16 @@ impl DaemonEngine {
                     }
                     self.profiles.save_active_social_graph(now).await?;
                     self.persist_mls_state().await?;
+
+                    if needs_sibling_join {
+                        self.request_group_device_join(
+                            &group_id,
+                            config.primary_node.as_ref(),
+                            true,
+                        )
+                        .await;
+                    }
+
                     let _ = self.events_tx.send(DaemonEvent::GroupCreated {
                         group_id,
                         name: config.name.clone(),
@@ -1721,6 +1930,188 @@ impl DaemonEngine {
                 }
                 Ok(None)
             }
+            PeerChatControlKind::GroupDeviceJoinRequest {
+                group_id,
+                device_id,
+                key_package_bytes,
+            } => {
+                // Strictly accept multi-device MLS onboarding requests from our own account's
+                // non-revoked sibling devices only!
+                if sender_rune_id != my_id {
+                    return Ok(None);
+                }
+                let my_dev_id = self
+                    .profiles
+                    .active_session()
+                    .ok_or(DaemonError::ProfileLocked)?
+                    .device
+                    .device_id();
+                if device_id == my_dev_id {
+                    return Ok(None);
+                }
+                // Check revocation list on our own profile card.
+                let is_revoked = self
+                    .profiles
+                    .storage()
+                    .load_user_profile(pid, &my_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| {
+                        c.revoked_devices
+                            .iter()
+                            .any(|r| r.device_pubkey == device_id)
+                    });
+                if is_revoked {
+                    return Ok(None);
+                }
+                // Verify KeyPackage cryptographically belongs to `(my_id, device_id)`.
+                let Ok(kp_ident) = rune_core::mls::validate_key_package_bytes(
+                    &key_package_bytes,
+                    Some(&my_id),
+                    true,
+                ) else {
+                    return Ok(None);
+                };
+                if kp_ident.device_id != device_id {
+                    return Ok(None);
+                }
+                let Some(cfg) = self
+                    .profiles
+                    .storage()
+                    .load_latest_group_config(pid, &group_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if !cfg.is_member(&my_id) {
+                    return Ok(None);
+                }
+                let bundle_opt = {
+                    let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
+                    let Some(grp) = self.mls_group_dms.get_mut(&group_id) else {
+                        return Ok(None);
+                    };
+                    if mls.has_member_device(grp, &my_id, &device_id) {
+                        None
+                    } else {
+                        match mls.stage_add_members_checked(
+                            grp,
+                            &[(key_package_bytes, Some(my_id))],
+                            true,
+                        ) {
+                            Ok(b) => {
+                                if mls.merge_pending_commit(grp).is_ok() {
+                                    Some(b)
+                                } else {
+                                    let _ = mls.clear_pending_commit(grp);
+                                    None
+                                }
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                };
+                let Some(bundle) = bundle_opt else {
+                    return Ok(None);
+                };
+                self.persist_mls_state().await?;
+
+                let allow_mb = cfg.chat_level == PrivacyLevel::Common;
+                let mut deliveries: Vec<(RuneId, PeerChatControlKind)> = Vec::new();
+                // Send fresh Welcome + latest GroupConfig to our sibling device!
+                deliveries.push((
+                    my_id,
+                    PeerChatControlKind::GroupConfigUpdate {
+                        config: Box::new(cfg.clone()),
+                        welcome_bytes: Some(bundle.welcome_bytes),
+                        commit_bytes: None,
+                    },
+                ));
+                // Send MLS Commit (adding our sibling device leaf) to all other group members!
+                for peer in cfg.members.keys().copied().filter(|p| *p != my_id) {
+                    deliveries.push((
+                        peer,
+                        PeerChatControlKind::GroupConfigUpdate {
+                            config: Box::new(cfg.clone()),
+                            welcome_bytes: None,
+                            commit_bytes: Some(bundle.commit_bytes.clone()),
+                        },
+                    ));
+                }
+                self.send_peer_controls_parallel(deliveries, allow_mb, cfg.primary_node.as_ref())
+                    .await;
+                Ok(None)
+            }
+            PeerChatControlKind::GroupSelfMessageCopy {
+                group_id,
+                channel_id,
+                msg_id,
+                privacy_level,
+                body,
+                expires_at,
+                created_at,
+            } => {
+                if sender_rune_id != my_id {
+                    return Ok(None);
+                }
+                if expires_at.is_some_and(|e| e <= unix_now()) {
+                    return Ok(None);
+                }
+                let Some(cfg) = self
+                    .profiles
+                    .storage()
+                    .load_latest_group_config(pid, &group_id)
+                    .await?
+                else {
+                    self.request_group_device_join(&group_id, None, false).await;
+                    return Ok(None);
+                };
+                if !cfg.is_member(&my_id) || validate_message_level(cfg.chat_level, privacy_level).is_err() {
+                    return Ok(None);
+                }
+                if self.profiles.storage().has_message(pid, &msg_id).await? {
+                    return Ok(None);
+                }
+                let scope_id = format!("group:{}", group_id.0);
+                self.profiles
+                    .record_local_message_with_ttl(
+                        &scope_id,
+                        channel_id,
+                        msg_id,
+                        cfg.chat_level,
+                        privacy_level,
+                        my_id,
+                        &body,
+                        None,
+                        created_at,
+                        expires_at,
+                    )
+                    .await?;
+                let _ = self.events_tx.send(DaemonEvent::MessageReceived {
+                    scope_id: scope_id.clone(),
+                    channel_id,
+                    msg_id,
+                    sender: my_id,
+                    privacy_level,
+                    body: body.clone(),
+                    created_at,
+                    expires_at,
+                    receipt_status: None,
+                });
+                Ok(Some(DecryptedLocalMessage {
+                    msg_id,
+                    scope_id,
+                    channel_id,
+                    privacy_level,
+                    sender_pubkey: my_id,
+                    body,
+                    created_at,
+                    edited_at: None,
+                    is_deleted: false,
+                    expires_at,
+                }))
+            }
             PeerChatControlKind::GroupEnvelope {
                 group_id,
                 msg_id,
@@ -1728,12 +2119,16 @@ impl DaemonEngine {
                 ciphertext,
                 expires_at,
             } => {
+                if self.profiles.storage().has_message(pid, &msg_id).await? {
+                    return Ok(None);
+                }
                 let Some(cfg) = self
                     .profiles
                     .storage()
                     .load_latest_group_config(pid, &group_id)
                     .await?
                 else {
+                    self.request_group_device_join(&group_id, None, false).await;
                     return Ok(None);
                 };
                 if !cfg.is_member(&sender_rune_id) || !cfg.is_member(&my_id) {
@@ -1768,6 +2163,15 @@ impl DaemonEngine {
                         }
                         return Ok(None);
                     }
+                }
+                if !self.mls_group_dms.contains_key(&group_id) {
+                    self.request_group_device_join(
+                        &group_id,
+                        cfg.primary_node.as_ref(),
+                        false,
+                    )
+                    .await;
+                    return Ok(None);
                 }
                 let event = {
                     let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;

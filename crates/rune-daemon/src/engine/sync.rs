@@ -153,6 +153,7 @@ impl DaemonEngine {
                 }
             }
             crate::node_ws::NodePushAction::ResyncAll { reason } => {
+                let _ = self.sync_vault_according_to_config().await;
                 let nodes = self.collect_known_and_guild_nodes();
                 for n in nodes.into_iter().take(4) {
                     let _ = self.sync_mailbox(&n, 0, dm_chan).await;
@@ -165,6 +166,7 @@ impl DaemonEngine {
                 for gid in gids {
                     let _ = self.sync_guild(&gid, 0).await;
                 }
+                self.reconcile_missing_group_sync().await;
                 let _ = self.events_tx.send(DaemonEvent::ResyncRequired { reason });
             }
         }
@@ -595,12 +597,12 @@ impl DaemonEngine {
         dm_channel: ChannelId,
     ) -> Result<(Vec<DecryptedLocalMessage>, Vec<IncomingGuildWelcome>), DaemonError>
     {
-        let (pid, my_id) = {
+        let (pid, my_id, my_dev_id) = {
             let s = self
                 .profiles
                 .active_session()
                 .ok_or(DaemonError::ProfileLocked)?;
-            (s.profile_id, s.identity.rune_id())
+            (s.profile_id, s.identity.rune_id(), s.device.device_id())
         };
         let mb_cursor_key = format!("mailbox:{}", node.node_id.0);
         let stored_cursor = self
@@ -687,9 +689,16 @@ impl DaemonEngine {
                     )
                     .ok()
                 };
-                let Some(payload) = signed_opt.and_then(|signed| {
-                    postcard::from_bytes::<MailboxWirePayload>(&signed.payload).ok()
-                }) else {
+                let Some(signed) = signed_opt else {
+                    continue;
+                };
+                // Skip exact same-device echo envelopes so Device A doesn't reprocess its own
+                // self-sync packets while Device B (`sender_device_id != my_dev_id`) applies them!
+                if item.sender_pubkey == my_id && signed.sender_device_id == my_dev_id {
+                    continue;
+                }
+                let Ok(payload) = postcard::from_bytes::<MailboxWirePayload>(&signed.payload)
+                else {
                     continue;
                 };
 
@@ -700,6 +709,7 @@ impl DaemonEngine {
                             | PeerChatControlKind::CreateDmChat { .. }
                             | PeerChatControlKind::DowngradeDmChat { .. }
                             | PeerChatControlKind::GroupConfigUpdate { .. }
+                            | PeerChatControlKind::GroupDeviceJoinRequest { .. }
                             | PeerChatControlKind::ProfileCard(_)
                     }
                 );
@@ -715,6 +725,24 @@ impl DaemonEngine {
                 break;
             }
         }
+
+        // Order `GroupConfigUpdate` controls by ascending `(version, has_welcome)` so sequential
+        // v1 -> v2 -> v3 config updates and sibling device welcomes always apply in order!
+        priority_controls.sort_by_key(|(_, _, p)| match p {
+            MailboxWirePayload::PeerControl {
+                control: PeerChatControlKind::FriendHello { .. },
+            } => (0u8, 0u64),
+            MailboxWirePayload::PeerControl {
+                control: PeerChatControlKind::ProfileCard(_),
+            } => (1u8, 0u64),
+            MailboxWirePayload::PeerControl {
+                control: PeerChatControlKind::GroupConfigUpdate { config, .. },
+            } => (2u8, config.version),
+            MailboxWirePayload::PeerControl {
+                control: PeerChatControlKind::GroupDeviceJoinRequest { .. },
+            } => (3u8, 0u64),
+            _ => (4u8, 0u64),
+        });
 
         for (sender_pubkey, item_created_at, payload) in
             priority_controls.into_iter().chain(deferred_payloads)
@@ -883,10 +911,11 @@ impl DaemonEngine {
                 .await?;
         }
 
-        // Best-effort PARALLEL friend profile card refresh on this node (bounded to 1.2s total
-        // instead of 6×2s = 12s sequential blocking under `Mutex<DaemonEngine>`!).
+        // Best-effort PARALLEL own + friend profile card refresh on this node (bounded to 1.2s total
+        // instead of 6×2s = 12s sequential blocking under `Mutex<DaemonEngine>`!). Including `my_id`
+        // ensures Device A automatically learns about newly linked Device B's X25519 key!
         let now = unix_now();
-        let stale_friends: Vec<RuneId> = self
+        let mut stale_friends: Vec<RuneId> = self
             .profiles
             .active_session()
             .map(|s| {
@@ -902,6 +931,10 @@ impl DaemonEngine {
                     .collect()
             })
             .unwrap_or_default();
+        let own_last = self.profile_fetch_ts.get(&my_id).copied().unwrap_or(0);
+        if now.saturating_sub(own_last) > 30 && !stale_friends.contains(&my_id) {
+            stale_friends.insert(0, my_id);
+        }
         if !stale_friends.is_empty() {
             for fid in &stale_friends {
                 self.profile_fetch_ts.insert(*fid, now);
@@ -930,20 +963,24 @@ impl DaemonEngine {
                     && card.rune_id == fid
                     && verify_user_profile_card(&card).is_ok()
                 {
-                    let prev_ts = self
-                        .profiles
-                        .storage()
-                        .load_user_profile(pid, &fid)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|c| c.updated_at)
-                        .unwrap_or(0);
-                    if card.updated_at >= prev_ts {
-                        let _ = self.profiles.storage().save_user_profile(pid, &card).await;
-                        self.cache_peer_profile_keys(&card);
-                        if card.updated_at > prev_ts {
-                            let _ = self.events_tx.send(DaemonEvent::ProfileUpdated { card });
+                    if fid == my_id {
+                        self.merge_and_save_own_profile_card(card, true).await;
+                    } else {
+                        let prev_ts = self
+                            .profiles
+                            .storage()
+                            .load_user_profile(pid, &fid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|c| c.updated_at)
+                            .unwrap_or(0);
+                        if card.updated_at >= prev_ts {
+                            let _ = self.profiles.storage().save_user_profile(pid, &card).await;
+                            self.cache_peer_profile_keys(&card);
+                            if card.updated_at > prev_ts {
+                                let _ = self.events_tx.send(DaemonEvent::ProfileUpdated { card });
+                            }
                         }
                     }
                 }

@@ -1108,6 +1108,9 @@ export const App: React.FC = () => {
     setGroups((prev) =>
       mergeHydratedGroups(prev, hydrated.groups, liveOnline, onLabel, offLabel),
     );
+    setActiveGroupId((prev) =>
+      prev && isHex64(prev) && !hydrated.groups.some((g) => g.id === prev) ? null : prev,
+    );
 
     const isSameProfile = hydratedProfileIdRef.current === hydrated.profile.id;
     if (!isSameProfile) {
@@ -6900,12 +6903,39 @@ export const App: React.FC = () => {
     const targetMember = targetGroup?.members.find((m) => m.id === memberId);
     const nextPerms = (targetMember?.permissions ?? 0) ^ permBit;
     if (daemonClient.isConnected() && isHex64(groupId) && isHex64(memberId)) {
-      void daemonClient.sendCommand({
-        type: 'set_group_member_perms',
-        group_id: groupId,
-        member: memberId,
-        permissions: nextPerms,
-      });
+      void daemonClient
+        .sendCommand({
+          type: 'set_group_member_perms',
+          group_id: groupId,
+          member: memberId,
+          permissions: nextPerms,
+        })
+        .then((evs) => {
+          const errEv = evs.find((e) => e.type === 'error');
+          if (errEv && errEv.type === 'error') {
+            void hydrateFromDaemon();
+            return;
+          }
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === groupId
+                ? {
+                    ...g,
+                    version: g.version + 1,
+                    members: g.members.map((m) =>
+                      m.id === memberId ? { ...m, permissions: nextPerms } : m,
+                    ),
+                  }
+                : g,
+            ),
+          );
+          notify(t('toastGroupPermUpdated'));
+          void hydrateFromDaemon();
+        })
+        .catch(() => {
+          void hydrateFromDaemon();
+        });
+      return;
     }
     setGroups((prev) =>
       prev.map((g) =>
@@ -6924,22 +6954,58 @@ export const App: React.FC = () => {
   };
 
   const handleInviteToGroup = (groupId: string, contact: Contact) => {
-    if (daemonClient.isConnected() && isHex64(groupId) && contact.runeId && isHex64(contact.runeId)) {
+    const targetMemberId = contact.runeId || contact.id;
+    if (daemonClient.isConnected() && isHex64(groupId) && isHex64(targetMemberId)) {
       void daemonClient
-        .sendCommand({ type: 'invite_group_member', group_id: groupId, member: contact.runeId })
-        .then(() => hydrateFromDaemon());
+        .sendCommand({ type: 'invite_group_member', group_id: groupId, member: targetMemberId })
+        .then((evs) => {
+          const errEv = evs.find((e) => e.type === 'error');
+          if (errEv && errEv.type === 'error') {
+            void hydrateFromDaemon();
+            return;
+          }
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === groupId && !g.members.some((m) => m.id === targetMemberId)
+                ? {
+                    ...g,
+                    version: g.version + 1,
+                    members: [
+                      ...g.members,
+                      {
+                        id: targetMemberId,
+                        displayName: contact.petname || contact.displayName,
+                        avatarUrl: contact.avatarUrl,
+                        status: contact.status,
+                        permissions: 0,
+                        isOwner: false,
+                        devices: contact.devices,
+                      },
+                    ],
+                  }
+                : g,
+            ),
+          );
+          notify(`${t('toastGroupMemberAdded')}: ${contact.petname || contact.displayName}`);
+          void hydrateFromDaemon();
+        })
+        .catch(() => {
+          void hydrateFromDaemon();
+        });
+      return;
     }
     setGroups((prev) =>
       prev.map((g) =>
-        g.id === groupId
+        g.id === groupId && !g.members.some((m) => m.id === targetMemberId)
           ? {
               ...g,
               version: g.version + 1,
               members: [
                 ...g.members,
                 {
-                  id: contact.id,
+                  id: targetMemberId,
                   displayName: contact.petname || contact.displayName,
+                  avatarUrl: contact.avatarUrl,
                   status: contact.status,
                   permissions: 0,
                   isOwner: false,
@@ -6955,11 +7021,36 @@ export const App: React.FC = () => {
 
   const handleKickFromGroup = (groupId: string, memberId: string) => {
     if (daemonClient.isConnected() && isHex64(groupId) && isHex64(memberId)) {
-      void daemonClient.sendCommand({
-        type: 'kick_group_member',
-        group_id: groupId,
-        member: memberId,
-      });
+      void daemonClient
+        .sendCommand({
+          type: 'kick_group_member',
+          group_id: groupId,
+          member: memberId,
+        })
+        .then((evs) => {
+          const errEv = evs.find((e) => e.type === 'error');
+          if (errEv && errEv.type === 'error') {
+            void hydrateFromDaemon();
+            return;
+          }
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === groupId
+                ? {
+                    ...g,
+                    version: g.version + 1,
+                    members: g.members.filter((m) => m.id !== memberId),
+                  }
+                : g,
+            ),
+          );
+          notify(t('toastGroupMemberKicked'));
+          void hydrateFromDaemon();
+        })
+        .catch(() => {
+          void hydrateFromDaemon();
+        });
+      return;
     }
     setGroups((prev) =>
       prev.map((g) =>
@@ -6977,10 +7068,27 @@ export const App: React.FC = () => {
 
   const handleLeaveGroup = (groupId: string) => {
     if (daemonClient.isConnected() && isHex64(groupId)) {
-      void daemonClient.sendCommand({ type: 'leave_group', group_id: groupId });
+      void daemonClient
+        .sendCommand({ type: 'leave_group', group_id: groupId })
+        .then((evs) => {
+          const errEv = evs.find((e) => e.type === 'error');
+          if (errEv && errEv.type === 'error') {
+            void hydrateFromDaemon();
+            return;
+          }
+          setGroups((prev) => prev.filter((g) => g.id !== groupId));
+          setActiveGroupId((prev) => (prev === groupId ? null : prev));
+          setMode('dm');
+          notify(t('toastLeftGroup'));
+          void hydrateFromDaemon();
+        })
+        .catch(() => {
+          void hydrateFromDaemon();
+        });
+      return;
     }
     setGroups((prev) => prev.filter((g) => g.id !== groupId));
-    setActiveGroupId(null);
+    setActiveGroupId((prev) => (prev === groupId ? null : prev));
     setMode('dm');
     notify(t('toastLeftGroup'));
   };

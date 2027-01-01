@@ -514,6 +514,14 @@ impl MlsClient {
             .map_err(|e| CoreError::Mls(format!("load_group failed: {e}")))
     }
 
+    /// Permanently deletes an `MlsGroup` from OpenMLS storage (used on group leave / kick so
+    /// the stale MLS state cannot resurrect across restarts).
+    pub fn delete_group(&self, group: &mut MlsGroup) -> Result<(), CoreError> {
+        group
+            .delete(self.provider.storage())
+            .map_err(|e| CoreError::Mls(format!("delete_group failed: {e}")))
+    }
+
     /// Returns whether any leaf in `group` belongs to `target_rune_id`.
     pub fn has_member_rune_id(&self, group: &MlsGroup, target_rune_id: &RuneId) -> bool {
         group.members().any(|m| {
@@ -535,6 +543,25 @@ impl MlsClient {
                 .map(|id| &id.rune_id == target_rune_id && &id.device_id == target_device_id)
                 .unwrap_or(false)
         })
+    }
+
+    /// Returns whether `target_device_id` is the deterministic primary leaf (lexicographically
+    /// smallest `DeviceId`) for `target_rune_id` in `group`. Used so a multi-device group owner
+    /// never emits concurrent duplicate MLS cleanup commits from two online devices at once.
+    pub fn is_primary_device_in_group(
+        &self,
+        group: &MlsGroup,
+        target_rune_id: &RuneId,
+        target_device_id: &DeviceId,
+    ) -> bool {
+        group
+            .members()
+            .filter_map(|m| {
+                let id = extract_member_identity(&m.credential).ok()?;
+                (&id.rune_id == target_rune_id).then_some(id.device_id)
+            })
+            .min()
+            .is_some_and(|min_dev| &min_dev == target_device_id)
     }
 
     pub fn identity(&self) -> &MlsMemberIdentity {

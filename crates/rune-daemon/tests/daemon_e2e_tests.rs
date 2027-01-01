@@ -2795,3 +2795,241 @@ async fn group_parallel_creation_and_group_read_by_receipts_between_non_friends(
     charlie.lock_profile().await;
     node_task.abort();
 }
+
+#[tokio::test]
+async fn group_owner_leave_handover_and_two_device_group_sync() {
+    let node_dir = TempDir::new().unwrap();
+    let daemons_dir = TempDir::new().unwrap();
+    let (node_ep, _st, node_task) = spawn_node(&node_dir, 1024 * 1024).await;
+    let dm_chan = ChannelId(uuid::Uuid::nil());
+
+    // 1. Create Alice Dev1 and Bob, publish profiles to shared node.
+    let mut alice1 = new_daemon(&daemons_dir, "alice-dev1-grp-sync").await;
+    let mut bob = new_daemon(&daemons_dir, "bob-grp-sync").await;
+
+    let alice_acc = alice1
+        .create_account("Alice", "pw-a1", false, SeedWordCount::Words12, "Alice Mac")
+        .await
+        .unwrap();
+    let bob_acc = bob
+        .create_account("Bob", "pw-b", false, SeedWordCount::Words12, "Bob Mac")
+        .await
+        .unwrap();
+
+    alice1.add_known_node(node_ep.clone()).await.unwrap();
+    bob.add_known_node(node_ep.clone()).await.unwrap();
+    alice1
+        .update_profile("Alice".into(), "".into(), vec![node_ep.clone()])
+        .await
+        .unwrap();
+    bob.update_profile("Bob".into(), "".into(), vec![node_ep.clone()])
+        .await
+        .unwrap();
+    alice1.sync_vault_according_to_config().await.unwrap();
+
+    // 2. Link Alice Dev2 from seed (registers Dev2 into Alice's signed UserProfileCard on node).
+    // Intentionally do NOT manually call `fetch_user_profile` on Alice Dev1 — `create_group` must
+    // auto-discover Dev2 from the node!
+    let mut alice2 = new_daemon(&daemons_dir, "alice-dev2-grp-sync").await;
+    alice2
+        .recover_from_seed(
+            &alice_acc.mnemonic,
+            "Alice",
+            "pw-a2",
+            false,
+            "Alice Android",
+            Some(&node_ep),
+        )
+        .await
+        .unwrap();
+    alice2.add_known_node(node_ep.clone()).await.unwrap();
+
+    // Friendship between Alice and Bob.
+    let bob_rune = bob.generate_contact_rune(vec![node_ep.clone()]).unwrap();
+    let alice_rune = alice1.generate_contact_rune(vec![node_ep.clone()]).unwrap();
+    alice1.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    alice2.add_friend_from_rune(&bob_rune, None).await.unwrap();
+    bob.add_friend_from_rune(&alice_rune, None).await.unwrap();
+
+    // Publish KeyPackages for Bob and Alice Dev2 (for Scenario A immediate sibling onboarding).
+    bob.publish_my_key_package(&node_ep).await.unwrap();
+    alice2.publish_my_key_package(&node_ep).await.unwrap();
+
+    // --- Scenario A: Alice Dev1 creates group; Alice Dev2 joins automatically & syncs all messages ---
+    let grp = alice1
+        .create_group(
+            "Two-Device Squad".into(),
+            vec![bob_acc.rune_id],
+            PrivacyLevel::Common,
+            Some(node_ep.clone()),
+        )
+        .await
+        .unwrap();
+    let group_id = grp.group_id;
+    let group_scope = format!("group:{}", group_id.0);
+
+    // Sync Bob & Alice Dev2 mailboxes -> both receive GroupConfig + MLS Welcome!
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = alice2.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+
+    // Verify Alice Dev2 has the group in social_graph AND latest GroupConfig!
+    let pid_a2 = alice2.profiles().active_session().unwrap().profile_id;
+    assert!(
+        alice2
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .groups
+            .contains_key(&group_id),
+        "Alice Dev2 must have group in social_graph immediately after mailbox sync"
+    );
+    let cfg_a2 = alice2
+        .profiles()
+        .storage()
+        .load_latest_group_config(pid_a2, &group_id)
+        .await
+        .unwrap()
+        .expect("Alice Dev2 must persist GroupConfig");
+    assert_eq!(cfg_a2.name, "Two-Device Squad");
+
+    // Alice Dev1 sends a message -> Bob AND Alice Dev2 both receive it!
+    let m1 = alice1
+        .send_group_message(&group_id, "hello from dev1", None)
+        .await
+        .unwrap();
+    let bob_m1 = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    let a2_m1 = alice2.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    assert!(bob_m1.iter().any(|m| m.msg_id == m1 && m.body == "hello from dev1"));
+    assert!(
+        a2_m1.iter().any(|m| m.msg_id == m1 && m.body == "hello from dev1"),
+        "Alice Dev2 must receive Alice Dev1's outbound group message via GroupSelfMessageCopy"
+    );
+
+    // Bob replies -> BOTH Alice Dev1 and Alice Dev2 decrypt Bob's MLS message!
+    let m2 = bob
+        .send_group_message(&group_id, "hello from bob", None)
+        .await
+        .unwrap();
+    let a1_m2 = alice1.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    let a2_m2 = alice2.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    assert!(a1_m2.iter().any(|m| m.msg_id == m2 && m.body == "hello from bob"));
+    assert!(
+        a2_m2.iter().any(|m| m.msg_id == m2 && m.body == "hello from bob"),
+        "Alice Dev2 must decrypt Bob's MLS GroupEnvelope"
+    );
+
+    // Alice Dev2 sends a message -> BOTH Bob and Alice Dev1 receive it!
+    let m3 = alice2
+        .send_group_message(&group_id, "hello from dev2", None)
+        .await
+        .unwrap();
+    let bob_m3 = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    let a1_m3 = alice1.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    assert!(bob_m3.iter().any(|m| m.msg_id == m3 && m.body == "hello from dev2"));
+    assert!(a1_m3.iter().any(|m| m.msg_id == m3 && m.body == "hello from dev2"));
+
+    // --- Scenario B: Bob creates a group inviting Alice (only 1 Alice KP exists -> sibling self-heals via GroupDeviceJoinRequest!) ---
+    alice1.publish_my_key_package(&node_ep).await.unwrap();
+    let grp2 = bob
+        .create_group(
+            "Bob Invited Group".into(),
+            vec![alice_acc.rune_id],
+            PrivacyLevel::Common,
+            Some(node_ep.clone()),
+        )
+        .await
+        .unwrap();
+    let gid2 = grp2.group_id;
+
+    // Alice Dev1 gets the Welcome matching her KP; Alice Dev2 persists GroupConfig and sends GroupDeviceJoinRequest!
+    let _ = alice1.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = alice2.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    // Alice Dev1 processes GroupDeviceJoinRequest -> sends Welcome to Dev2 + Commit to Bob!
+    let _ = alice1.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = alice2.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+
+    // Now Alice Dev2 can send an MLS-encrypted group message in Bob's group and Bob decrypts it!
+    let m4 = alice2
+        .send_group_message(&gid2, "dev2 self-healed into Bob's group!", None)
+        .await
+        .unwrap();
+    let bob_m4 = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap().0;
+    assert!(
+        bob_m4
+            .iter()
+            .any(|m| m.msg_id == m4 && m.body == "dev2 self-healed into Bob's group!"),
+        "Bob must decrypt message from Alice Dev2 after automatic GroupDeviceJoinRequest onboarding"
+    );
+
+    // --- Scenario C: Group owner (Alice Dev1) leaves -> ownership hands over to Bob, Dev2 syncs leave, last member Bob dissolves cleanly ---
+    alice1
+        .leave_group(&group_id)
+        .await
+        .expect("group owner leaving with remaining member must succeed without crypto error");
+    assert!(
+        !alice1
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .groups
+            .contains_key(&group_id)
+    );
+    assert!(
+        alice1
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .deleted_groups
+            .contains_key(&group_id)
+    );
+
+    // Bob syncs -> becomes new group owner with OWNER_ALL and Alice is removed!
+    let _ = bob.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    let pid_bob = bob.profiles().active_session().unwrap().profile_id;
+    let bob_cfg = bob
+        .profiles()
+        .storage()
+        .load_latest_group_config(pid_bob, &group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_cfg.owner_pubkey, bob_acc.rune_id);
+    assert!(!bob_cfg.is_member(&alice_acc.rune_id));
+    assert!(bob_cfg.is_member(&bob_acc.rune_id));
+
+    // Alice Dev2 syncs -> removes group cleanly from her social_graph as well!
+    let _ = alice2.sync_mailbox(&node_ep, 0, dm_chan).await.unwrap();
+    assert!(
+        !alice2
+            .profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .groups
+            .contains_key(&group_id),
+        "Alice Dev2 must remove group once Alice Dev1 leaves"
+    );
+
+    // Confirm Bob (now the LAST remaining member & owner) can ALSO leave/dissolve without error!
+    bob.leave_group(&group_id)
+        .await
+        .expect("last member leaving group must dissolve cleanly without crypto error");
+    assert!(
+        !bob.profiles()
+            .active_session()
+            .unwrap()
+            .social_graph
+            .groups
+            .contains_key(&group_id)
+    );
+    assert!(!group_scope.is_empty());
+
+    alice1.lock_profile().await;
+    alice2.lock_profile().await;
+    bob.lock_profile().await;
+    node_task.abort();
+}

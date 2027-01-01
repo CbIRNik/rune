@@ -421,6 +421,29 @@ impl DaemonEngine {
                     .update_profile_display_name(pid, &name)
                     .await;
             }
+            // Purge OpenMLS group state for any group removed by a remote `deleted_groups` tombstone!
+            let active_group_ids: std::collections::HashSet<GroupId> = self
+                .profiles
+                .active_session()
+                .map(|s| s.social_graph.groups.keys().copied().collect())
+                .unwrap_or_default();
+            let stale_mls_gids: Vec<GroupId> = self
+                .mls_group_dms
+                .keys()
+                .copied()
+                .filter(|gid| !active_group_ids.contains(gid))
+                .collect();
+            if !stale_mls_gids.is_empty() {
+                for gid in stale_mls_gids {
+                    if let Some(mut grp) = self.mls_group_dms.remove(&gid)
+                        && let Some(mls) = self.mls.as_ref()
+                    {
+                        let _ = mls.delete_group(&mut grp);
+                    }
+                    self.group_device_join_req_ts.remove(&gid);
+                }
+                let _ = self.persist_mls_state().await;
+            }
             self.profiles.save_active_social_graph(unix_now()).await?;
             if merged_any {
                 let new_ver = self
@@ -431,9 +454,14 @@ impl DaemonEngine {
                 let _ = self.events_tx.send(DaemonEvent::VaultMerged { version: new_ver });
             }
         } else {
-            // All target replicas already match our exact local graph version — skip redundant upload!
+            // All target replicas already match our exact local graph version — still self-heal
+            // any group missing local GroupConfig / MLS state on this device!
+            self.reconcile_missing_group_sync().await;
             return Ok(targets.len());
         }
+
+        // Self-heal any group merged from Vault that is missing local GroupConfig or MLS state!
+        self.reconcile_missing_group_sync().await;
 
         // 2. Encrypt & replicate our latest `SocialGraph` across all targets in parallel.
         let blob = {

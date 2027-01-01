@@ -1223,3 +1223,81 @@ fn authenticated_mailbox_multidevice_wrap_e2ee_call_signal_and_double_ratchet_fs
     assert!(!dep.active);
     assert!(vt.active_in_room("voice:roomA").is_empty());
 }
+
+#[test]
+fn group_owner_voluntary_leave_handover_succeeds_while_kicking_owner_stays_forbidden() {
+    use rune_core::group::{
+        NewGroupParams, create_genesis_group_config, sign_group_config_update,
+        verify_group_config_transition,
+    };
+    use rune_core::keys::IdentityKeyPair;
+    use rune_proto::{GroupPermissions, PrivacyLevel};
+    use std::collections::BTreeMap;
+
+    let alice = IdentityKeyPair::from_secret_bytes([11u8; 32]);
+    let bob = IdentityKeyPair::from_secret_bytes([22u8; 32]);
+    let charlie = IdentityKeyPair::from_secret_bytes([33u8; 32]);
+
+    let mut initial_members = BTreeMap::new();
+    initial_members.insert(bob.rune_id(), GroupPermissions::KICK | GroupPermissions::INVITE);
+    initial_members.insert(charlie.rune_id(), GroupPermissions::empty());
+
+    let (_gkp, v1) = create_genesis_group_config(
+        &alice,
+        NewGroupParams {
+            name: "Handover Squad".into(),
+            avatar_ref: None,
+            chat_level: PrivacyLevel::Common,
+            primary_node: None,
+            initial_members,
+            now: 1_700_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(v1.owner_pubkey, alice.rune_id());
+
+    // 1. Non-owner (Bob with KICK) attempting to kick the owner MUST STILL FAIL with PermissionDenied!
+    let mut bob_kick_owner_draft = v1.clone();
+    bob_kick_owner_draft.members.remove(&alice.rune_id());
+    bob_kick_owner_draft.owner_pubkey = bob.rune_id();
+    bob_kick_owner_draft
+        .members
+        .insert(bob.rune_id(), GroupPermissions::OWNER_ALL);
+    bob_kick_owner_draft.updated_at = 1_700_000_005;
+    assert!(sign_group_config_update(&v1, bob_kick_owner_draft, &bob).is_err());
+
+    // 2. Owner attempting to remove self WITHOUT transferring owner_pubkey MUST STILL FAIL!
+    let mut owner_no_handover = v1.clone();
+    owner_no_handover.members.remove(&alice.rune_id());
+    owner_no_handover.updated_at = 1_700_000_006;
+    assert!(sign_group_config_update(&v1, owner_no_handover, &alice).is_err());
+
+    // 3. Owner voluntarily leaving WITH ownership handover to Bob MUST SUCCEED!
+    let mut handover_draft = v1.clone();
+    handover_draft.members.remove(&alice.rune_id());
+    handover_draft.owner_pubkey = bob.rune_id();
+    handover_draft
+        .members
+        .insert(bob.rune_id(), GroupPermissions::OWNER_ALL);
+    handover_draft.updated_at = 1_700_000_010;
+    let v2 = sign_group_config_update(&v1, handover_draft, &alice)
+        .expect("owner voluntary self-leave with ownership transfer must succeed");
+    verify_group_config_transition(&v1, &v2).unwrap();
+    assert_eq!(v2.owner_pubkey, bob.rune_id());
+    assert!(!v2.is_member(&alice.rune_id()));
+    assert!(v2.is_member(&bob.rune_id()));
+    assert!(v2.is_member(&charlie.rune_id()));
+
+    // 4. New owner Bob can subsequently manage the group AND also hand over to Charlie!
+    let mut bob_handover_draft = v2.clone();
+    bob_handover_draft.members.remove(&bob.rune_id());
+    bob_handover_draft.owner_pubkey = charlie.rune_id();
+    bob_handover_draft
+        .members
+        .insert(charlie.rune_id(), GroupPermissions::OWNER_ALL);
+    bob_handover_draft.updated_at = 1_700_000_020;
+    let v3 = sign_group_config_update(&v2, bob_handover_draft, &bob).unwrap();
+    verify_group_config_transition(&v2, &v3).unwrap();
+    assert_eq!(v3.owner_pubkey, charlie.rune_id());
+    assert_eq!(v3.members.len(), 1);
+}

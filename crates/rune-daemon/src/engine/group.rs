@@ -5,6 +5,440 @@ impl DaemonEngine {
     // Groups (Group DM: Owner full access + delegated member perms in 1 click)
     // -------------------------------------------------------------------------
 
+    /// Monotonically merges a verified remote `UserProfileCard` for our own account with local
+    /// device certificates and revocations, re-signing with `s.identity` whenever the merged device
+    /// list differs from `remote_card` so locally persisted cards ALWAYS carry valid signatures.
+    pub(super) async fn merge_and_save_own_profile_card(
+        &mut self,
+        remote_card: UserProfileCard,
+        publish_if_missing_self: bool,
+    ) {
+        let Some((pid, my_id, my_cert, id_bytes, nodes)) = self.profiles.active_session().map(|s| {
+            let mut cands: Vec<NodeEndpoint> = s
+                .social_graph
+                .known_nodes
+                .iter()
+                .filter(|n| n.api_url.is_some() && !is_loopback_node(n))
+                .cloned()
+                .collect();
+            if cands.is_empty() {
+                cands = s
+                    .social_graph
+                    .known_nodes
+                    .iter()
+                    .filter(|n| n.api_url.is_some())
+                    .cloned()
+                    .collect();
+            }
+            (
+                s.profile_id,
+                s.identity.rune_id(),
+                s.device_cert.clone(),
+                Zeroizing::new(s.identity.to_secret_bytes()),
+                cands,
+            )
+        }) else {
+            return;
+        };
+        if remote_card.rune_id != my_id
+            || rune_core::identity::verify_user_profile_card(&remote_card).is_err()
+        {
+            return;
+        }
+        let local_card = self
+            .profiles
+            .storage()
+            .load_user_profile(pid, &my_id)
+            .await
+            .ok()
+            .flatten();
+
+        let mut merged_revoked = local_card
+            .as_ref()
+            .map(|c| c.revoked_devices.clone())
+            .unwrap_or_default();
+        for rev in &remote_card.revoked_devices {
+            if !merged_revoked
+                .iter()
+                .any(|r| r.device_pubkey == rev.device_pubkey)
+            {
+                merged_revoked.push(rev.clone());
+            }
+        }
+        let revoked_set: std::collections::HashSet<_> =
+            merged_revoked.iter().map(|r| r.device_pubkey).collect();
+
+        let mut merged_devices = Vec::new();
+        for dev in remote_card
+            .devices
+            .iter()
+            .chain(local_card.iter().flat_map(|c| c.devices.iter()))
+            .chain(std::iter::once(&my_cert))
+        {
+            if !revoked_set.contains(&dev.device_pubkey)
+                && !merged_devices
+                    .iter()
+                    .any(|d: &rune_proto::DeviceCertificate| d.device_pubkey == dev.device_pubkey)
+            {
+                merged_devices.push(dev.clone());
+            }
+        }
+
+        let remote_has_all_devices = merged_devices.iter().all(|d| {
+            remote_card
+                .devices
+                .iter()
+                .any(|rd| rd.device_pubkey == d.device_pubkey)
+        }) && merged_revoked.len() == remote_card.revoked_devices.len();
+        let remote_missing_self = !remote_card
+            .devices
+            .iter()
+            .any(|d| d.device_pubkey == my_cert.device_pubkey);
+        let local_ver = local_card.as_ref().map(|c| c.version).unwrap_or(0);
+        let local_ts = local_card.as_ref().map(|c| c.updated_at).unwrap_or(0);
+
+        let final_card = if remote_has_all_devices
+            && remote_card.version >= local_ver
+            && remote_card.updated_at >= local_ts
+        {
+            remote_card
+        } else {
+            let base = match local_card.as_ref() {
+                Some(loc) if loc.updated_at > remote_card.updated_at => loc,
+                _ => &remote_card,
+            };
+            let next_ver = local_ver.max(remote_card.version).saturating_add(1);
+            let now = unix_now().max(local_ts).max(remote_card.updated_at);
+            let id_kp = IdentityKeyPair::from_secret_bytes(*id_bytes);
+            match sign_user_profile_card(
+                &id_kp,
+                next_ver,
+                base.display_name.clone(),
+                base.bio.clone(),
+                base.avatar_ref.clone(),
+                merged_devices,
+                merged_revoked,
+                now,
+            ) {
+                Ok(signed) => signed,
+                Err(_) => return,
+            }
+        };
+
+        let _ = self
+            .profiles
+            .storage()
+            .save_user_profile(pid, &final_card)
+            .await;
+        self.cache_peer_profile_keys(&final_card);
+
+        if publish_if_missing_self && remote_missing_self && !nodes.is_empty() {
+            let client = self.node_client.clone();
+            let card_c = final_card.clone();
+            let futs = nodes.into_iter().take(3).map(|node| {
+                let c = client.clone();
+                let cc = card_c.clone();
+                async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        c.put_user_profile(&node, &cc, None),
+                    )
+                    .await;
+                }
+            });
+            let _ = futures_util::future::join_all(futs).await;
+        }
+    }
+
+    /// Refreshes our own signed `UserProfileCard` from reachable nodes and merges any newly linked
+    /// sibling devices (preserving our local `device_cert` and monotonic `revoked_devices`), so
+    /// Device A always discovers Device B's X25519 key & DeviceId for multi-device group sync.
+    pub(super) async fn sync_own_profile_card_from_nodes(
+        &mut self,
+    ) -> Vec<(rune_proto::DeviceId, rune_proto::X25519PublicKeyBytes)> {
+        let Some((pid, my_id, my_dev_id, id_bytes, nodes)) = self.profiles.active_session().map(|s| {
+            let mut cands: Vec<NodeEndpoint> = s
+                .social_graph
+                .known_nodes
+                .iter()
+                .filter(|n| n.api_url.is_some() && !is_loopback_node(n))
+                .cloned()
+                .collect();
+            if cands.is_empty() {
+                cands = s
+                    .social_graph
+                    .known_nodes
+                    .iter()
+                    .filter(|n| n.api_url.is_some())
+                    .cloned()
+                    .collect();
+            }
+            (
+                s.profile_id,
+                s.identity.rune_id(),
+                s.device.device_id(),
+                Zeroizing::new(s.identity.to_secret_bytes()),
+                cands,
+            )
+        }) else {
+            return Vec::new();
+        };
+
+        let now = unix_now();
+        let should_fetch = self
+            .profile_fetch_ts
+            .get(&my_id)
+            .copied()
+            .is_none_or(|ts| now.saturating_sub(ts) >= 15);
+        if should_fetch && !nodes.is_empty() {
+            self.profile_fetch_ts.insert(my_id, now);
+            let client = self.node_client.clone();
+            let id_raw = *id_bytes;
+            let futs = nodes.into_iter().take(3).map(|node| {
+                let c = client.clone();
+                let id = IdentityKeyPair::from_secret_bytes(id_raw);
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_millis(1500),
+                        c.get_user_profile(&node, &my_id, Some(&id), None),
+                    )
+                    .await
+                }
+            });
+            let mut best_remote: Option<UserProfileCard> = None;
+            for outcome in futures_util::future::join_all(futs).await {
+                if let Ok(Ok(Some(card))) = outcome
+                    && card.rune_id == my_id
+                    && rune_core::identity::verify_user_profile_card(&card).is_ok()
+                {
+                    let is_newer = best_remote.as_ref().is_none_or(|cur| {
+                        card.updated_at > cur.updated_at
+                            || card.devices.len() > cur.devices.len()
+                    });
+                    if is_newer {
+                        best_remote = Some(card);
+                    }
+                }
+            }
+            if let Some(remote_card) = best_remote {
+                self.merge_and_save_own_profile_card(remote_card, true).await;
+            }
+        }
+
+        let Ok(Some(card)) = self.profiles.storage().load_user_profile(pid, &my_id).await else {
+            return Vec::new();
+        };
+        let revoked: std::collections::HashSet<_> = card
+            .revoked_devices
+            .iter()
+            .map(|r| r.device_pubkey)
+            .collect();
+        let mut out = Vec::new();
+        for dev in card.devices {
+            if dev.device_pubkey != my_dev_id
+                && !revoked.contains(&dev.device_pubkey)
+                && !out.iter().any(|(d, _)| *d == dev.device_pubkey)
+            {
+                out.push((dev.device_pubkey, dev.device_x25519_pubkey));
+            }
+        }
+        out
+    }
+
+    /// Best-effort parallel claim of fresh single-use MLS `KeyPackage`s for our own sibling devices
+    /// so newly created groups immediately include all linked devices in the same MLS epoch!
+    pub(super) async fn claim_own_sibling_key_packages(
+        &mut self,
+        sibling_devices: &[rune_proto::DeviceId],
+        group_node: Option<&NodeEndpoint>,
+    ) -> Vec<(Vec<u8>, Option<RuneId>)> {
+        if sibling_devices.is_empty() {
+            return Vec::new();
+        }
+        let Some((my_id, id_bytes, nodes)) = self.profiles.active_session().map(|s| {
+            let mut cands = Vec::new();
+            if let Some(n) = group_node
+                && n.api_url.is_some()
+            {
+                cands.push(n.clone());
+            }
+            for n in &s.social_graph.known_nodes {
+                if n.api_url.is_some() && !cands.iter().any(|x| x.node_id == n.node_id) {
+                    cands.push(n.clone());
+                }
+            }
+            (
+                s.identity.rune_id(),
+                Zeroizing::new(s.identity.to_secret_bytes()),
+                cands,
+            )
+        }) else {
+            return Vec::new();
+        };
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+
+        let client = self.node_client.clone();
+        let id_raw = *id_bytes;
+        let futs = sibling_devices.iter().copied().map(|dev_id| {
+            let c = client.clone();
+            let cands = nodes.clone();
+            async move {
+                let mut in_flight: futures_util::stream::FuturesUnordered<_> = cands
+                    .into_iter()
+                    .take(3)
+                    .map(|node| {
+                        let c2 = c.clone();
+                        let id = IdentityKeyPair::from_secret_bytes(id_raw);
+                        async move {
+                            tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                c2.claim_key_package_for_device(
+                                    &node,
+                                    &id,
+                                    &my_id,
+                                    Some(&dev_id),
+                                    None,
+                                ),
+                            )
+                            .await
+                        }
+                    })
+                    .collect();
+                while let Some(res) = in_flight.next().await {
+                    if let Ok(Ok(kp)) = res {
+                        // Verify the claimed KeyPackage truly belongs to `dev_id` (protects against
+                        // older nodes that ignore `?device_id=...` and return another device's KP!).
+                        if rune_core::mls::validate_key_package_bytes(&kp, Some(&my_id), true)
+                            .is_ok_and(|ident| ident.device_id == dev_id)
+                        {
+                            return Some((kp, Some(my_id)));
+                        }
+                    }
+                }
+                None
+            }
+        });
+
+        futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Sends a control packet to our own sibling devices (`peer == my_id`) via relay + durable
+    /// Mailbox whenever our `UserProfileCard` lists at least one other active device.
+    pub(super) async fn send_self_device_control(
+        &mut self,
+        control: PeerChatControlKind,
+        preferred_node: Option<&NodeEndpoint>,
+    ) {
+        let Some(my_id) = self.profiles.active_session().map(|s| s.identity.rune_id()) else {
+            return;
+        };
+        let mut other_keys = self.resolve_other_own_x25519_keys().await;
+        if other_keys.is_empty() {
+            let siblings = self.sync_own_profile_card_from_nodes().await;
+            other_keys = siblings.into_iter().map(|(_, x)| x).collect();
+        }
+        if other_keys.is_empty() {
+            return;
+        }
+        self.send_peer_controls_parallel(vec![(my_id, control)], true, preferred_node)
+            .await;
+    }
+
+    /// Requests an active sibling device of our account to add this device to `group_id`'s MLS
+    /// tree and send back the latest `GroupConfig` + `Welcome` (rate-limited per group).
+    pub(super) async fn request_group_device_join(
+        &mut self,
+        group_id: &GroupId,
+        preferred_node: Option<&NodeEndpoint>,
+        force: bool,
+    ) {
+        let now = unix_now();
+        if !force
+            && self
+                .group_device_join_req_ts
+                .get(group_id)
+                .copied()
+                .is_some_and(|ts| now.saturating_sub(ts) < 20)
+        {
+            return;
+        }
+        let Some(my_dev_id) = self
+            .profiles
+            .active_session()
+            .map(|s| s.device.device_id())
+        else {
+            return;
+        };
+        let mut other_keys = self.resolve_other_own_x25519_keys().await;
+        if other_keys.is_empty() {
+            let siblings = self.sync_own_profile_card_from_nodes().await;
+            other_keys = siblings.into_iter().map(|(_, x)| x).collect();
+        }
+        if other_keys.is_empty() {
+            return;
+        }
+        let Ok(kp) = self
+            .mls
+            .as_ref()
+            .ok_or(DaemonError::ProfileLocked)
+            .and_then(|mls| mls.generate_key_package().map_err(Into::into))
+        else {
+            return;
+        };
+        // Persist the generated KeyPackage's private init key immediately so a restart before the
+        // sibling device replies with `Welcome` never loses the ability to join!
+        let _ = self.persist_mls_state().await;
+        self.group_device_join_req_ts.insert(*group_id, now);
+        self.send_self_device_control(
+            PeerChatControlKind::GroupDeviceJoinRequest {
+                group_id: *group_id,
+                device_id: my_dev_id,
+                key_package_bytes: kp,
+            },
+            preferred_node,
+        )
+        .await;
+    }
+
+    /// Scans all groups recorded in `SocialGraph.groups` and automatically requests multi-device
+    /// MLS + `GroupConfig` onboarding from sibling devices for any group missing local config or
+    /// MLS state (self-heals already-desynced groups across linked devices!).
+    pub async fn reconcile_missing_group_sync(&mut self) {
+        let Some((pid, groups)) = self.profiles.active_session().map(|s| {
+            (
+                s.profile_id,
+                s.social_graph
+                    .groups
+                    .values()
+                    .map(|g| (g.group_id, g.primary_node.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        }) else {
+            return;
+        };
+        for (gid, primary_node) in groups {
+            let has_cfg = self
+                .profiles
+                .storage()
+                .load_latest_group_config(pid, &gid)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let has_mls = self.mls_group_dms.contains_key(&gid);
+            if !has_cfg || !has_mls {
+                self.request_group_device_join(&gid, primary_node.as_ref(), false)
+                    .await;
+            }
+        }
+    }
+
     /// Claims fresh MLS `KeyPackage`s for one or more group members **concurrently** across
     /// prioritized healthy nodes (racing external nodes per peer with a tight 3.5s timeout and
     /// falling back to loopback only when needed), eliminating sequential N_peers × N_nodes stalls!
@@ -169,7 +603,8 @@ impl DaemonEngine {
             .ok_or_else(|| DaemonError::Network("failed to claim member KeyPackage".into()))
     }
 
-    /// Creates a Group DM in 1 click with `Common`, `Shadow`, or `Secret` privacy.
+    /// Creates a Group DM in 1 click with `Common`, `Shadow`, or `Secret` privacy,
+    /// immediately onboarding both invited peers AND any linked sibling devices of our account!
     pub async fn create_group(
         &mut self,
         name: String,
@@ -233,17 +668,29 @@ impl DaemonEngine {
             .ok_or(DaemonError::ProfileLocked)?
             .create_group(cfg.group_id.0.as_bytes())?;
 
-        let mut welcomes_by_peer: Vec<(RuneId, Vec<u8>)> = Vec::new();
-        if !peer_list.is_empty() {
-            let kps_with_owners = self
-                .claim_member_key_packages_parallel(&peer_list, primary_node.as_ref())
-                .await?;
+        // Discover sibling devices of our account and best-effort claim their KeyPackages so they
+        // join in the exact same initial MLS epoch (with zero extra commit roundtrip!).
+        let own_siblings = self.sync_own_profile_card_from_nodes().await;
+        let sibling_dev_ids: Vec<_> = own_siblings.iter().map(|(d, _)| *d).collect();
+        let sibling_kps = self
+            .claim_own_sibling_key_packages(&sibling_dev_ids, primary_node.as_ref())
+            .await;
+        let added_siblings_to_mls = !sibling_kps.is_empty();
+
+        let mut all_kps = if !peer_list.is_empty() {
+            self.claim_member_key_packages_parallel(&peer_list, primary_node.as_ref())
+                .await?
+        } else {
+            Vec::new()
+        };
+        all_kps.extend(sibling_kps);
+
+        let mut welcome_bytes_opt: Option<Vec<u8>> = None;
+        if !all_kps.is_empty() {
             let mls = self.mls.as_ref().ok_or(DaemonError::ProfileLocked)?;
-            let bundle = mls.stage_add_members_checked(&mut group, &kps_with_owners, true)?;
+            let bundle = mls.stage_add_members_checked(&mut group, &all_kps, true)?;
             mls.merge_pending_commit(&mut group)?;
-            for peer in &peer_list {
-                welcomes_by_peer.push((*peer, bundle.welcome_bytes.clone()));
-            }
+            welcome_bytes_opt = Some(bundle.welcome_bytes);
         }
 
         self.mls_group_dms.insert(cfg.group_id, group);
@@ -256,6 +703,12 @@ impl DaemonEngine {
                 .profiles
                 .active_session_mut()
                 .ok_or(DaemonError::ProfileLocked)?;
+            let join_ts = s
+                .social_graph
+                .deleted_groups
+                .get(&cfg.group_id)
+                .map(|&dt| now.max(dt.saturating_add(1)))
+                .unwrap_or(now);
             s.social_graph.groups.insert(
                 cfg.group_id,
                 GroupMembershipRecord {
@@ -265,7 +718,7 @@ impl DaemonEngine {
                     local_alias: None,
                     pinned: false,
                     sort_order: 0,
-                    joined_at: now,
+                    joined_at: join_ts,
                 },
             );
         }
@@ -273,21 +726,43 @@ impl DaemonEngine {
         self.persist_mls_state().await?;
 
         let allow_mb = chat_level == PrivacyLevel::Common;
-        let welcome_deliveries: Vec<(RuneId, PeerChatControlKind)> = welcomes_by_peer
+        let mut deliveries: Vec<(RuneId, PeerChatControlKind)> = peer_list
             .into_iter()
-            .map(|(peer, welcome_bytes)| {
+            .map(|peer| {
                 (
                     peer,
                     PeerChatControlKind::GroupConfigUpdate {
                         config: Box::new(cfg.clone()),
-                        welcome_bytes: Some(welcome_bytes),
+                        welcome_bytes: welcome_bytes_opt.clone(),
                         commit_bytes: None,
                     },
                 )
             })
             .collect();
-        self.send_peer_controls_parallel(welcome_deliveries, allow_mb, cfg.primary_node.as_ref())
+        // Multi-device self-sync: deliver `GroupConfig` (+ `Welcome` if sibling KPs were claimed)
+        // to our own linked devices immediately!
+        if !own_siblings.is_empty() {
+            deliveries.push((
+                my_id,
+                PeerChatControlKind::GroupConfigUpdate {
+                    config: Box::new(cfg.clone()),
+                    welcome_bytes: if added_siblings_to_mls {
+                        welcome_bytes_opt
+                    } else {
+                        None
+                    },
+                    commit_bytes: None,
+                },
+            ));
+        }
+        self.send_peer_controls_parallel(deliveries, allow_mb, cfg.primary_node.as_ref())
             .await;
+
+        if self.push_driver_active {
+            self.sync_queue
+                .push(crate::node_ws::NodePushAction::SyncVault)
+                .await;
+        }
 
         let _ = self.events_tx.send(DaemonEvent::GroupCreated {
             group_id: cfg.group_id,
@@ -312,7 +787,7 @@ impl DaemonEngine {
             targets.insert(*t);
         }
         targets.remove(&my_id);
-        let deliveries: Vec<(RuneId, PeerChatControlKind)> = targets
+        let mut deliveries: Vec<(RuneId, PeerChatControlKind)> = targets
             .into_iter()
             .map(|peer| {
                 (
@@ -325,6 +800,23 @@ impl DaemonEngine {
                 )
             })
             .collect();
+        // Propagate group config updates (renames, perms, kicks, leaves, privacy downgrades)
+        // to our own sibling devices too so multi-device views never drift!
+        let mut other_own = self.resolve_other_own_x25519_keys().await;
+        if other_own.is_empty() {
+            let siblings = self.sync_own_profile_card_from_nodes().await;
+            other_own = siblings.into_iter().map(|(_, x)| x).collect();
+        }
+        if !other_own.is_empty() {
+            deliveries.push((
+                my_id,
+                PeerChatControlKind::GroupConfigUpdate {
+                    config: Box::new(cfg.clone()),
+                    welcome_bytes: None,
+                    commit_bytes,
+                },
+            ));
+        }
         self.send_peer_controls_parallel(deliveries, allow_mb, cfg.primary_node.as_ref())
             .await;
     }
@@ -416,17 +908,22 @@ impl DaemonEngine {
         group_id: &GroupId,
         member: &RuneId,
     ) -> Result<GroupConfig, DaemonError> {
-        let pid = self
-            .profiles
-            .active_session()
-            .ok_or(DaemonError::ProfileLocked)?
-            .profile_id;
+        let (pid, my_id) = {
+            let s = self
+                .profiles
+                .active_session()
+                .ok_or(DaemonError::ProfileLocked)?;
+            (s.profile_id, s.identity.rune_id())
+        };
         let prev = self
             .profiles
             .storage()
             .load_latest_group_config(pid, group_id)
             .await?
             .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
+        if prev.is_member(member) {
+            return Ok(prev);
+        }
         let mut next_draft = prev.clone();
         next_draft
             .members
@@ -460,39 +957,49 @@ impl DaemonEngine {
         self.persist_mls_state().await?;
 
         let allow_mb = next.chat_level == PrivacyLevel::Common;
+        let mut deliveries: Vec<(RuneId, PeerChatControlKind)> = Vec::new();
         // Send Welcome to the new member!
-        self.send_peer_control_or_mailbox(
-            member,
+        deliveries.push((
+            *member,
             PeerChatControlKind::GroupConfigUpdate {
                 config: Box::new(next.clone()),
                 welcome_bytes: Some(bundle.welcome_bytes),
                 commit_bytes: None,
             },
-            allow_mb,
-        )
-        .await;
-        // Send Commit + updated config to existing members!
-        let my_id = self
-            .profiles
-            .active_session()
-            .ok_or(DaemonError::ProfileLocked)?
-            .identity
-            .rune_id();
+        ));
+        // Send Commit + updated config to existing members in parallel!
         for existing in prev.members.keys() {
             if *existing == my_id {
                 continue;
             }
-            self.send_peer_control_or_mailbox(
-                existing,
+            deliveries.push((
+                *existing,
                 PeerChatControlKind::GroupConfigUpdate {
                     config: Box::new(next.clone()),
                     welcome_bytes: None,
                     commit_bytes: Some(bundle.commit_bytes.clone()),
                 },
-                allow_mb,
-            )
-            .await;
+            ));
         }
+        // Also deliver Commit + updated config to our own sibling devices!
+        let mut other_own = self.resolve_other_own_x25519_keys().await;
+        if other_own.is_empty() {
+            let siblings = self.sync_own_profile_card_from_nodes().await;
+            other_own = siblings.into_iter().map(|(_, x)| x).collect();
+        }
+        if !other_own.is_empty() {
+            deliveries.push((
+                my_id,
+                PeerChatControlKind::GroupConfigUpdate {
+                    config: Box::new(next.clone()),
+                    welcome_bytes: None,
+                    commit_bytes: Some(bundle.commit_bytes),
+                },
+            ));
+        }
+        self.send_peer_controls_parallel(deliveries, allow_mb, next.primary_node.as_ref())
+            .await;
+
         let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
             group_id: *group_id,
             version: next.version,
@@ -556,7 +1063,16 @@ impl DaemonEngine {
         Ok(next)
     }
 
+    /// Leaves a Group DM cleanly for BOTH regular members and the group owner:
+    /// - If the owner leaves while other members remain, ownership is deterministically handed
+    ///   over to the highest-privileged remaining member (`GroupPermissions::OWNER_ALL`) before
+    ///   signing and broadcasting the next `GroupConfig`.
+    /// - If the owner is the last remaining member (or local `GroupConfig` is missing due to a
+    ///   prior desync), the group is dissolved cleanly locally and tombstoned in `deleted_groups`.
+    /// - Permanently deletes OpenMLS group state, persists MLS snapshot, notifies sibling devices,
+    ///   and enqueues `ProfileVault` replication so linked devices remove the group immediately!
     pub async fn leave_group(&mut self, group_id: &GroupId) -> Result<(), DaemonError> {
+        let now = unix_now();
         let (pid, my_id) = {
             let s = self
                 .profiles
@@ -564,25 +1080,68 @@ impl DaemonEngine {
                 .ok_or(DaemonError::ProfileLocked)?;
             (s.profile_id, s.identity.rune_id())
         };
-        let prev = self
+        let prev_opt = self
             .profiles
             .storage()
             .load_latest_group_config(pid, group_id)
-            .await?
-            .ok_or_else(|| DaemonError::InvalidState("group config not found".into()))?;
-        let mut next_draft = prev.clone();
-        next_draft.members.remove(&my_id);
-        next_draft.updated_at = unix_now();
-        let next = {
-            let s = self
-                .profiles
-                .active_session()
-                .ok_or(DaemonError::ProfileLocked)?;
-            sign_group_config_update(&prev, next_draft, &s.identity)?
-        };
-        self.broadcast_group_config_update(&next, None, &[]).await;
-        self.mls_group_dms.remove(group_id);
-        let now = unix_now();
+            .await?;
+
+        let mut next_version = 0u64;
+        let mut next_level = PrivacyLevel::Common;
+
+        if let Some(prev) = prev_opt {
+            next_version = prev.version;
+            next_level = prev.chat_level;
+            if prev.is_member(&my_id) {
+                let mut next_draft = prev.clone();
+                next_draft.members.remove(&my_id);
+                next_draft.updated_at = now;
+                if !next_draft.members.is_empty() {
+                    if prev.owner_pubkey == my_id {
+                        // Deterministically transfer ownership to the most-privileged remaining member
+                        // (falling back to lowest RuneId in the BTreeMap).
+                        let successor = next_draft
+                            .members
+                            .iter()
+                            .max_by(|(id_a, p_a), (id_b, p_b)| {
+                                p_a.bits()
+                                    .count_ones()
+                                    .cmp(&p_b.bits().count_ones())
+                                    .then_with(|| id_b.cmp(id_a))
+                            })
+                            .map(|(id, _)| *id);
+                        if let Some(new_owner) = successor {
+                            next_draft.owner_pubkey = new_owner;
+                            next_draft
+                                .members
+                                .insert(new_owner, GroupPermissions::OWNER_ALL);
+                        }
+                    }
+                    let next = {
+                        let s = self
+                            .profiles
+                            .active_session()
+                            .ok_or(DaemonError::ProfileLocked)?;
+                        sign_group_config_update(&prev, next_draft, &s.identity)?
+                    };
+                    next_version = next.version;
+                    next_level = next.chat_level;
+                    self.profiles
+                        .storage()
+                        .save_group_config(pid, &next)
+                        .await?;
+                    self.broadcast_group_config_update(&next, None, &[]).await;
+                }
+            }
+        }
+
+        if let Some(mut grp) = self.mls_group_dms.remove(group_id)
+            && let Some(mls) = self.mls.as_ref()
+        {
+            let _ = mls.delete_group(&mut grp);
+        }
+        self.group_device_join_req_ts.remove(group_id);
+
         {
             let s = self
                 .profiles
@@ -602,10 +1161,18 @@ impl DaemonEngine {
                 .or_insert(ts);
         }
         self.profiles.save_active_social_graph(now).await?;
+        self.persist_mls_state().await?;
+
+        if self.push_driver_active {
+            self.sync_queue
+                .push(crate::node_ws::NodePushAction::SyncVault)
+                .await;
+        }
+
         let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
             group_id: *group_id,
-            version: next.version,
-            chat_level: next.chat_level,
+            version: next_version,
+            chat_level: next_level,
         });
         Ok(())
     }
@@ -662,6 +1229,11 @@ impl DaemonEngine {
         }
         self.profiles.save_active_social_graph(unix_now()).await?;
         self.broadcast_group_config_update(&next, None, &[]).await;
+        if self.push_driver_active {
+            self.sync_queue
+                .push(crate::node_ws::NodePushAction::SyncVault)
+                .await;
+        }
         let _ = self.events_tx.send(DaemonEvent::GroupUpdated {
             group_id: *group_id,
             version: next.version,
@@ -713,6 +1285,16 @@ impl DaemonEngine {
             created_at: now,
         };
 
+        // Ensure this device has joined the MLS tree BEFORE persisting a local message row,
+        // otherwise a pending multi-device sync would leave an unsent ghost message in SQLite!
+        if !self.mls_group_dms.contains_key(group_id) {
+            self.request_group_device_join(group_id, cfg.primary_node.as_ref(), true)
+                .await;
+            return Err(DaemonError::InvalidState(
+                "Группа ещё синхронизирует ключи шифрования с другим вашим устройством — откройте оба устройства онлайн на пару секунд".into(),
+            ));
+        }
+
         let scope_id = format!("group:{}", group_id.0);
         // Record locally first (verifies SecretLayerKey is unlocked if group is Secret!).
         self.profiles
@@ -742,7 +1324,7 @@ impl DaemonEngine {
         self.persist_mls_state().await?;
 
         let allow_mb = cfg.chat_level == PrivacyLevel::Common;
-        let deliveries: Vec<(RuneId, PeerChatControlKind)> = cfg
+        let mut deliveries: Vec<(RuneId, PeerChatControlKind)> = cfg
             .members
             .keys()
             .copied()
@@ -760,6 +1342,29 @@ impl DaemonEngine {
                 )
             })
             .collect();
+
+        // Multi-device own-message sync: also deliver an authenticated `GroupSelfMessageCopy`
+        // to our sibling devices so outbound messages show up on all linked devices!
+        let mut other_own = self.resolve_other_own_x25519_keys().await;
+        if other_own.is_empty() {
+            let siblings = self.sync_own_profile_card_from_nodes().await;
+            other_own = siblings.into_iter().map(|(_, x)| x).collect();
+        }
+        if !other_own.is_empty() {
+            deliveries.push((
+                my_id,
+                PeerChatControlKind::GroupSelfMessageCopy {
+                    group_id: *group_id,
+                    channel_id: DEFAULT_GROUP_CHANNEL_ID,
+                    msg_id,
+                    privacy_level: cfg.chat_level,
+                    body,
+                    expires_at,
+                    created_at: now,
+                },
+            ));
+        }
+
         self.send_peer_controls_parallel(deliveries, allow_mb, cfg.primary_node.as_ref())
             .await;
         Ok(msg_id)

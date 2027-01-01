@@ -987,9 +987,28 @@ impl NodeHttpClient {
         target: &RuneId,
         ticket: Option<&NodeAccessTicket>,
     ) -> Result<Vec<u8>, DaemonError> {
+        self.claim_key_package_for_device(node, identity, target, None, ticket)
+            .await
+    }
+
+    pub async fn claim_key_package_for_device(
+        &self,
+        node: &NodeEndpoint,
+        identity: &IdentityKeyPair,
+        target: &RuneId,
+        device_id: Option<&rune_proto::DeviceId>,
+        ticket: Option<&NodeAccessTicket>,
+    ) -> Result<Vec<u8>, DaemonError> {
         let base = Self::base_url(node)?;
         self.check_backoff(&base)?;
-        let path = format!("/v1/key-packages/{}/claim", target.to_hex());
+        let path = match device_id {
+            Some(dev) => format!(
+                "/v1/key-packages/{}/claim?device_id={}",
+                target.to_hex(),
+                dev.0.to_hex()
+            ),
+            None => format!("/v1/key-packages/{}/claim", target.to_hex()),
+        };
         let headers = Self::signed_headers(identity, "POST", &path, &[], ticket)?;
         let resp = self
             .http

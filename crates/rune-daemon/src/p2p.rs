@@ -117,6 +117,25 @@ pub enum PeerChatControlKind {
         target_msg_id: MessageId,
         deleted_at: i64,
     },
+    /// Multi-device Group DM onboarding request sent by a sibling device (`sender_rune_id == my_id`)
+    /// carrying a fresh certified MLS `KeyPackage` so an active device adds it to the MLS group
+    /// and replies with `GroupConfigUpdate { config, welcome_bytes: Some(..), commit_bytes: None }`.
+    GroupDeviceJoinRequest {
+        group_id: GroupId,
+        device_id: DeviceId,
+        key_package_bytes: Vec<u8>,
+    },
+    /// Multi-device self-copy of a Group DM message sent from one of our own devices so all
+    /// linked devices display outbound group messages immediately without waiting on MLS echo.
+    GroupSelfMessageCopy {
+        group_id: GroupId,
+        channel_id: rune_proto::ChannelId,
+        msg_id: MessageId,
+        privacy_level: PrivacyLevel,
+        body: String,
+        expires_at: Option<i64>,
+        created_at: i64,
+    },
 }
 
 /// Direct device-to-device P2P wire request (never hits storage nodes).

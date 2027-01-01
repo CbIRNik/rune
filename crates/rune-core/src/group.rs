@@ -269,13 +269,16 @@ pub fn verify_group_config_transition(
 
     for removed_member in prev.members.keys() {
         if !next.members.contains_key(removed_member) {
-            if *removed_member == prev.owner_pubkey {
-                return Err(CoreError::PermissionDenied(
-                    "group owner cannot be kicked".into(),
-                ));
-            }
             let is_self_leave = removed_member == signer;
-            if !is_self_leave && !prev.has_permission(signer, GroupPermissions::KICK) {
+            if *removed_member == prev.owner_pubkey {
+                // Only the owner themselves may voluntarily leave, and ONLY while transferring
+                // ownership to another remaining member (`next.owner_pubkey != prev.owner_pubkey`).
+                if !is_self_leave || next.owner_pubkey == prev.owner_pubkey {
+                    return Err(CoreError::PermissionDenied(
+                        "group owner cannot be kicked".into(),
+                    ));
+                }
+            } else if !is_self_leave && !prev.has_permission(signer, GroupPermissions::KICK) {
                 return Err(CoreError::PermissionDenied(
                     "signer lacks KICK permission in group".into(),
                 ));

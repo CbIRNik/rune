@@ -684,6 +684,10 @@ impl DaemonEngine {
                     .collect()
             };
             let mut missing_profile_peers: Vec<(RuneId, Vec<NodeEndpoint>)> = Vec::new();
+            let my_x25519 = self
+                .profiles
+                .active_session()
+                .map(|s| s.device.x25519_public());
             for peer in &unique_peers {
                 let mut keys: Vec<rune_proto::X25519PublicKeyBytes> = Vec::new();
                 if let Ok(Some(card)) = self.profiles.storage().load_user_profile(pid, peer).await {
@@ -696,6 +700,11 @@ impl DaemonEngine {
                         .collect();
                     active_devs.sort_by_key(|a| std::cmp::Reverse(a.issued_at));
                     for dev in active_devs {
+                        // When sealing a self-sync envelope for `my_id`, target sibling devices
+                        // exclusively so we don't waste mailbox decryption work on our own echo.
+                        if *peer == my_id && my_x25519 == Some(dev.device_x25519_pubkey) {
+                            continue;
+                        }
                         if !keys.contains(&dev.device_x25519_pubkey) {
                             keys.push(dev.device_x25519_pubkey);
                         }
@@ -712,6 +721,7 @@ impl DaemonEngine {
                     })
                     .unwrap_or_default();
                 if let Some(fk) = fk
+                    && *peer != my_id
                     && !keys.contains(&fk)
                 {
                     keys.push(fk);
@@ -748,7 +758,12 @@ impl DaemonEngine {
                 let fetched_cards = futures_util::future::join_all(fetch_futs).await;
                 for item in fetched_cards.into_iter().flatten() {
                     let (peer, card) = item;
-                    let _ = self.profiles.storage().save_user_profile(pid, &card).await;
+                    if peer == my_id {
+                        self.merge_and_save_own_profile_card(card.clone(), false)
+                            .await;
+                    } else {
+                        let _ = self.profiles.storage().save_user_profile(pid, &card).await;
+                    }
                     let revoked: std::collections::HashSet<_> =
                         card.revoked_devices.iter().map(|r| r.device_pubkey).collect();
                     let mut active_devs: Vec<_> = card
@@ -759,6 +774,9 @@ impl DaemonEngine {
                     active_devs.sort_by_key(|a| std::cmp::Reverse(a.issued_at));
                     let mut keys = Vec::new();
                     for dev in active_devs {
+                        if peer == my_id && my_x25519 == Some(dev.device_x25519_pubkey) {
+                            continue;
+                        }
                         if !keys.contains(&dev.device_x25519_pubkey) {
                             keys.push(dev.device_x25519_pubkey);
                         }
@@ -798,6 +816,11 @@ impl DaemonEngine {
                     | PeerChatControlKind::CreateDmChat { .. }
                     | PeerChatControlKind::DowngradeDmChat { .. }
                     | PeerChatControlKind::GroupConfigUpdate { .. }
+                    | PeerChatControlKind::GroupEnvelope { .. }
+                    | PeerChatControlKind::GroupDeviceJoinRequest { .. }
+                    | PeerChatControlKind::GroupSelfMessageCopy { .. }
+                    | PeerChatControlKind::MessageEdit { .. }
+                    | PeerChatControlKind::MessageDelete { .. }
                     | PeerChatControlKind::ProfileCard(_)
             );
             let wire_req = PeerWireRequest::ChatControl {

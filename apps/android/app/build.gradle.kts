@@ -6,7 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val runeVersionName = System.getenv("RUNE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.29"
+val runeVersionName = System.getenv("RUNE_VERSION")?.takeIf { it.isNotBlank() } ?: "0.1.30"
 val runeVersionCode = System.getenv("RUNE_VERSION_CODE")?.toIntOrNull() ?: run {
     val core = runeVersionName.substringBefore("-")
     val pre = runeVersionName.substringAfter("-", "")

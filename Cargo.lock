@@ -5305,7 +5305,7 @@ dependencies = [
 
 [[package]]
 name = "rune-core"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "argon2",
  "async-trait",
@@ -5331,7 +5331,7 @@ dependencies = [
 
 [[package]]
 name = "rune-daemon"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "async-trait",
  "axum",
@@ -5365,7 +5365,7 @@ dependencies = [
 
 [[package]]
 name = "rune-desktop"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "axum",
  "block2",
@@ -5394,7 +5394,7 @@ dependencies = [
 
 [[package]]
 name = "rune-node"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "async-trait",
  "axum",
@@ -5430,7 +5430,7 @@ dependencies = [
 
 [[package]]
 name = "rune-proto"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -5446,7 +5446,7 @@ dependencies = [
 
 [[package]]
 name = "rune-updater"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
@@ -5464,7 +5464,7 @@ dependencies = [
 
 [[package]]
 name = "rune_android"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "axum",
  "jni 0.21.1",

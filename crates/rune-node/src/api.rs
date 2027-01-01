@@ -1002,19 +1002,42 @@ async fn upload_key_package(
     }
 }
 
+#[derive(Deserialize)]
+struct ClaimKeyPackageQuery {
+    device_id: Option<String>,
+}
+
 async fn claim_key_package(
     State(service): State<NodeService>,
     AxumPath(target_hex): AxumPath<String>,
+    Query(q): Query<ClaimKeyPackageQuery>,
     v2: Option<Extension<VerifiedV2Auth>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let target = parse_rune_id(&target_hex)?;
+    let device_filter: Option<[u8; 32]> = match q.device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hex_dev) => Some(
+            PublicKeyBytes::from_hex(hex_dev)
+                .map_err(|_| NodeError::BadRequest("invalid device_id hex".into()))?
+                .0,
+        ),
+        None => None,
+    };
     let now = unix_now();
-    let path = format!("/v1/key-packages/{target_hex}/claim");
+    let path = match q.device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hex_dev) => format!("/v1/key-packages/{target_hex}/claim?device_id={hex_dev}"),
+        None => format!("/v1/key-packages/{target_hex}/claim"),
+    };
     let requester = extract_required_auth(v2, &headers, "POST", &path, &[], now)?;
     let ticket = parse_access_ticket(&headers)?;
     match service
-        .claim_key_package(&requester, &target, ticket.as_ref(), now)
+        .claim_key_package_for_device(
+            &requester,
+            &target,
+            device_filter.as_ref(),
+            ticket.as_ref(),
+            now,
+        )
         .await
     {
         Ok(raw_key_package) => Ok(Json(ClaimKeyPackageResp { raw_key_package })),

@@ -788,18 +788,43 @@ impl NodeStorage {
 
     /// Atomically claims and marks one unconsumed `KeyPackage` for `rune_id`.
     pub async fn claim_key_package(&self, rune_id: &RuneId) -> Result<Option<Vec<u8>>, NodeError> {
+        self.claim_key_package_for_device(rune_id, None).await
+    }
+
+    /// Atomically claims and marks one unconsumed `KeyPackage` for `rune_id`, optionally filtered
+    /// to a specific `device_id` (for multi-device MLS group onboarding).
+    pub async fn claim_key_package_for_device(
+        &self,
+        rune_id: &RuneId,
+        device_id: Option<&[u8; 32]>,
+    ) -> Result<Option<Vec<u8>>, NodeError> {
         let mut tx = self.begin_immediate().await?;
-        let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
-            r#"
-            SELECT id, raw_key_package FROM key_packages
-            WHERE rune_id = ?1 AND consumed = 0
-            ORDER BY id ASC
-            LIMIT 1
-            "#,
-        )
-        .bind(rune_id.0.as_bytes().as_slice())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row: Option<(i64, Vec<u8>)> = if let Some(dev_id) = device_id {
+            sqlx::query_as(
+                r#"
+                SELECT id, raw_key_package FROM key_packages
+                WHERE rune_id = ?1 AND device_id = ?2 AND consumed = 0
+                ORDER BY id DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(rune_id.0.as_bytes().as_slice())
+            .bind(dev_id.as_slice())
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_as(
+                r#"
+                SELECT id, raw_key_package FROM key_packages
+                WHERE rune_id = ?1 AND consumed = 0
+                ORDER BY id ASC
+                LIMIT 1
+                "#,
+            )
+            .bind(rune_id.0.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await?
+        };
 
         let Some((id, raw)) = row else {
             tx.commit().await?;

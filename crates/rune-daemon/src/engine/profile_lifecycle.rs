@@ -403,6 +403,9 @@ impl DaemonEngine {
                 Self::execute_replenish_key_packages(prep).await;
             });
         }
+        // Automatically request MLS onboarding from sibling devices for any groups restored via
+        // `ProfileVault` that do not yet have local `GroupConfig` / MLS group state.
+        self.reconcile_missing_group_sync().await;
 
         Ok((pid, rune_id, resolved_name))
     }

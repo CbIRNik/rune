@@ -1589,11 +1589,23 @@ impl NodeService {
         ticket: Option<&NodeAccessTicket>,
         now: i64,
     ) -> Result<Vec<u8>, NodeError> {
+        self.claim_key_package_for_device(requester, target_rune_id, None, ticket, now)
+            .await
+    }
+
+    pub async fn claim_key_package_for_device(
+        &self,
+        requester: &RuneId,
+        target_rune_id: &RuneId,
+        device_id: Option<&[u8; 32]>,
+        ticket: Option<&NodeAccessTicket>,
+        now: i64,
+    ) -> Result<Vec<u8>, NodeError> {
         self.check_node_admission(requester, ticket, now)?;
         self.ensure_not_tombstoned(requester).await?;
         self.ensure_not_tombstoned(target_rune_id).await?;
         self.storage
-            .claim_key_package(target_rune_id)
+            .claim_key_package_for_device(target_rune_id, device_id)
             .await?
             .ok_or_else(|| NodeError::NotFound("no unconsumed key packages available".into()))
     }
